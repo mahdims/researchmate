@@ -1,0 +1,1765 @@
+--- Page 1 ---
+EvoScore: LLM-Guided Evolutionary Program Search for Online
+Two-Dimensional Strip-Packing Heuristics
+Mariusz Kaleta, Waldemar Kołodziejczyk, Izabela Zoltowska
+October 2026
+1
+Introduction
+The Two-Dimensional Online Rectangular Strip Packing Problem (2D-OSPP) is a classical combinatorial optimiza-
+tion problem widely studied in the literature. It aims to place axis-aligned rectangular items into a strip of fixed
+width and unbounded height to minimize the total height, or equivalently, to maximize strip utilization. Items
+arrive sequentially, and each item must be placed immediately upon arrival without overtaking previously placed
+items. The 2D-OSPP forms the foundation of numerous industrial applications, particularly in automated storage
+and retrieval systems; manufacturing and cutting-stock operations involving paper, steel, glass, wood, and textiles
+(where the strip represents a stock roll or sheet); mixed-pallet and container loading; trim-loss minimization; and
+warehouse slotting of rectangular footprints [Dyckhoff, 1990, Wäscher et al., 2007, Neuenfeldt Júnior et al., 2022].
+Since practical cases routinely operate on massive volumes, even marginal improvements in strip utilization yield
+substantial cost savings in raw materials, freight, and warehousing.
+The online aspect involves making fast decisions under limited knowledge of rectangles arriving in the future.
+Therefore, practical approaches primarily rely on fast online heuristics. Classical online heuristics enumerate a
+finite set of candidate corner placements to find the best position for the arriving rectangle [Crainic et al., 2008].
+They select the best placement using a scalar scoring rule. The score is calculated separately for each candidate
+placement, and a heuristic selects the corner with the best score. For instance, the Bottom-Left heuristic chooses
+the lowest, then leftmost, corner [Baker et al., 1980]; An online adaptation of the Best-Fit idea of Burke et al.
+prefers the placement that increases the current strip height least [Burke et al., 2004]; the MaxRects and skyline
+families rank corners by criteria such as the lowest resulting top edge or the best short-side fit [Jylänki, 2010]; and
+contact-based rules, such as the Touching Perimeter criterion introduced by Lodi et al. [Lodi et al., 1999], maximize
+the perimeter shared with neighbors. According to the No Free Lunch theorem, no single heuristic dominates across
+all distributions of rectangle sizes and shapes [Wolpert and Macready, 1997]. Therefore, in a given context, one
+tries to choose or design the best-suited rule tuned to a specific item distribution. Such a process of tailoring a
+heuristic is typically slow, manual, and time-consuming, and is rarely done; as a result, off-the-shelf heuristics are
+often chosen intuitively.
+In this paper, we propose a method to automate heuristic tailoring by representing the selection rule as a short
+function in a programming language that calculates real-valued scoring for a given candidate placement. Such
+a scoring function undergoes evolutionary improvement within a loop, utilizing a large language model (LLM)
+to generate proposed changes to the function. This approach falls within an area of active research focused on
+automated algorithm discovery.
+Our work originates mainly from two previous achievements: 1) our previous work on solving the online 2D
+strip packing problem with Reinforcement Learning and a transformer-based Agent [Kaleta et al., 2025], and 2) the
+FunSearch framework searching through the space of computer code through an evolutionary process controlled by
+an LLM [Romera-Paredes et al., 2024]. In [Kaleta et al., 2025], we introduced a framework in which a placement of a
+newly arrived item is selected with a learned policy from a finite set of candidates resulting from a so-called MaxRects
+representation. That approach allowed for discovering better heuristics adapted to specific characteristics of problem
+classes, but was represented with a neural network that is hard to interpret. On the other hand, FunSearch has
+demonstrated that it is possible to discover better heuristics through an LLM-driven program-evolution process
+for one-dimensional bin-packing problems [Romera-Paredes et al., 2024], and heuristics represented with computer
+program code retain a high degree of potential interpretability. However, the approach achieved for one-dimensional
+bin-packing problems does not transfer directly to two dimensions, as scalar scoring becomes insufficient to reflect
+relative differences between candidates in the more complex geometry of 2D positioning and element orientations,
+which together constitute a continuous space of candidates.
+1
+arXiv:2611.35655v1  [cs.AI]  26 Nov 2026
+
+
+--- Page 2 ---
+To achieve lower resource consumption and greater interpretability of the discovered heuristic than previous
+transformer-based policy approaches, we follow and further develop the FunSearch concept. The resulting EvoScore
+improves upon previous packing applications that utilize a continuous candidate space by first generating a fixed
+set of candidates, then allowing the scoring function to access all candidates when scoring a single candidate.
+This approach enables normalization, relative ranking, and comparative reasoning prior to selection. Moreover,
+our EvoScore departs from FunSearch in the following four essential ways: 1) Classical warm starts, which means
+seeding the islands of the search from five different classical heuristics rather than from one program; 2) Model
+switching, involving dynamically switching the active LLM in case of stagnation or malformed output contrary to
+using a single static model; 3) Context-conditioned prompting that includes information on the instance distribution
+in each prompt; and 4) Validation floor, that is, a selection of the heuristic based on three disjoint sets of instances,
+and acceptance of the evolved program only if it outperforms the best classical baseline solution on a set of instances
+not used during the learning process. Instead of aiming at one universal heuristic, EvoScore targets the discovery
+of heuristics suited to specific instance classes. We consider 72 instance classes depending on item size distributions
+and episode lengths.
+Our key contributions are threefold:
+• We demonstrate that it is possible to automatically discover heuristics through LLM-guided evolution for
+2D-OSPP that are tailored for instance classes. For that, we propose a specific representation of the search
+space in the form of a scoring function over a canonical set of candidate corner placements.
+• We propose several new improvement techniques to the standard FunSearch approach, such as Classical warm
+starts, Model switching, Context-conditioned prompting, and Validation floor. These techniques enabled us to
+achieve significantly better results than each of the eleven online baselines we tested in paired tests over 7,200
+episodes, winning 60 of the 72 instance classes against the best competitor in each class. Moreover, analysis
+reveals a consistent pattern: evolution keeps the seed’s primary objective and adds one to three interpretable
+tie-break terms.
+• We provide empirical evidence that the distribution of parameters is sufficient. We demonstrate that evolution
+trained purely on fitted distribution parameters performs statistically equivalent (within a one-percentage-
+point margin) to direct evolution on real logistics data, showing that heuristics can be synthesized from
+summary statistics alone.
+The rest of the paper is organized as follows. Section 2 reviews related work and highlights existing research gaps.
+We conclude this section with a summary of the contribution of this paper. Section 3 outlines our methodology,
+mainly the EvoScore approach. Section 4 describes our experimental design. Section 5 presents results on the
+synthetic benchmark and real data, followed by a discussion in Section 6. Finally, Section 7 concludes the paper
+and displays limitations and future work.
+2
+Related work
+2.1
+Online two-dimensional strip packing and classical heuristics
+Optimization of packing problems has a long history, and the online version has its own challenges; see, e.g., the
+recent review by [Hifi and Zhao, 2026]. Algorithms that make packing decisions aim to minimize the strip’s height,
+or equivalently, maximize the strip’s area utilization. The online, irrevocable regime arises from several real-world
+applications, such as material-handling and cutting processes. The problem has been extensively studied, resulting
+in numerous algorithms, starting with the shelf algorithms by [Baker and Schwarz, 1983], further enhanced and
+revisited by [Csirik and Woeginger, 1997] and [Ye et al., 2009]. In a more recent review [Christensen et al., 2017]
+focused on online algorithms for bin packing, the results on the performance of several important algorithms are
+briefly summarized, including the 2D-OSPP case, where a high gap between the best upper and lower bounds
+remains an open problem.
+On the other hand, [Neuenfeldt Júnior et al., 2022] provides a recent overview of methods for handling practical
+constraints in the strip-packing problem, with unloading order among the most common requirements. The con-
+nection between unloading constraints and online packing is highlighted by [Wei et al., 2019]: the packing sequence
+in both cases dictates the feasibility of the spatial layout, but in the online setting it is unknown (or only partially
+known in semi-online approaches [Boyar et al., 2017]). Although there are a limited number of studies that have
+employed exact methods to solve formal mathematical programming models that integrate unloading constraints,
+most studies apply heuristic algorithms, as surveyed in [Oliveira et al., 2016]. The constructive heuristics are most
+2
+
+
+--- Page 3 ---
+common. These include fitness-based heuristics such as Best-Fit, and positioning-based such as Bottom-Left, as
+classified by [Oliveira et al., 2016].
+A standard practice applied together with heuristic placement rules is to restrict the potential placements
+to corner points [Martello et al., 2000], which Crainic et al. [Crainic et al., 2008] generalize to extreme points.
+Similarly, MaxRects introduced by Jylänki (2010) [Jylänki, 2010], represents space available for packing as a set of
+free rectangles whose corners implicitly include extreme points. Restricting the placement possibilities to MaxRects
+does not exclude any solutions achievable by typical baseline heuristics, while reducing the continuous decision
+space to a finite set of candidates. Several metaheuristic methods take advantage of MaxRects representation of
+possible placements, e.g., [Wong et al., 2024,Xiong et al., 2024], and our earlier work [Kaleta et al., 2025].
+For the three-dimensional online case, [Ali et al., 2024] reviews offline and online solution approaches and
+proposes a family of online heuristics, along with an algorithm-selection framework, for the semi-online setting
+with full lookahead. Again, classical heuristics that can be simply transformed into online rules, such as Bottom-
+Left [Baker et al., 1980], Best-Fit [Burke et al., 2004], and the skyline and MaxRects families [Jylänki, 2010], remain
+the practical default because they are fast and interpretable.
+2.2
+Automated heuristic design and algorithm selection
+Automating the design of decision rules, rather than handcrafting specific heuristics, is a promising trend in com-
+binatorial optimization, including cutting and packing problems [Mezghani et al., 2023]. Previously, researchers
+demonstrated the capabilities of genetic algorithms to search the space of heuristics and derive automated frame-
+works.
+One example in online bin packing is the CHAMP framework (Creating Heuristics via Many Parame-
+ters) [Asta et al., 2016], deciding which bin to choose for the current item based on a heuristic score specialized with
+a genetic algorithm to the given distributions. Another example is using genetic algorithm evolution to develop
+hyper-heuristics that provide dispatching rules for production scheduling; this line is consolidated in the survey
+by [Branke et al., 2016].
+To the best of our knowledge, no automated heuristic design has been proposed for
+packing problems that require specifying detailed placement decisions, i.e., in terms of items’ coordinates.
+In this regard, a complementary line of research falls into a category of algorithm selection problems. Previously
+mentioned work by [Ali et al., 2024] developed a pool of heuristics and used supervised machine learning techniques
+to predict the most promising heuristic for solving any new instance from a specific class of problems. In this way,
+heuristics are not automatically created, but are automatically chosen from the larger pool of candidates. Our
+earlier work [Kaleta et al., 2025] followed a similar path but used a transformer policy to learn to choose the best
+heuristic for scoring placement decisions.
+All the aforementioned approaches draw from No Free Lunch theorems [Wolpert and Macready, 1997], clearly
+highlighting that no single method is best for all instances and the most effective policies come from matching the
+method to the problem class. To further develop problem-specific algorithms that require no human intervention,
+new approaches aim to leverage Large Language Models (LLMs) as code generators and variation operators in
+program search.
+2.3
+LLM-driven heuristic design
+A rapidly expanding line of research uses LLMs to automate heuristic design [Liu et al., 2026b]. One of the first
+well-known examples is the FunSearch framework [Romera-Paredes et al., 2024], which pairs a pretrained LLM with
+an evolutionary search loop over an island-structured database of heuristics stated as priority rules for decisions
+in combinatorial problems. It shows that LLMs can discover new constructive heuristics that outperform classical
+baselines such as First-Fit and Best-Fit on problems such as the cap set problem and 1D online bin packing.
+Subsequent frameworks refined the evolutionary loop introduced in FunSearch. EoH [Liu et al., 2024a] makes an
+attempt toward the previously mentioned automated heuristic design: it uses both natural-language “thoughts” and
+code to represent heuristics. ReEvo [Ye et al., 2024] introduces short- and long-term reflective feedback to guide
+the search direction; and EvoTune [Šurina et al., 2025] demonstrates that continuously refining the LLM policy
+through reinforcement learning accelerates the discovery of superior algorithms.
+More recent agentic and multi-LLM variants incorporate role-based collaboration among prompted agents [Xu
+et al., 2026], reinforcement learning governing the design strategy itself [Lv et al., 2026], and state-dependent
+heuristic selection combined with code evolution [Yang et al., 2025b]. Beyond packing, LLM-evolved dispatching
+rules have demonstrated success in dynamic shop scheduling [Zhou et al., 2026,Qiu et al., 2026] and single-machine
+sequencing [Çetinkaya et al., 2026].
+Despite these advances, empirical evaluations highlight critical limitations that shape our method’s design.
+First of all, [Herrmann and Pallez, 2026] critically analyzed online bin packing heuristics developed using LLM-
+3
+
+
+--- Page 4 ---
+based methods, highlighting that they are hardly interpretable and unable to generate novel algorithmic concepts.
+Moreover, [Sim et al., 2025] benchmarked LLM-discovered bin-packing heuristics across broad instance sets and
+showed poor generalization of evolved rules when applied beyond their training distributions. Furthermore, [Quan
+et al., 2025] demonstrated that simple hand-crafted heuristics can match LLM-generated rules, but are far more
+understandable. These limitations add to the observation in a survey paper by [Liu et al., 2026b] that the tasks
+considered by LLM-guided search processes are relatively simple: in the field of packing problems, the discoveries
+were limited mainly to 1D bin selection problems, so specifying detailed placement decisions was not required.
+Consideration of multidimensional packing with LLM-guided program search remains nascent; for example, only
+three papers are identified in a survey by [Hifi and Zhao, 2026]. First, [Huq et al., 2025] demonstrate the viability of
+prompted LLM evolution for 2D bin packing, noting, however, that their approach lacks systematic accounting for
+LLM non-determinism across multiple runs and sensitivity to prompt engineering variations. On the other hand,
+previously mentioned work by [Quan et al., 2025] investigated the ability of LLMs to generate a complete solver for
+the constrained 3D packing problem. They observed that LLMs almost exclusively focus their evolutionary search
+on refining the candidate scoring function, yielding a heuristic whose performance matches that of human-designed
+greedy algorithms. In their work, scoring functions are part of the overall algorithm invented and refined by the
+LLM; they evaluate each valid candidate position separately. In the end, their framework relies heavily on hand-
+crafted code to prevent execution failure and struggles under highly constrained problem settings. Finally, [Yang
+et al., 2025a] investigated the online 3D robotic packing system and proposed a packing-and-unpacking synergistic
+network that uses LLM-generated heuristics to guide deep reinforcement learning (DRL) explorations. The space
+states are defined over a grid representing the bin, so the problem size is highly limited. Moreover, few details are
+provided about the LLM, making it difficult to replicate. To our knowledge, LLM-guided program search has not
+been previously explored for online 2D strip packing.
+Finally, to establish the provenance of our architectural choices in Section 3.4, we examine several relevant
+strands of prior approaches on prompted LLM evolution below.
+• Initial code seeding. FunSearch [Romera-Paredes et al., 2024] seeds one initial program in every island
+considered. For the bin-packing task, this initial program implements the Best-Fit heuristic. Seeding the
+search from an existing heuristic has since become common practice: EvoTune also starts from the Best-
+Fit [Šurina et al., 2025], Karimi et al. seed every island with a base heuristic [Karimi et al., 2025], ReEvo
+accepts trivial or expert seed functions [Ye et al., 2024]. and Huang et al. [Huang et al., 2026] show that
+the code example Valuable insight from subsequent studies, i.e., [Huang et al., 2026],demonstrates that seed
+code example provided in the prompt influences the generated program the most. Highly motivating [Wu
+et al., 2025] propose the Hercules algorithm, which abstracts the core components from elite heuristics to
+incorporate them as prior knowledge in prompts.
+• Generator model ensembles. Most existing frameworks rely on a single generator model or assign distinct
+roles to instances of the same model [Xu et al., 2026]. Since FunSearch publication, the use of multi-model
+pools has emerged, such as AlphaEvolve [Novikov et al., 2025] employing a fixed pairing of a fast and a
+strong model, or ShinkaEvolve [Lange et al., 2026] utilizing a bandit algorithm to dynamically select models
+based on fitness improvement, allowing to surpass both uniform ensembles and single-model baselines. To our
+knowledge, no prior work dynamically switches active generator models in response to syntax errors or search
+stagnation.
+• Distribution-conditioned generation.
+Standard prompts, as desinged in FunSearch, EoH and ReEvo
+carry only code skeletons and elite exemplars, failing to account for the heterogeneity across instances. Here,
+we follow the concept of instance-specific heuristic generation proposed by [Zhang et al., 2025], which divides
+problem into subclasses using instance features, and provides a description of each sub-class in the prompt.
+• Held-out validation. While FunSearch [Romera-Paredes et al., 2024] evaluates and selects the generated
+heuristic that achieves the best results on training instances before reporting out-of-sample results, subsequent
+frameworks explicitly target generalization failures. The recently introduced EoH-S [Liu et al., 2026a] frame-
+work evolves complementary sets of heuristics to optimize diverse problem instances, whereas [Karimi et al.,
+2025] exposes the generator directly to instances on which existing heuristics have underperformed. Selecting
+candidate heuristics using a dedicated validation set has also proven effective in discovering vehicle routing
+operators [Hottung et al., 2026]. Here, we follow the same approach. Additionally, not common in LLM-driven
+online heuristic design, we employ an explicit fallback mechanism to the incumbent baseline, which is inspired
+by work [Michailidis et al., 2026] devoted to constraint-model reformulation, where returning to the original
+model if no candidate outperforms it has been shown to be an efficient strategy.
+4
+
+
+--- Page 5 ---
+• Execution environments.
+Sandboxed code execution, first established in FunSearch [Romera-Paredes
+et al., 2024], has been enhanced in later systems by staged evaluation [Novikov et al., 2025] and population-
+count-based island resets [Weindel and Heckel, 2026]. The underlying FunSearch paradigm continues to drive
+applications in deletion-correcting codes [Weindel and Heckel, 2026], Feynman integral reduction [von Hippel
+and Wilhelm, 2025], unit commitment [Lv et al., 2025], and traffic engineering [Karimi et al., 2025], while
+also providing the basis for general-purpose search platforms such as LLM4AD [Liu et al., 2024b].
+2.4
+Neural and reinforcement-learning approaches to strip packing
+A parallel line of research uses artificial intelligence for strip packing without using LLMs.
+There are several
+approaches that use neural networks; for example, [Kaleta and Śliwiński, 2025] trained compact neural networks via
+black-box optimization and reported up to +6.74 percentage points over the best MaxRects and skyline variants,
+which was further improved in [Kaleta and Śliwiński, 2026] via per-instance local search in the space of network
+weights. Similarly, GraphPack [Xu and Yang, 2024] applies a black-box reinforcement learning policy to learn item
+selection and candidate placement simultaneously. However, these methods address the offline problem, in which
+the algorithm also chooses the packing sequence.
+Our prior work [Kaleta et al., 2025] addressed the online setting of strip packing problem by introducing a
+candidate-placement framework that selects placements from a MaxRects free-space representation using a trans-
+former trained via proximal policy optimization. A similar methodology was also used in [Xiong et al., 2024], where
+empty maximal spaces provided inputs for the transformer-based DRL determining the position and orientation
+of items in online 3D bin packing. Another work, addressing online 3D bin packing is [Wong et al., 2024], where
+the extreme point heuristic was integrated into a DRL framework. Even though the reported machine-learning
+attempts proved their high performance and generalization capabilities, they require GPU training per distribution,
+rely on neural inference at runtime, and yield decision rules that are hard to explain.
+2.5
+Summary and research gaps
+The literature review identifies three primary research gaps guiding the paper’s main contributions:
+LLM-driven design of heuristics for the 2D-OSPP: While LLM-driven program search succeeds in 1D bin
+packing [Romera-Paredes et al., 2024, Liu et al., 2024a, Šurina et al., 2025, Liu et al., 2026a] and dynamic
+scheduling [Zhou et al., 2026,Qiu et al., 2026], its ability to design heuristics for the online 2D strip packing
+remains unproven. We address that complicated problem by leveraging the widely observed ability of LLM-
+guided search processes to refine scoring functions [Liu et al., 2026b]. We propose a novel design for LLM-
+driven heuristic search that mitigates underlying complexity through an appropriate, human-designed way of
+using and representing the scoring functions.
+Methodological gaps in LLM-driven heuristic generation:
+Despite rapid interest in LLM-driven heuristic
+design, current methods remain in an early stage of maturity and rely on naive evolutionary setups. For
+instance, LLM-evolved heuristics could be improved by incorporating basic machine learning practices, such
+as held-out validation floors, dynamic fallback mechanisms to baseline incumbents, or heterogeneous model-
+switching strategies during search stagnation. Moreover, the code attribution relative to initial seeds [Her-
+rmann and Pallez, 2026] is not well recognized. Consequently, well-established optimization strategies such as
+classical warm starts are not thoroughly recognized in the LLM-driven heuristic design. Current methodologies
+remain vulnerable to out-of-sample performance degradation, and under-equipped to consistently outperform
+strong classical baselines. Our contribution addresses this gap by proposing several improvement techniques,
+while providing a program-level attribution analysis.
+Search data requirements of particular instances versus fitted distributions. Prior frameworks often op-
+timize directly on target instances without examining whether evolutionary gains stem from specific instance
+structures or summary distribution statistics [Romera-Paredes et al., 2024,Liu et al., 2024a,Quan et al., 2025].
+Our contribution lies in systematically comparing search performance on direct instances versus parametric
+fitted distributions.
+5
+
+
+--- Page 6 ---
+3
+EvoScore
+3.1
+Problem statement
+We consider a strip of width W and a sequence of n rectangular items with widths and heights (wi, hi), i = 1, . . . , n.
+Items arrive one at a time, and the following are not visible to the packing agent.
+When item i arrives, its
+dimensions become known, and a placement must be chosen immediately, using only the information available at
+that moment, i.e., the dimensions and placements of items 1, . . . , i −1 and the dimensions of item i; the placement
+cannot be changed afterward. A placement is a triple (xi, yi, ri), where xi and yi represent the x and y coordinates
+of the bottom-left corner of item i, and ri ∈{0, 1} indicates a rotation of 90 degrees, so the oriented dimensions
+are (w′
+i, h′
+i) = (wi, hi) if ri = 0 and (hi, wi) otherwise. The placement must fit within the strip, resulting in the
+following constraints:
+xi ≥0,
+yi ≥0
+xi + w′
+i ≤W,
+(1)
+and must not overlap any previously placed item j < i, i.e., the open rectangles (xi, xi + w′
+i) × (yi, yi + h′
+i) and
+(xj, xj + w′
+j) × (yj, yj + h′
+j) are disjoint. After all items have been placed, the strip height H equals:
+H = max
+i
+(yi + h′
+i),
+(2)
+and the objective is to minimize H, or, equivalently, to maximize the strip utilization. The search in our framework
+aims to maximize utilization, computed as:
+U =
+Pn
+i=1 wihi
+W · H
+∈(0, 1].
+(3)
+Additionally, item lengths are expressed throughout the paper as fractions of the strip width, i.e., W = 1.
+3.2
+Candidate placements and classical heuristics as selection rules
+Our framework applies heuristics to select the best placement for the current item from a continuously updated
+set of candidate placements. In that way, both the evolved heuristics and their baseline seeds operate on identical
+principles. Specifically, the available, remaining space of the already filled strip is maintained as a set of maximal
+free rectangles (MaxRects) representation [Jylänki, 2010]. When an item arrives, each free rectangle that the item
+fits in, in either orientation, yields four candidate placements – one per each corner of the rectangle. Candidate
+placements can be numerous, so they are filtered to retain only those that ensure contact with an already placed
+item or a strip wall. Duplicates are removed, and the list is sorted bottom-up and left-to-right by (y, x, w, h), and
+it is capped at the first C entries in that order (the value of C is given in Section 4.2).
+The baseline heuristics, considered here as seeds for the LLM search, use different selection rules for the best
+placement among candidates, as summarized in Table 1. Namely, these rules translate into evaluating placements
+by assigning scores to each of them.
+The first four are the familiar textbook rules.
+The fifth, Relative-Rank,
+applies the same criterion as Lowest-Top, i.e., the bottom-left rule of the MaxRects family [Jylänki, 2010], but
+in ordinal form: each candidate is scored by the rank of its top edge among all candidates, with the rank of its
+x-coordinate as the tie-break. This form implements the lexicographic order exactly and is independent of the scale
+of the item dimensions, whereas the normalized form of Lowest-Top is a weighted sum. We include both because
+they demonstrate the two elementary uses of the candidate set, normalization and ranking, that the representation
+of Section 3.3 makes available.
+The difference between the scoring rules applied by the heuristics is especially
+important when analyzing which arguments they consider. For instance, Bottom-Left, Best-Fit and Max-Contact
+compute their score from the candidate and the placed items alone; each candidate is judged in isolation. Lowest-
+Top and Relative-Rank, by contrast, compute quantities that only make sense relative to the other candidates, i.e.,
+they determine a normalized position within the range of top edges, or provide a rank. A scoring function that
+receives only the specific candidate under consideration at a time cannot express the latter, which is why we design
+the signature of each seed function to be evolved, so as to receive also the whole candidate set.
+3.3
+The scoring function representation
+Each baseline heuristic serves as a seed for the evolved scoring function, and they all share the same signature. Its
+inputs include the strip width, the collection of previously placed items (defined by their positions and oriented
+sizes), the specific candidate being evaluated (its position and oriented size), and the exhaustive list of all possible
+6
+
+
+--- Page 7 ---
+candidates for the current item. The function outputs a real number, with higher scores indicating better placements.
+The runner evaluates the function on every candidate and places the item at the arg-max position.
+Exemplary representations of two heuristics, Best-Fit and Lowest-Top, are provided as follows.
+Best-Fit is
+implemented as:
+def score_placement(strip_width, placed_items, candidate, all_candidates):
+current_top = max((p["y"] + p["h"] for p in placed_items), default=0)
+height_increase = max(0, candidate["y"] + candidate["h"] - current_top)
+return -(height_increase * 10000 + candidate["y"] * 100 + candidate["x"])
+and Lowest-Top as:
+def score_placement(strip_width, placed_items, candidate, all_candidates):
+top = candidate["y"] + candidate["h"]
+min_top = min(c["y"] + c["h"] for c in all_candidates)
+max_top = max(c["y"] + c["h"] for c in all_candidates)
+span = max_top - min_top + 1
+return -(top - min_top) / span * 10000 - candidate["x"]
+The large constant weights enforce a lexicographic order: the primary criterion dominates, while the remaining
+terms break ties. Similarly, the Bottom-Left seed is a single line of the same form, Relative-Rank has seven lines,
+and Max-Contact, which sums shared edge lengths over the placed items, has about twenty lines. Besides using
+these heuristics as seeds, we also use them as a benchmark baseline (Section 4.2).
+The inclusion of the complete list of candidate placements is the one deliberate departure from a typical, per-
+candidate priority function. This design allows heuristics to normalize, rank, or evaluate a candidate relative to the
+entire pool of alternatives. As we demonstrate in Section 5.3, not only do the Lowest-Top and Relative-Rank seeds
+capitalize on this feature, but all the evolved programs also rely heavily on it to resolve ties.
+We should also note that generating the candidate set outside the evolved function offers an additional advantage
+beyond limiting the decision space. By decoupling the geometric generation of candidates from the decision rule
+used to score them, the evolved function is spared from reasoning over raw spatial coordinates. Instead, it only
+needs to rank a limited set of viable options. Since each seed is itself a program of this form, the seeds serve both
+as the initial population of the search and as the first few-shot examples, which show the LLM exactly the kind of
+object it is asked to improve.
+The final note should point to the code representation of heuristics. Although simple, it could still be stated in
+several semantically equivalent and syntactically different ways. Since the LLM edits text, the chosen representation
+influences the search starting point. We therefore wrote each seed in the most direct form possible, using one
+named quantity per line, so that the few-shot examples clearly express the implemented rule.
+Whether other
+implementations of the same rule would lead the search elsewhere is not examined in this paper.
+3.4
+The LLM-guided evolutionary search
+EvoScore inherits the core methodological design of FunSearch: an island-structured program database, sampling
+of best programs as few-shot context, LLM-proposed modifications of the evolved function, and an execute-score-
+retain loop. The components inherited unchanged are drawn with thin gray borders in Figure 1, illustrating the
+architecture of EvoScore. The four improvements to FunSearch, applied in this work, are marked by thick red
+borders and the numbers ①to ④, while the fitness definition and the execution layer, marked ⑤and ⑥in the figure,
+are implementation details described at the end of this section.
+①Classical warm starts.
+To ensure initial seed variability, EvoScore distributes the five seed heuristics listed in
+Table 1 across twelve islands using a round-robin approach. These baseline heuristics, in addition to seeding, also
+serve as the benchmark for newly evolved programs. This is the basis of the analysis in Section 5.3, which offers
+some explanations of the evolved rules, taking into consideration the need for interpretability and contextualization
+raised by Herrmann and Pallez [Herrmann and Pallez, 2026].
+②Model switching.
+To overcome program evolution problems, such as syntax errors or search stagnation,
+EvoScore draws from an ordered pool of three low-cost models, accessed via a hosted API: DeepSeek V4 Flash,
+Gemini 2.5 Flash Lite, and Qwen3 Coder. The purpose of the pool is to introduce variance into the proposals:
+a single model that is sampled repeatedly tends to return variations of the same program, whereas a model from
+another family is likely to propose a different one. The selection was dictated by cost. Since the search issues several
+hundred requests per instance class, only models from the low-cost tier were considered, and among them we chose
+7
+
+
+--- Page 8 ---
+Figure 1: The EvoScore pipeline. Classical warm starts ①seed an island program database from the five classical
+seeds; model switching ②draws edited scoring programs from a heterogeneous pool of LLMs, prompted with best
+examples and, through context-conditioned prompting ③, with a description of the item distribution; proposals are
+evaluated in a sandbox on the evolution pool and registered back in the database; after the last step, the validation
+floor ④decides whether an evolved program or the best seed is deployed, and all reported numbers come from a
+third, disjoint test pool. Thick red borders and circled numbers mark the modifications of FunSearch methodology;
+⑤and ⑥are implementation details described in the text.
+8
+
+
+--- Page 9 ---
+Table 1: The five seeds, written as selection rules over the candidate set.
+Heuristic
+Primary criterion (best first)
+Tie-break
+Looks at other
+candidates?
+Bottom-Left [Baker et al.,
+1980]
+lowest y
+lowest x
+no
+Best-Fit [Burke et al., 2004]
+smallest increase of the current
+strip height
+lowest y, then lowest x
+no (uses placed
+items)
+Lowest-Top (MaxRects-BL
+criterion, normalized
+form) [Jylänki, 2010]
+lowest top edge y + h, normalized
+over the candidate set
+lowest x
+yes (normalization)
+Max-Contact [Jylänki,
+2010,Lodi et al., 1999]
+longest perimeter shared with the
+strip walls and the edges of placed
+items
+none
+no (uses placed
+items)
+Relative-Rank (MaxRects-BL
+criterion, rank form) [Xiong
+et al., 2024]
+rank of top edge among candidates
+rank of x among
+candidates
+yes (ranks)
+three that differ as much as possible, i.e., models of three vendors and three independently developed families, two
+of them general-purpose and one code-specialized. The pool is ordered by increasing price per request, so that most
+requests go to the cheapest model and the most expensive one is reached only when the cheaper ones have stalled.
+The models are not equally capable: on SWE-bench Verified, the vendors report at least 73.7% for DeepSeek V4
+Flash [DeepSeek, 2026], 67.0–69.6% for Qwen3 Coder [Qwen Team, 2025], and 31.6% for Gemini 2.5 Flash Lite in
+a single attempt [Google, 2025], figures that are obtained with different agent scaffolds and indicate an order of
+magnitude only. Individual strength was, however, not the selection criterion; the pool is meant to be diverse and
+affordable. Every run starts with the first model at a sampling temperature of 0.8. A transition to the subsequent
+model of the pool, returning to the first one after the last, is triggered whenever the system encounters problems
+indicative of stagnation and a lack of evolution. Specific rules applied are: three consecutive prompts for which no
+valid scoring function is obtained, each proposal being drawn up to three times, or fifteen consecutive registered
+programs that fail to improve the best current fitness. Each switch also raises the sampling temperature by 0.1,
+up to a maximum of 1.2. The pool is intended to broaden the distribution of the proposed programs, thereby
+maintaining exploration despite a single model being stuck, while keeping the per-proposal cost of low-cost models.
+How often the switch was triggered and how the requests were distributed over the three models is reported in
+Section 5.5.
+③Context-conditioned prompting.
+Each generation prompt is conditioned on a short natural-language de-
+scription of the statistical problem distribution, i.e., the items’ size scale, their aspect-ratio profile, and the episode
+length. EvoScore evolves one heuristic per item class, and the description specializes the generator to the expected
+item distribution. This approach also enables executing the search using merely the summary statistics of the item
+population, a capability that is leveraged in Section 4.3. In Section 5.4, we show a constant stated in this context
+that reappears verbatim in an evolved program.
+④Validation floor.
+The FunSearch loop returns the program with the best fitness among all evolution episodes.
+In contrast, EvoScore assesses both the original seeds and the highest-performing generated programs against a
+separate validation pool, electing to deploy an evolved solution only when it outperforms the top seed on this
+held-out data. We designed our approach specifically to overcome the generalization failure, as documented by Sim,
+Renau and Hart [Sim et al., 2025]. Without held-out validation tests we would risk that a program winning in the
+evolution pool may have fitted its particular episodes. Thus, without additional costs at deployment, we propose to
+elect the winning solution only on episodes the search has never scored. Recall, that the winning solution is chosen
+among the evolved programs and baseline heuristics, so the finally implemented rule should never underperform
+the existing classical heuristic on unseen data.
+Fitness and execution layer (⑤, ⑥).
+Since the problem is online, a program runs on an episode by placing
+its items one at a time. The whole episode is assessed by the strip height achieved after placing the last item.
+Fitness of the evolved heuristic is calculated as the average of this resulting height across the entire evolution pool,
+with the value negated to align with the search’s maximization objective - this averaging mirrors the aggregation
+9
+
+
+--- Page 10 ---
+method for evaluation inputs demonstrated in the FunSearch paper. It is evaluated in a single sandboxed call, so
+that pools of a hundred episodes remain tractable. Notably, prior to evaluation, each new program undergoes an
+additional multi-step assessment procedure. First, the raw model output undergoes formatting normalization to
+resolve indentation, reasoning tags, and leftover markdown syntax. Second, the normalized code enters a three-
+stage evaluation cascade. This process begins with a syntax check that rejects flawed formulations: empty functions
+or those with multiple top-level return statements; it then runs a single-episode smoke test within a crash-proof
+subprocess enforcing a strict time limit; and finally, it executes the comprehensive batched evaluation. Any invalid
+programs caught during these checks are explicitly discarded. The reference FunSearch implementation resets its
+islands on a wall-clock timer, which makes a run depend on the latency of the language-model service; following
+Weindel and Heckel [Weindel and Heckel, 2026], who reset after a fixed number of registered programs, EvoScore
+ties both the island resets and the temperature schedule of elite sampling to the step count, and every run is
+checkpointed so that it can be resumed.
+Three disjoint instance pools.
+For each item class, we generate disjoint episode pools based on the class’s
+parameter distribution. Specifically, we create three pools using different random seeds, detailed below by size and
+purpose:
+• an evolution pool of 100 episodes, used for the per-program fitness;
+• a validation pool of 50 episodes, used only in the Validation floor ④to select the deployed program;
+• a test pool of 100 episodes, used for all the results reported in the paper.
+A detailed process of running EvoScore on a specific item class is presented in Algorithm 1.
+The exemplary prompt provided to the LLM, as shown in line 6 of Algorithm 1, is detailed in the Appendix in
+Listing 7.
+10
+
+
+--- Page 11 ---
+Algorithm 1: EvoScore search for one instance class
+Input: seeds S (Table 1); evolution pool E and validation pool V (disjoint); distribution description c; ordered LLM
+pool M; number of registered programs T; number of islands K; proposals per prompt s; re-ranking size R
+Output: deployed scoring function
+1 f ∗←−∞;
+2 for k ←1 to K do
+// classical warm starts ①
+3
+p ←S[k mod |S|]; f(p) ←−mean strip height of p over E;
+4
+register p in island k; f ∗←max(f ∗, f(p));
+5 m ←first model in M; failures ←0; stale ←0; t ←0;
+6 while t < T do
+7
+draw an island k uniformly at random;
+8
+draw up to two elite programs from island k (one while the island holds a single cluster): a cluster of
+equal-fitness programs is drawn with probability ∝softmax(fitness/τ), then one program from the cluster with
+preference for shorter code; order the two by fitness;
+9
+prompt ←the two programs as score_placement_v0 and _v1, the empty header of _v2, and the description c
+(③, in the system message);
+10
+for i ←1 to s while t < T do
+// proposals per prompt
+11
+p ←body proposed by m for prompt, normalized; up to three attempts until p passes the syntax check and
+the one-instance smoke test;
+12
+if no attempt passed then
+13
+failures ←failures + 1;
+14
+if failures mod 3 = 0 then
+15
+m ←next model in M
+// model switching ②
+16
+continue;
+17
+f(p) ←−mean strip height of p over E (one sandboxed, time-limited call); on time-out or crash, discard p,
+stale ←stale + 1 and continue;
+18
+register p in island k; t ←t + 1; failures ←0;
+19
+if f(p) > f ∗then
+20
+f ∗←f(p); stale ←0;
+21
+else
+22
+stale ←stale + 1;
+23
+if stale ≥15 then
+24
+m ←next model in M; stale ←0
+// model switching ②
+25
+if t mod ⌊T/2⌋= 0 then
+// island reset
+26
+empty the ⌊K/2⌋islands with the lowest best fitness and refound each of them with the best program of
+a surviving island drawn at random;
+27 C ←S ∪{R best registered programs by fitness, excluding the seeds};
+28 score every program in C on V with the benchmark simulator;
+29 if the best evolved program in C beats the best seed on V then
+// validation floor ④
+30
+deploy it;
+31 else
+32
+deploy the best seed;
+11
+
+
+--- Page 12 ---
+4
+Experimental design
+4.1
+Overview
+The experimental setup is designed to evaluate the effectiveness, generalization ability, and data dependence of
+EvoScore for the 2D-OSPP. We analyze two general experimental scenarios:
+1. synthetic data study, where simulated instances that belong to one of 72 instance classes are used;
+2. logistics data study, where real-world enterprise data are used for generating 2 instance classes (small and
+large) in two regimes: fitted to real data, and directly including the data, allowing us to investigate how
+detailed the information about the data is required.
+Baselines reference.
+In each of these two general scenarios, we compare EvoScore with the reference FunSearch
+approach, and with the following best-recognized published online heuristic rules:
+• the five seed heuristics of Table 1, run unchanged;
+• the six online algorithms of the open-source rectpack library (MaxRects with the bottom-left, best-short-
+side-fit, best-area-fit and best-long-side-fit rules; Skyline with the bottom-left and minimum-waste rules), run
+in true online mode with rotation on their own internal data structures, which makes them a fair external
+baseline, distinctive from our seed heuristics or our method of candidate placement generation.
+Even though we noticed that some of these heuristics (i.e., Max-Contact) perform poorly online, they are included
+for completeness of the study. In fact, this clearly shows the shortcomings of rules designed primarily for offline
+use or batch processing. The methods directly addressing the offline settings, such as learned heuristics discussed
+in Section 2.4 are therefore excluded from this evaluation.
+To measure what the four improvements described in Section 3.4 add, the original FunSearch approach is run
+on the same instance classes under the same budget: 100 registered programs over 12 islands, the same evolution,
+validation and test pools, the same two proposals per prompt and the same token budget per proposal. Following
+the reference implementation, every island is seeded with the single Best-Fit program. The prompt provides no
+description of the instance distribution, and the program with the best fitness on the evolution pool is deployed
+without a validation step. Proposals are drawn from one static model, Deepseek V4 Flash, a member of the EvoScore
+pool, so the reference differs from EvoScore in exactly the four departures of Section 3.4.
+Search configuration.
+The search runs 100 generation steps per instance class over 12 islands, with 100 episodes
+in the evolution pool, 50 in the validation pool and 100 test episodes, a fixed random seed, R = 8 evolved programs
+entering the final re-ranking, a candidate cap of C = 40, and model switching after 3 consecutive malformed or 15
+consecutive non-improving proposals. These hyperparameters were kept fixed throughout the experiments, as we
+did not observe significant sensitivity to them relative to other factors, such as the data distribution. The main
+changes with respect to the FunSearch defaults are the island count, raised from 10 to 12 to ensure broader seed
+coverage with five seeds, and reset and temperature schedules tied to the step count rather than to wall-clock time
+(Section 3.4).
+4.2
+Synthetic data generation
+Synthetic data consists of 72 instance classes. Each specific instance is not read from a fixed benchmark file, though.
+Instead, they are sampled from parametric distributions describing each instance class. These characterize a normal
+distribution, i.e., the mean and standard deviation of item widths and aspect ratios (height over width). Both are
+clipped to fixed allowed ranges (widths to 0.015–0.5 W, aspect ratios to 0.3–10), and a fixed number of items is
+drawn per episode. The classes form a full factorial design over four distribution factors and two episode lengths,
+as shown in Table 2.
+This design yields 3 · 3 · 2 · 2 · 2 = 72 classes, each with 100 paired test episodes. We chose a factorial parametric
+design over a fixed instance library for two reasons. First, EvoScore evolves one heuristic per class, and a class must
+be a distribution from which disjoint evolution, validation and test pools can be drawn, not a finite list of instances.
+Second, a factorial design allows us to marginalize over each factor and identify the features that influence the final
+performance (Section 5.2), an analysis that is intractable with a small number of heterogeneous instance sets.
+12
+
+
+--- Page 13 ---
+Table 2: The parameters describing considered item dimensions, aspect ratios, and sequence lengths, resulting in
+72 distinct classes of synthetic instances.
+Factor
+Levels
+Aspect ratio mean (h/w)
+square 1.0, moderate 2.0, elongated 4.0
+Aspect ratio std. deviation
+low 0.1, high 1.0
+Item width mean
+small 0.075 W, medium 0.15 W, large 0.3 W
+Item width std. deviation
+low 0.015 W, high 0.075 W
+Episode length
+10, 100 items
+4.3
+Real-data protocol
+To test EvoScore beyond the parametric sampler, we use a real logistics dataset from the fast-moving consumer
+goods (FMCG) sector, which is described in more detail in our previous work [Kaleta et al., 2025]. The dataset
+consists of a catalog of 59 distinct rectangular item types, representing goods such as bottled water and dairy
+products. In addition to the catalog of item types, there are about 200 instances of specific packing configurations,
+i.e., ordered lists of particular items, that represent typical business scenarios. Each instance should be palletized
+on a strip width W = 1200 mm, that is, the long side of a Euro pallet.
+Here, we prepare episodes based on these real-world data within a two-track experimental setup:
+• Fitted. A parametric sampler of the same form as in Section 4.2 is fitted to the instances distribution from
+the dataset, as provided in Table 3.
+• Directly included. Episodes draw items independently and uniformly from the catalog.
+The resulting fitted synthetic instances, as well as real instances, comprise two classes: small (10 items) and large
+(100 items). Again, 100 paired test episodes are used for each instance class.
+Table 3: The parameters describing the distribution of real items’ dimensions and aspect ratios, resulting in 2
+distinct classes of instances fitted to real data.
+Factor
+Distribution
+Aspect ratio (h/w)
+N(0.71, 0.18); range [0.40, 1.0]
+Item width
+N(0.196 W, 0.092 W); range [0.083 W, 0.5 W]
+Episode length
+two levels: 10, 100 items
+Such a design of real case study data protocol allows us to investigate whether LLM-driven program search
+requires raw target instances from the user or if statistical summary distributions (fitted parametric models) suffice
+to achieve competitive performance. In the latter case, an organization can characterize its item distribution without
+exposing specific item details to the search loop.
+Both regimes use the search configuration of Section 4.1 and the three-pool protocol of Section 3.4. Note that in
+both cases, the prompt context receives the catalog’s summary statistics, not the item list. However, in the fitted
+case, the evolution and validation pools run on synthetic instances from the sampler, whereas in the real-data case,
+the instances consist of real items. On the contrary, the test pool used in both fitted and real-data variants is the
+same; that is, it consists of identical real-data instances, so the results can be directly compared. The fitted regime
+is additionally evaluated on a synthetic holdout from its own sampler, which separates a shift in instance difficulty
+from a transfer penalty (Section 5.4).
+5
+Results
+5.1
+Ranking and paired comparison
+Table 4 reports the mean utilization across the 72 classes × 100 test episodes, ranked, together with two paired
+comparisons against EvoScore. The first one is per episode. For each baseline, the column W / T / L counts the test
+episodes, out of 7,200, in which the utilization of EvoScore is higher than (W, win), equal to (T, tie) or lower than
+(L, loss) that of the baseline on the same instance; ∆is the mean paired difference (positive means that EvoScore
+is better), and the last column reports a Wilcoxon signed-rank test on the 7,200 paired differences. The second
+13
+
+
+--- Page 14 ---
+Table 4: Mean utilization over 7,200 test episodes and paired comparison vs. EvoScore.
+Rank
+Method
+Mean Median
+Q25
+Q75 ∆vs. EvoScore L / T / W vs. EvoScore
+p < 0.05
+1
+EvoScore (ours)
+0.8472
+0.8901 0.8010 0.9179
+— — (reference)
+—
+2
+FunSearch
+0.8433
+0.8843 0.7972 0.9142
++0.0040 2623 / 3052 / 1525
+yes
+3
+Lowest-Top (MaxRects-BL criterion)
+0.8348
+0.8767 0.7837 0.9093
++0.0124 3964 / 1791 / 1445
+yes
+4
+Relative-Rank (MaxRects-BL criterion)
+0.8343
+0.8742 0.7828 0.9048
++0.0129 3705 / 2405 / 1090
+yes
+5
+RP-MaxRects-BL
+0.8342
+0.8744 0.7823 0.9050
++0.0130 3726 / 2401 / 1073
+yes
+6
+Best-Fit
+0.8337
+0.8725 0.7811 0.9045
++0.0135 3795 / 2446 / 959
+yes
+7
+RP-Skyline-BLWm
+0.8290
+0.8636 0.7807 0.8972
++0.0182 3963 / 2355 / 882
+yes
+8
+RP-Skyline-BL
+0.8161
+0.8373 0.7749 0.8774
++0.0311 4295 / 2274 / 631
+yes
+9
+RP-MaxRects-BSSF
+0.7795
+0.8532 0.7233 0.9017
++0.0677 5043 / 1297 / 860
+yes
+10
+Bottom-Left
+0.7684
+0.8237 0.6997 0.8723
++0.0789 6617 / 133 / 450
+yes
+11
+RP-MaxRects-BAF
+0.7291
+0.7998 0.6575 0.8724
++0.1181 6634 / 77 / 489
+yes
+12
+RP-MaxRects-BLSF
+0.5265
+0.5560 0.3315 0.7354
++0.3208 7200 / 0 / 0
+yes
+13
+Max-Contact
+0.3767
+0.3467 0.2112 0.4976
++0.4706 7135 / 39 / 26
+yes
+Best competitor per class†
+0.8384
+0.8799 0.7863 0.9098
++0.0089 60 / 2 / 10
+yes
+† Per-class head-to-head: for each of the 72 classes, EvoScore is compared against the single best classical baseline in that class (the
+FunSearch reference is not a competitor here; it is compared per class in Section 5.5), which gives a win/tie/loss count over classes
+(n = 72) and a per-class mean ∆of +0.0089. All other W / T / L counts are per episode (n = 7,200) against a fixed opponent, so the
+denominator of this row differs. The RP- prefix denotes the methods of the rectpack library.
+Figure 2: Mean utilization per method over all 7,200 synthetic test episodes (bars, value printed above), with 95%
+confidence intervals on the mean (whiskers); the methods are sorted, best on the left, and EvoScore is set in bold
+and outlined. The vertical axis starts at 0.70, and two far weaker methods are listed off scale (RP-MaxRects-BLSF
+0.526, Max-Contact 0.377), so that the decisive gaps at the top remain visible.
+one, given in the last row, is per class. For each of the 72 classes, the mean utilization of EvoScore is compared
+with that of the single best competing baseline in that class, and W / T / L counts classes. Figure 2 visualizes the
+ranking.
+EvoScore is the top method in the suite. It wins with the next best method by 1.24 percentage points (0.8472
+vs. 0.8348), outperforming every online baseline on a per-episode basis, and wins 60 of 72 classes outright against
+the best competitor in each (Figure 3). The method-to-method comparison is intentionally conservative, namely
+the opponent is selected post hoc against EvoScore in every class, so the 60/2/10 result is a lower bound on the
+dominance relative to any single fixed baseline. The per-class margin over the best baseline heuristic is smaller
+but still statistically significant, 0.89 percentage points on average. With 100 episodes per class, the median 95%
+confidence interval of a per-class mean has a half-width of 0.4 percentage points.
+14
+
+
+--- Page 15 ---
+Figure 3: Per-class advantage of EvoScore over the best competing baseline in each of the 72 classes, sorted within
+episode length (left n = 10, right n = 100). Bars to the right of zero are classes won by EvoScore, bars to the left
+are losses; square brackets give the winning baseline. Class codes give one letter per design factor of Table 2, in
+the order mean aspect ratio (E elongated, M moderate, S square), mean item width (S small, M medium, L large),
+aspect-ratio standard deviation (H high, L low) and width standard deviation (H high, L low); for example EL·HL
+is an elongated, large-item class with high aspect-ratio variance and low width variance. EvoScore wins 60, ties 2
+and loses 10 classes.
+15
+
+
+--- Page 16 ---
+Table 5: Marginal performance by design factor.
+Dimension
+Level
+#classes
+EvoScore
+Best baseline (marginal)
+∆vs. best
+EvoScore wins
+mean ∆/class
+Mean aspect ratio (h/w)
+square
+24
+0.8054
+0.7927 (RP-MaxRects-BL)
++0.0127
+18/24
++0.0081
+moderate
+24
+0.8474
+0.8356 (Lowest-Top)
++0.0118
+21/24
++0.0091
+elongated
+24
+0.8889
+0.8776 (Lowest-Top)
++0.0112
+21/24
++0.0094
+Mean item width
+small
+24
+0.7969
+0.7846 (Best-Fit)
++0.0123
+19/24
++0.0095
+medium
+24
+0.8532
+0.8417 (Lowest-Top)
++0.0115
+22/24
++0.0098
+large
+24
+0.8916
+0.8835 (Lowest-Top)
++0.0081
+19/24
++0.0074
+Aspect-ratio std. dev.
+low
+36
+0.8479
+0.8372 (Lowest-Top)
++0.0107
+27/36
++0.0080
+high
+36
+0.8465
+0.8325 (Best-Fit)
++0.0141
+33/36
++0.0097
+Width std. dev.
+low
+36
+0.8511
+0.8412 (Best-Fit)
++0.0099
+28/36
++0.0057
+high
+36
+0.8434
+0.8299 (Lowest-Top)
++0.0135
+32/36
++0.0120
+Episode length
+10 items
+36
+0.7857
+0.7739 (Relative-Rank)
++0.0118
+27/36
++0.0088
+100 items
+36
+0.9087
+0.8970 (Lowest-Top)
++0.0117
+33/36
++0.0089
+Figure 4: Mean utilization by episode length per method: the light bar is the 10-item mean and the dark bar the
+100-item mean, each with interquartile whiskers (the methods are ordered by the overall mean, as in Figure 2;
+EvoScore is set in bold and outlined).
+5.2
+Performance by instance dimension
+The aggregate ranking does not reveal the conditions under which the advantage arises. To disentangle the con-
+tributing factors, the results are marginalized over the factorial design described in Table 2: for each factor, one
+level is held fixed and the utilization is averaged over all classes sharing that level, so that each level comprises
+24 or 36 classes with 100 episodes each. “Best baseline” denotes the strongest non-EvoScore method at that level
+(marginal mean), and “EvoScore wins” counts the classes at that level in which EvoScore beats the best competitor
+in that class. The results are presented in Table 5; Figure 4 shows the breakdown by episode length.
+Three patterns can be observed from the marginalized results. First, EvoScore leads at every level of every
+factor. The absolute utilization of every method rises with elongation (0.805 →0.889 for EvoScore, 0.793 →0.878
+for the best baseline), item size (0.797 →0.892) and episode length (0.786 →0.909). This rise is a property of
+the instances, because elongated items of similar width stack into columns with little gap between them, large
+items fill the strip width with fewer pieces and leave less fragmented free space, and long episodes spread the
+waste of the ragged top edge over more items.
+Relative to the best marginal baseline, the advantage declines
+16
+
+
+--- Page 17 ---
+Figure 5: Convergence of the search: best-so-far fitness on the evolution pool, expressed as the relative reduction
+of the mean strip height with respect to the best seed, against the search step (number of registered programs; the
+first twelve are the seeds), for the 36 ten-item classes (left) and the 36 hundred-item classes (right). Thin gray lines
+are individual classes, the thick dark line is the median, and the light band is the interquartile range.
+from +0.0127 for square to +0.0112 for elongated items and from +0.0123 for small to +0.0081 for large items.
+The per-class mean follows this decline for item width (+0.0095 →+0.0074) but rises slightly for the aspect ratio
+(+0.0081 →+0.0094). The interpretation is that dense regimes leave less room for improvement. At a utilization
+near 0.89, the remaining waste is small and largely unavoidable for an online policy, and large items in particular
+admit few alternative positions, so that fewer ties remain for an evolved tie-break to resolve. Second, the advantage
+grows with heterogeneity. Under high aspect-ratio variance, the edge over the best baseline widens to +0.0141 (33 of
+36 classes won), and under high width variance to +0.0135 (32 of 36, +0.0120 mean per class), versus +0.0107 and
++0.0099 at the corresponding low-variance levels. Third, EvoScore wins most consistently on long episodes (33/36
+at n = 100 vs. 27/36 at n = 10). All three patterns are consistent with the mechanism identified in Section 5.3,
+namely the gains come from tie-breaking among many candidate placements, and heterogeneous, longer streams
+create both more ties to break and more room to break them well. The thinnest edge is observed for large items
+(+0.0081), where a few big rectangles leave little freedom for tie-break refinement.
+5.3
+How the evolved heuristics differ from their seeds
+Under the validation-floor protocol, 68 of 72 classes retained a genuinely evolved heuristic. Only four classes
+reverted to a seed because no evolved program beat the seed on held-out instances (three Best-Fit, one Lowest-
+Top). Interestingly, the form of the improvement is consistent across classes. Evolution keeps the primary objective
+and the lexicographic hierarchy of the seed unchanged and adds one to three mid-weight terms that refine the
+tie-breaking among placements that are equal on the primary objective. In other words, the result is interpretable,
+additive tie-break engineering on a classical skeleton, not a restructuring of the decision rule.
+Figure 5 shows how the search converges. For every class, the best-so-far fitness on the evolution pool is plotted
+against the search step and expressed as the relative reduction of the mean strip height with respect to the best
+seed. The median reduction at the end of the search is 1.6% for the 10-item classes and 1.2% for the 100-item classes
+(mean over all classes 1.4%). The median class reaches 90% of its final improvement at step 60 (upper quartile at
+step 73), and the median curve itself crosses 90% of its final value at step 72. The improvement is step-like, as
+expected of a best-so-far statistic. The curves flatten over the second half of the search, 13 of the 72 classes still
+improved in the last ten steps, and in two classes no evolved program beat the best seed on the evolution pool.
+The evolved programs grow from the 1 to 23 lines of the seeds to a median of 48 lines. The recurring added
+terms (counts out of 68) are wall or edge affinity (51), gap, waste or neighbor clustering (50), contact or overlap
+17
+
+
+--- Page 18 ---
+(34), and support from below or corner anchoring (33). Four programs are examined in detail below. For each one,
+the mean test utilization of the evolved program in its class is compared with that of its seed, and the lines that
+change the decision rule are quoted; the complete programs are reproduced in Appendix A.
+1. Lowest-Top lineage (moderate aspect ratio, medium width, high variance of both, 10 items): 0.7924 vs.
+seed 0.7576 (+3.5 pp). The primary term of the seed, the normalized top edge, is retained with its weight.
+The tie-break −x of the seed is replaced by a penalty on the distance to the nearer side wall, and the x term
+is reduced to a third level:
+side_penalty = -min(left_space, right_space) * 0.1
+height_penalty = -(top - min_top) / span * 10000
+x_penalty = -candidate["x"] * 0.01
+return height_penalty + side_penalty + x_penalty
+Among placements with the same top edge, the candidate adjacent to a side wall is therefore selected, which
+prevents narrow unused regions on both sides of an item.
+2. Best-Fit lineage (square, large, high aspect-ratio variance, low width variance, 10 items): 0.8128 vs. 0.7958
+(+1.7 pp). The Best-Fit core and its weights are unchanged. A discrete bonus of 1000 is added for candidates
+that touch a side wall and are supported from below, by the floor or by a placed item:
+corner_score = 0
+if (touches_left_wall or touches_right_wall) and (touches_bottom or touches_placed_item_below):
+corner_score = 1000
+return -(height_increase * 10000 + candidate["y"] * 100 + candidate["x"] - corner_score)
+The bonus outranks the x term but not the y term, so that the order of criteria becomes height increase,
+vertical position, supported corner, horizontal position.
+3. Best-Fit lineage, long episodes (square, large, low aspect-ratio variance, high width variance, 100 items):
+0.8900 vs. 0.8546 (+3.5 pp). The height-increase term remains dominant. Three terms that act within a row
+are added: a penalty on the margin to the right wall, a bonus for touching either wall, and a bonus for a small
+horizontal gap to a placed item in the same vertical band:
+cluster_bonus = -x_gap * 2 if x_gap < 20 else 0
+score = -height_increase * 10000 - y * 50 - x * 5 - right_margin * 3 + edge_bonus * 10 + cluster_bonus
+These terms improve the horizontal compaction of the rows, which matters on long episodes. The program also
+computes a variable gap_penalty that does not enter the score; such inactive code occurs in LLM-generated
+programs and has no effect on the decision.
+4. Max-Contact lineage (moderate, medium, high aspect-ratio variance, low width variance, 10 items): 0.7984
+vs. seed 0.3614 (+43.7 pp). The seed maximizes the contact length and contains no term that depends on
+the strip height, therefore it builds tall stacks and achieves a poo utilization of 0.3614. The evolved program
+retains the complete contact computation and adds two terms, a penalty proportional to the packing height
+after the placement and a fixed penalty for candidates that are not supported from below:
+score = contact - 5.0 * delta_height
+# ... has_bottom_contact: a placed item ends at cy and overlaps the candidate in x
+if not has_bottom_contact:
+score -= 50.0
+The two added terms supply the objective that the seed lacks, and the resulting program is the best method
+in its class. The search can thus introduce a missing objective and not only adjust the weights of existing
+terms.
+In summary, the discovered programs are not new packing paradigms but interpretable additive tie-break engi-
+neering on classical skeletons, which is sufficient to beat every online baseline in our suite.
+18
+
+
+--- Page 19 ---
+Table 6: Mean utilization on the real logistics holdout (rows sorted by the n = 100 column).
+Method
+n = 10
+n = 100
+EvoScore-direct (ours)
+0.7406
+0.8997
+EvoScore-fitted (ours)
+0.7269
+0.8964
+FunSearch-direct
+0.7282
+0.8913
+FunSearch-fitted
+0.7215
+0.8847
+Relative-Rank
+0.7317
+0.8838
+RP-MaxRects-BL
+0.7315
+0.8830
+Best-Fit
+0.7228
+0.8793
+RP-Skyline-BLWm
+0.7303
+0.8751
+RP-MaxRects-BSSF
+0.6481
+0.8740
+RP-MaxRects-BAF
+0.6215
+0.8612
+Bottom-Left
+0.6317
+0.8548
+RP-Skyline-BL
+0.7283
+0.8527
+Lowest-Top
+0.6889
+0.7458
+RP-MaxRects-BLSF
+0.2819
+0.6836
+Max-Contact
+0.4368
+0.2476
+Figure 6: Mean utilization per method on the real logistics holdout, n = 100 (bars, value printed above), with 95%
+confidence intervals on the mean (whiskers); the methods follow the order of Figure 2, with EvoScore-direct and
+EvoScore-fitted in EvoScore’s place (bold, outlined). The two EvoScore variants occupy the top two ranks, ahead
+of both FunSearch variants; Max-Contact (0.248) is listed off scale.
+19
+
+
+--- Page 20 ---
+5.4
+Results on real logistics data
+Table 6 reports the mean utilization on the shared real holdout (100 paired episodes per episode length; protocol
+of Section 4.3). Figure 6 visualizes the n = 100 block, and Figure 9 shows one holdout episode packed by every
+method except Max-Contact, whose strip height is more than three times that of the others.
+Based on the results presented in the Table 6, there are four main conclusions. First, EvoScore is able to transfer
+to real data. At n = 100, both variants occupy the top two ranks and significantly beat every baseline under the
+per-episode paired Wilcoxon test (direct vs. best baseline: ∆= +0.0158, 85/1/14 W / T / L, p = 2.1 × 10−13;
+fitted: ∆= +0.0125, 77/0/23, p = 5.9 × 10−10). At n = 10, EvoScore-direct achieves the highest mean utilization
+(0.7406), but its advantage over the best baseline, Relative-Rank, is not statistically significant (∆= +0.0089,
+22/55/23 W / T / L, p = 0.25): on short episodes, 55 of the 100 paired episodes end in exactly the same utilization,
+so that the paired test has little power. EvoScore-fitted (0.7269) falls 0.005 below the best baseline, a difference
+that is likewise not significant (23/39/38, p = 0.33). The six methods between 0.7269 and 0.7406 thus form a group
+whose internal ranking the 100 holdout episodes cannot resolve; EvoScore-direct leads this group and EvoScore-fitted
+closes it.
+Second, distribution knowledge can be sufficient to evolve effective programs using EvoScore.
+On identical
+instances, the advantage of the direct variant over the fitted one at n = 100 is +0.0033 (57/1/42 W / T / L;
+Wilcoxon p = 0.062).
+At n = 10, the two variants are not equivalent: the direct variant is genuinely better
+(+0.0137, 36/47/17, p = 0.004. In practical terms, the search does not need access to the real items. A heuristic
+evolved on synthetic instances drawn from a distribution fitted to the catalogue, which requires only the mean and
+the standard deviation of the item width and of the aspect ratio together with their observed bounds, achieves on
+long episodes the same utilization as a heuristic evolved on the real items themselves, within one percentage point.
+Access to the real instances pays off only on short episodes, where the outcome of a ten-item packing depends on
+the particular items drawn, and such instance-level detail is not captured by the fitted distribution (Figure 7).
+Figure 7: Paired per-episode comparison of EvoScore-direct vs. EvoScore-fitted on the byte-identical real holdout,
+n = 100. The points scatter tightly around the diagonal (57 wins / 1 tie / 42 losses; mean ∆= +0.0033: evolving
+against fitted distribution parameters recovers essentially the full benefit of evolving on the real items.
+Third, there is no distribution-shift cliff. When the synthetic holdout of the fitted variant (its own training
+distribution) is compared with the real holdout, its utilization moves by +0.007 at n = 100, which is inside the
++0.007 to +0.010 band by which the distribution-agnostic baselines also move (the discrete catalogue packs slightly
+denser than the fitted continuous model), and by −0.012 at n = 10, a modest transfer cost where the strongest
+baselines are flat (Figure 8).
+Fourth, the pipeline improvements matter more on real data. The FunSearch reference of Section 4.2, run in both
+regimes on the same pools and budget, reaches 0.8913 (direct) and 0.8847 (fitted) at n = 100 (Table 6, Figure 6).
+20
+
+
+--- Page 21 ---
+Figure 8: Generalization of the fitted setting: mean utilization on the fitted synthetic holdout (light bars) vs. the
+real holdout (dark bars), per method and episode length (top n = 10, bottom n = 100; the methods follow the
+order of Figure 2, with FunSearch-fitted next to EvoScore-fitted; the labels give the signed difference, real minus
+synthetic). EvoScore-fitted moves within the same band as the distribution-agnostic baselines, i.e., there is no
+distribution-shift cliff.
+21
+
+
+--- Page 22 ---
+On the paired holdout, EvoScore-direct beats FunSearch-direct by +0.0084 (64/1/35 W / T / L, p = 6.8×10−6) and
+EvoScore-fitted beats FunSearch-fitted by +0.0117 (80/0/20, p = 7.9 × 10−10), two to three times the 0.40-point
+margin of the synthetic benchmark (Section 5.5). The gap is widest in the fitted regime, which is the deployment
+scenario: FunSearch-fitted is statistically indistinguishable from the best baseline (+0.0009 vs. Relative-Rank,
+54/1/45, p = 0.47), while EvoScore-fitted keeps an edge of +0.0125 over the same baseline. The direct versus fitted
+gap of FunSearch is +0.0066 (62/1/37, p = 2.6 × 10−4), twice the +0.0033 of EvoScore, so the equivalence of the
+second finding is a property of the full pipeline, not of program search as such. At n = 10, EvoScore-direct beats
+FunSearch-direct by +0.0124 (29/49/22, p = 0.044), the two fitted variants do not differ significantly (+0.0054,
+p = 0.12), and FunSearch-fitted falls significantly below the best baseline (−0.0102, p = 0.004): the fitness arg-max
+deployed a program whose validation score was below that of Relative-Rank, precisely the case the validation floor
+exists for.
+The discovered programs continue the pattern of Section 5.3, with one addition worth noting. The fitted n = 100
+program (Listing 5) keeps the Best-Fit skeleton and adds a wall-hugging minimum-side-gap term plus an orientation
+term that penalizes the absolute deviation of the aspect ratio of the candidate from 0.71:
+aspect_ratio_deviation = abs(aspect_ratio - 0.71)
+quaternary_score_ar = -aspect_ratio_deviation * 100
+The constant 0.71 is exactly the fitted mean aspect ratio stated in its prompt context. Context-conditioned prompt-
+ing (Section 3.4, ③) thus demonstrably shapes the discovered rule itself, and not merely its fitness. The direct
+n = 100 program (Listing 6) goes beyond tie-break editing. It reconstructs the skyline from the placed items,
+counts the length of the bottom edge of the candidate that rests on the skyline, and weighs this supported length
+against the top edge of the candidate and its horizontal position:
+height_penalty = top * 1000
+left_bonus = -candidate["x"] * 10
+support_bonus = supported_perimeter * 500
+return support_bonus - height_penalty + left_bonus
+The program thus re-derives a support/adhesion trade-off from the data alone, and it is the strongest evolved
+program in the study. Both programs are presented in Appendix A (Listings 5 and 6).
+5.5
+Comparison with the FunSearch recipe
+The four modifications described in Section 3.4 are measured jointly against the FunSearch reference of Section 4.2,
+which runs the original method with DeepSeek V4 Flash on the same 72 classes, pools and budget. The reference
+is the second row of Table 4, and Figure 10 shows the per-class differences.
+EvoScore gains 0.40 percentage points of utilization over the FunSearch recipe (0.8472 against 0.8433; Wilcoxon
+p = 2.4 · 10−61), a relative improvement of 0.5%: EvoScore wins 2,623 of the 7,200 test episodes, loses 1,525 and
+ties the remaining 3,052, and it wins 50 of the 72 classes against 20 losses. The FunSearch recipe is itself a strong
+method. It ranks second in Table 4 and Figure 2, ahead of every classical rule (0.8433 against 0.8348 for Lowest-
+Top), and it beats the best classical rule in 51 of 72 classes, by 0.49 percentage points per class on average; EvoScore
+beats the same opponent in 60 of 72 classes by 0.89 points. The four departures together thus account for close to
+half of the margin of EvoScore over the classical heuristics. The gap is wider on long episodes (+0.53 points, 0.9087
+against 0.9035, 28 of 36 classes won) than on short ones (+0.27 points, 0.7857 against 0.7830, 22 of 36 classes won,
+2 tied), the pattern already seen in Section 5.2: long streams create more ties to break, and the departures pay off
+where the evolved tie-break has more to decide.
+Figure 10 shows where the two methods part. The 20 classes won by FunSearch are small-margin cases, 12 of
+them ten-item classes, and none is lost by more than 0.8 points, whereas the wins of EvoScore reach 2.3 points and
+concentrate in the heterogeneous medium-width classes. The reference also lacks the deployment guarantee of the
+validation floor: it deploys the fitness-maximizing program of every class, and in 19 of the 72 classes that program
+is below the best classical rule on the test pool, against 10 such classes for EvoScore. On the real logistics data,
+where the reference is run in both regimes, the margin is two to three times larger (Section 5.4, fourth finding).
+Unlike the reference, which draws every proposal from one model, EvoScore changes the model during the search
+(Section 3.4), and the logs show that this mechanism was active in every run. In the main study, the logged fitness
+trajectories imply 293 stagnation-triggered switches over the 72 runs, i.e., 2 to 5 per run. To quantify the use of
+the pool in more detail, the model answering each request was recorded in three repetitions of the search on eight
+of the classes (24 runs, 5,093 requests). All three models were used in every run, with 4 to 15 switches per run
+(7.8 on average), of which 54% were triggered by stagnation and 46% by malformed proposals. DeepSeek V4 Flash
+22
+
+
+--- Page 23 ---
+Figure 9: One real-holdout episode (n = 100) packed by every method (shared vertical scale; a horizontal line marks
+each realized strip height, printed in grid units of 1/1200 W; Max-Contact exceeds the scale and is labeled with its
+height). The two EvoScore panels are outlined and titled in bold. EvoScore-direct attains the lowest strip height
+(2.91 W, utilization 0.901) and EvoScore-fitted the second lowest among the candidate-scoring methods (2.95 W,
+0.890).
+23
+
+
+--- Page 24 ---
+Figure 10: Per-class difference in mean utilization between EvoScore and the FunSearch reference, sorted within
+episode length (left n = 10, right n = 100); class codes as in Figure 3. Bars to the right of zero are classes won by
+EvoScore. EvoScore wins 50, ties 2 and loses 20 classes; the largest loss is 0.8 points and the largest win 2.3 points.
+24
+
+
+--- Page 25 ---
+answered 44% of the requests, Gemini 2.5 Flash Lite 30%, and Qwen3 Coder 26%, and 45%, 31%, and 49% of their
+proposals, respectively, were registered as valid programs. More than half of the requests were thus answered by
+the second and the third model of the pool, i.e., the search did not reduce to its first model.
+6
+Discussion
+6.1
+Mechanisms of performance gains and structural interpretability
+The empirical performance gains achieved by the evolved heuristics stem primarily from tie-breaking refinement.
+While classical seed heuristics perform reliably on primary placement objectives, they lack a principled mechanism
+to distinguish among candidate positions that tie on those objectives. Evolutionary optimization bridges this gap
+by injecting targeted terms designed specifically to resolve such ties.
+Consequently, the advantage is greatest where ties occur frequently and carry significant geometric impact—specifically
+in heterogeneous item mixes and long episodes (Section 5.2). Conversely, homogeneous streams of large items exhibit
+the smallest gains, as a small number of large rectangles leaves little geometric freedom for tie-break optimization.
+This mechanism also explains why the generated algorithms remain interpretable: each component added to the
+scoring formula—such as wall affinity, waste penalty, support bonus, or orientation preference—corresponds to a
+parameter that a human decision maker would easily recognize.
+6.2
+Methodological scope and relation to the literature
+Our findings align well with the rigorous studies discussed in Section 2.3. Consistent with Sim, Renau, and Hart [Sim
+et al., 2025], we do not claim to have discovered a universal heuristic; rather, each evolved heuristic is tailored to
+a specific instance class and tested exclusively on that class.
+Our protocol ensures that any overfitting to the
+evolutionary pool becomes apparent during validation and is not rewarded on the held-out test pool. Following
+Herrmann and Pallez [Herrmann and Pallez, 2026], we do not identify readability with human comprehension;
+instead, we establish—on a program-by-program basis—the modifications made relative to a known seed, which
+manifest as additive tie-breaking terms applied to a classical framework. This contribution therefore represents a
+discovery that remains valid within a leak-free protocol, rather than a disruptive, ungrounded optimization paradigm
+for packing problems.
+6.3
+Practical deployment and operational profile
+From an engineering and deployment perspective, the proposed approach offers a highly efficient operational profile.
+Heuristic discovery is a one-time offline procedure for each distribution class, whereas the deployed model is a
+CPU-only scoring function with microsecond-level execution time. This allows it to replace the placement rule in
+existing packing or cutting software without requiring specialized hardware or new infrastructure. Furthermore,
+the validation threshold acts as an intuitive acceptance test that can be governed by a non-specialist: an evolved
+rule is deployed only if it outperforms the incumbent current classical heuristic on held-out data; otherwise, the
+existing heuristic remains active. If the underlying item distribution shifts significantly over time, operators simply
+re-fit the distribution parameters and re-execute the evolutionary search.
+6.4
+Data efficiency and privacy-preserving synthesis
+A significant advantage of the proposed framework is its sufficiency of distribution parameters, which effectively
+eliminates dependencies on raw operational data. Evolving heuristics against a parametric model fitted to a real
+product catalog yields performance statistically equivalent (within a 1% margin) to evolving directly on raw item
+streams, while consistently outperforming all classical baselines on real held-out instances.
+This characteristic enables privacy-preserving synthesis. Because summary statistics are frequently accessible
+even when raw order logs are proprietary, sensitive, or volatile, third-party developers and internal optimization
+teams can synthesize highly tailored, high-performing heuristics without ever exposing or directly accessing raw
+operational instances.
+6.5
+Threads of validity
+Our study reveals some limitations. First of all, results depend on the execution environment and LLMs act in non-
+deterministic way, therefore re-running the experiments may not reproduce the exact same results. Each instance
+25
+
+
+--- Page 26 ---
+class was evolved once with a single random seed, leaving the variance of search outcomes across multiple seeds
+unmeasured.
+The four extensions over FunSearch (classical warm starts, model switching, context-conditioned
+prompting, and validation floor) were introduced jointly, meaning their individual contributions are not isolated.
+A notable threat to validity is that our study focuses on a 72 instance classes and instances built upon the
+catalog of real-world items from one industry area, which may not be representative of all possible datasets, so
+results should be interpreted in the context of our dataset. Evolved heuristics were evaluated solely on held-out
+instances from their own training class; cross-class transfer and the performance of a single generalist heuristic
+evolved across all classes were not tested (in the sense of Sim, Renau, and Hart [Sim et al., 2025]).
+Finally, while the discovered programs are readable and their tie-break terms can be named, human compre-
+hension was not empirically tested to verify whether a reader can accurately predict program behavior on unseen
+instances.
+7
+Conclusions
+In this paper, we demonstrated that LLM-guided evolutionary program search, utilizing a scoring-function represen-
+tation over a canonical candidate set, yields superior online 2D strip-packing heuristics. Building upon FunSearch,
+we extended the framework with four methodological enhancements: classical warm starts, dynamic model switch-
+ing, context-conditioned prompting, and a validation floor. We benchmarked the evolved heuristics against eleven
+classical baselines and standard FunSearch across both synthetic and real-world logistics datasets.
+Our results
+confirm the effectiveness of EvoScore: the evolved heuristics outperformed all eleven online baselines in paired
+comparisons across 7,200 synthetic test episodes, winning 60 out of 72 instance classes against the strongest class-
+specific competitor. On real-world logistics data, EvoScore not only achieved the highest mean utilization, but also
+demonstrated that evolving heuristics on fitted distribution parameters yields statistically equivalent performance
+to evolving directly on real item streams. Notably, across diverse problem classes, the evolutionary process exhibits
+a consistent structural pattern—preserving the core decision rule of the classical seed while synthesizing compact,
+interpretable tie-breaking terms.
+Future work can proceed along three primary directions: methodology, evaluation, and problem domains. From
+a methodological point of view, it could be interesting to conduct an ablation study to isolate the contributions
+of the four extensions alongside multi-seed search replications, as well as seeding the search with syntactically
+distinct implementations of the same classical rule to evaluate representation sensitivity.
+Incorporating online
+fine-tuning of the LLM generator during the evolutionary loop may further improve search efficiency and solution
+quality. Additionally, integrating out-of-distribution detection with a classical fallback mechanism could enable
+special handling of such instances using a portfolio of heuristics, while adopting risk-sensitive fitness functions (e.g.,
+penalizing variance or tail risk alongside mean performance) can mitigate severe worst-case failures. Regarding
+evaluation, future experiments shall expand to additional data sets of synthetic instances as well as real-world
+logistics data, exhibiting distinct structural properties such as clustered order profiles. Finally, within the broader
+problem domain, the decoupled architecture of EvoScore allows for straightforward extension to related cutting and
+packing problems—including 2D bin packing, pallet loading, and container loading—by replacing the candidate
+generator while leaving the evolutionary search process unchanged.
+References
+[Ali et al., 2024] Ali, S., Ramos, A. G., Carravilla, M. A., and Oliveira, J. F. (2024). Heuristics for online three-
+dimensional packing problems and algorithm selection framework for semi-online with full look-ahead. Applied
+Soft Computing, 151:111168.
+[Asta et al., 2016] Asta, S., Özcan, E., and Parkes, A. J. (2016). CHAMP: Creating heuristics via many parameters
+for online bin packing. Expert Systems with Applications, 63:208–221.
+[Baker et al., 1980] Baker, B. S., Coffman, Jr., E. G., and Rivest, R. L. (1980).
+Orthogonal packings in two
+dimensions. SIAM Journal on Computing, 9(4):846–855.
+[Baker and Schwarz, 1983] Baker, B. S. and Schwarz, J. S. (1983). Shelf algorithms for two-dimensional packing
+problems. SIAM Journal on Computing, 12(3):508–525.
+[Boyar et al., 2017] Boyar, J., Favrholdt, L. M., Kudahl, C., Larsen, K. S., and Mikkelsen, J. W. (2017). Online
+algorithms with advice: A survey. ACM Computing Surveys, 50(2):1–34.
+26
+
+
+--- Page 27 ---
+[Branke et al., 2016] Branke, J., Nguyen, S., Pickardt, C. W., and Zhang, M. (2016). Automated design of produc-
+tion scheduling heuristics: A review. IEEE Transactions on Evolutionary Computation, 20(1):110–124.
+[Burke et al., 2004] Burke, E. K., Kendall, G., and Whitwell, G. (2004). A new placement heuristic for the orthog-
+onal stock-cutting problem. Operations Research, 52(4):655–671.
+[Çetinkaya et al., 2026] Çetinkaya, İ. O., Büyüktahtakın, İ. E., Shojaee, P., and Reddy, C. K. (2026). Discovering
+heuristics with large language models (LLMs) for mixed-integer programs: Single-machine scheduling. Computers
+& Operations Research, 186:107325.
+[Christensen et al., 2017] Christensen, H. I., Khan, A., Pokutta, S., and Tetali, P. (2017). Approximation and
+online algorithms for multidimensional bin packing: A survey. Computer Science Review, 24:63–79.
+[Crainic et al., 2008] Crainic, T. G., Perboli, G., and Tadei, R. (2008). Extreme point-based heuristics for three-
+dimensional bin packing. INFORMS Journal on Computing, 20(3):368–384.
+[Csirik and Woeginger, 1997] Csirik, J. and Woeginger, G. J. (1997). Shelf algorithms for on-line strip packing.
+Information Processing Letters, 63(4):171–175.
+[DeepSeek, 2026] DeepSeek (2026). DeepSeek-V4-Flash: Model card. https://huggingface.co/deepseek-ai/
+DeepSeek-V4-Flash. Accessed: 19 November 2026.
+[Dyckhoff, 1990] Dyckhoff, H. (1990). A typology of cutting and packing problems. European Journal of Operational
+Research, 44(2):145–159.
+[Google, 2025] Google (2025).
+Gemini 2.5 Flash-Lite:
+Model card.
+https://storage.googleapis.com/
+deepmind-media/Model-Cards/Gemini-2-5-Flash-Lite-Model-Card.pdf. Accessed: 19 November 2026.
+[Herrmann and Pallez, 2026] Herrmann, J. and Pallez, G. (2026). An in-depth study of LLM contributions to the
+bin packing problem. ACM Transactions on Evolutionary Learning and Optimization. Article 3821574, published
+online 18 June 2026.
+[Hifi and Zhao, 2026] Hifi, M. and Zhao, J. (2026). A critical review on cutting and packing problems: Recent
+advancements, challenges and applications. Journal of the Operational Research Society, pages 1–47. Published
+online 31 August 2026.
+[Hottung et al., 2026] Hottung, A., Berto, F., Hua, C., Gast Zepeda, N., Wetzel, D., Römer, M., Ye, H., Zago, D.,
+Poli, M., Massaroli, S., Park, J., and Tierney, K. (2026). VRPAgent: LLM-driven discovery of heuristic operators
+for vehicle routing problems. Transactions on Machine Learning Research.
+[Huang et al., 2026] Huang, Q., Ye, F., Shahane, A., Bäck, T., and van Stein, N. (2026). From heuristic selection
+to automated algorithm design: LLMs benefit from strong priors. arXiv preprint.
+[Huq et al., 2025] Huq, S. M., Brito, D., Sikar, D., Child, C., Weyde, T., and Mojumder, R. (2025). Evaluating
+LLMs for combinatorial optimization: One-phase and two-phase heuristics for 2D bin-packing. In NeurIPS 2025
+Workshop on Evaluating the Evolving LLM Lifecycle: Benchmarks, Emergent Abilities, and Scaling.
+[Jylänki, 2010] Jylänki, J. (2010). A thousand ways to pack the bin – a practical approach to two-dimensional rect-
+angle bin packing. Technical report. Dated 27 February 2010; distributed with the RectangleBinPack repository.
+[Kaleta et al., 2025] Kaleta, M., Kołodziejczyk, W., and Zoltowska, I. (2025). Transformer-based placement heuris-
+tic for online 2D strip packing problem. Computers & Industrial Engineering, 210:111464.
+[Kaleta and Śliwiński, 2025] Kaleta, M. and Śliwiński, T. (2025). Neural-driven heuristic for strip packing trained
+with black-box optimization. International Journal of Electronics and Telecommunications, 71(2):387–396.
+[Kaleta and Śliwiński, 2026] Kaleta, M. and Śliwiński, T. (2026). Improving neural-based heuristics for 2D strip
+packing through local search in heuristic space. Neural Computing and Applications, 38(9):337.
+[Karimi et al., 2025] Karimi, P., Rouhana, D., Namyar, P., Kakarla, S. K. R., Arun, V., and Arzani, B. (2025).
+Robust heuristic algorithm design with LLMs. arXiv preprint; also Microsoft Research technical report MSR-
+TR-2025-44.
+27
+
+
+--- Page 28 ---
+[Lange et al., 2026] Lange, R. T., Imajuku, Y., and Cetin, E. (2026). ShinkaEvolve: Towards open-ended and
+sample-efficient program evolution. In The Fourteenth International Conference on Learning Representations
+(ICLR 2026).
+[Liu et al., 2026a] Liu, F., Liu, Y., Zhang, Q., Tong, X., and Yuan, M. (2026a). EoH-S: Evolution of heuristic set
+using LLMs for automated heuristic design. In Proceedings of the AAAI Conference on Artificial Intelligence,
+volume 40, pages 37090–37098.
+[Liu et al., 2024a] Liu, F., Tong, X., Yuan, M., Lin, X., Luo, F., Wang, Z., Lu, Z., and Zhang, Q. (2024a). Evolution
+of heuristics: Towards efficient automatic algorithm design using large language model. In Salakhutdinov, R.,
+Kolter, Z., Heller, K., Weller, A., Oliver, N., Scarlett, J., and Berkenkamp, F., editors, Proceedings of the 41st
+International Conference on Machine Learning (ICML 2024), volume 235 of Proceedings of Machine Learning
+Research, pages 32201–32223. PMLR.
+[Liu et al., 2026b] Liu, F., Yao, Y., Guo, P., Yang, Z., Lin, X., Zhao, Z., Tong, X., Mao, K., Lu, Z., Wang, Z.,
+Yuan, M., and Zhang, Q. (2026b). A systematic survey on large language models for algorithm design. ACM
+Computing Surveys, 58(8):1–32.
+[Liu et al., 2024b] Liu, F., Zhang, R., Xie, Z., Sun, R., Li, K., Hu, Q., Guo, P., Lin, X., Tong, X., Yuan, M., Wang,
+Z., Lu, Z., and Zhang, Q. (2024b). LLM4AD: A platform for algorithm design with large language model. arXiv
+preprint.
+[Lodi et al., 1999] Lodi, A., Martello, S., and Vigo, D. (1999). Heuristic and metaheuristic approaches for a class
+of two-dimensional bin packing problems. INFORMS Journal on Computing, 11(4):345–357.
+[Lv et al., 2026] Lv, H., Lu, N., Zhou, Z., Ong, Y.-S., and Liu, S. (2026). AHD agent: Agentic reinforcement
+learning for automatic heuristic design. arXiv preprint.
+[Lv et al., 2025] Lv, J., Cui, C., Zhang, S., Chen, H., Gong, C., and Liu, J. (2025). Automated heuristic design
+for unit commitment using large language models.
+In 2025 International Power and Electrical Engineering
+Conference (IPEE), pages 1–4. IEEE.
+[Martello et al., 2000] Martello, S., Pisinger, D., and Vigo, D. (2000). The three-dimensional bin packing problem.
+Operations Research, 48(2):256–267.
+[Mezghani et al., 2023] Mezghani, S., Haddar, B., and Chabchoub, H. (2023). The evolution of rectangular bin
+packing problem – a review of research topics, applications, and cited papers. Journal of Industrial and Manage-
+ment Optimization, 19(5):3329–3361.
+[Michailidis et al., 2026] Michailidis, K., Tsouros, D., Dang, N., and Guns, T. (2026). LLM-guided evolutionary
+search for constraint model reformulation to improve solver efficiency. arXiv preprint.
+[Neuenfeldt Júnior et al., 2022] Neuenfeldt Júnior, A., Silva, E., Francescatto, M., Rosa, C. B., and Siluk, J. (2022).
+The rectangular two-dimensional strip packing problem real-life practical constraints: A bibliometric overview.
+Computers & Operations Research, 137:105521.
+[Novikov et al., 2025] Novikov, A., V˜u, N., Eisenberger, M., Dupont, E., Huang, P.-S., Wagner, A. Z., Shirobokov,
+S., Kozlovskii, B., Ruiz, F. J. R., Mehrabian, A., Kumar, M. P., See, A., Chaudhuri, S., Holland, G., Davies,
+A., Nowozin, S., Kohli, P., and Balog, M. (2025). AlphaEvolve: A coding agent for scientific and algorithmic
+discovery. arXiv preprint.
+[Oliveira et al., 2016] Oliveira, J. F., Neuenfeldt Júnior, A., Silva, E., and Carravilla, M. A. (2016). A survey on
+heuristics for the two-dimensional rectangular strip packing problem. Pesquisa Operacional, 36(2):197–226.
+[Qiu et al., 2026] Qiu, J., Zhuang, H., Liu, F., Liu, J., and Zhang, Q. (2026). EvoDR: Evolving dispatching rules
+via large language model for dynamic flexible assembly flow shop scheduling. arXiv preprint.
+[Quan et al., 2025] Quan, G., Sun, M., and López-Ibáñez, M. (2025). Re-evaluating LLM-based heuristic search:
+A case study on the 3D packing problem. arXiv preprint.
+[Qwen Team, 2025] Qwen Team (2025). Qwen3-Coder: Agentic coding in the world. https://qwenlm.github.
+io/blog/qwen3-coder/. Accessed: 19 November 2026.
+28
+
+
+--- Page 29 ---
+[Romera-Paredes et al., 2024] Romera-Paredes, B., Barekatain, M., Novikov, A., Balog, M., Kumar, M. P., Dupont,
+E., Ruiz, F. J. R., Ellenberg, J. S., Wang, P., Fawzi, O., Kohli, P., and Fawzi, A. (2024). Mathematical discoveries
+from program search with large language models. Nature, 625(7995):468–475.
+[Sim et al., 2025] Sim, K., Renau, Q., and Hart, E. (2025). Beyond the hype: Benchmarking LLM-evolved heuristics
+for bin packing. In García-Sánchez, P., Hart, E., and Thomson, S. L., editors, Applications of Evolutionary
+Computation (EvoApplications 2025), Part II, volume 15613 of Lecture Notes in Computer Science, pages 386–
+402, Cham. Springer.
+[Šurina et al., 2025] Šurina, A., Mansouri, A., Quaedvlieg, L. C. P. M., Seddas, A., Viazovska, M., Abbe, E., and
+Gulcehre, C. (2025). Algorithm discovery with LLMs: Evolutionary search meets reinforcement learning. In
+Second Conference on Language Modeling (COLM 2025).
+[von Hippel and Wilhelm, 2025] von Hippel, M. and Wilhelm, M. (2025). Refining integration-by-parts reduction
+of Feynman integrals with machine learning. Journal of High Energy Physics, 2025(5):185.
+[Wäscher et al., 2007] Wäscher, G., Haußner, H., and Schumann, H. (2007). An improved typology of cutting and
+packing problems. European Journal of Operational Research, 183(3):1109–1130.
+[Wei et al., 2019] Wei, L., Wang, Y., Cheng, H., and Huang, J. (2019). An open space based heuristic for the 2D
+strip packing problem with unloading constraints. Applied Mathematical Modelling, 70:67–81.
+[Weindel and Heckel, 2026] Weindel, F. and Heckel, R. (2026). LLM-guided search for deletion-correcting codes.
+Transactions on Machine Learning Research.
+[Wolpert and Macready, 1997] Wolpert, D. H. and Macready, W. G. (1997). No free lunch theorems for optimiza-
+tion. IEEE Transactions on Evolutionary Computation, 1(1):67–82.
+[Wong et al., 2024] Wong, C.-C., Tsai, T.-T., and Ou, C.-K. (2024).
+Integrating heuristic methods with deep
+reinforcement learning for online 3d bin-packing optimization. Sensors, 24(16):5370.
+[Wu et al., 2025] Wu, X., Wang, D., Wu, C., Wen, L., Miao, C., Xiao, Y., and Zhou, Y. (2025). Efficient heuristics
+generation for solving combinatorial optimization problems using large language models. In Proceedings of the
+31st ACM SIGKDD Conference on Knowledge Discovery and Data Mining V.2 (KDD ’25), pages 3228–3239.
+ACM.
+[Xiong et al., 2024] Xiong, H., Guo, C., Peng, J., Ding, K., Chen, W., Qiu, X., Bai, L., and Xu, J. (2024). GOPT:
+Generalizable online 3d bin packing via transformer-based deep reinforcement learning.
+IEEE Robotics and
+Automation Letters, 9(11):10335–10342.
+[Xu et al., 2026] Xu, J.-W., Wei, F.-F., and Chen, W.-N. (2026). RoCo: Role-based LLMs collaboration for auto-
+matic heuristic design. IEEE Transactions on Artificial Intelligence, pages 1–15. Early access.
+[Xu and Yang, 2024] Xu, Y. and Yang, Z. (2024). GraphPack: A reinforcement learning algorithm for strip packing
+problem using graph neural network. Journal of Circuits, Systems and Computers, 33(8):2450139.
+[Yang et al., 2025a] Yang, S., Song, S., Song, R., Cheng, J., Li, Y., and Zhang, W. (2025a). Learning packing-
+and-unpacking synergistic policy via LLM-guided DRL for robust online robotic packing. Advanced Engineering
+Informatics, 68:103572.
+[Yang et al., 2025b] Yang, X., Zhang, L., Qian, H., Song, L., and Bian, J. (2025b). HeurAgenix: Leveraging LLMs
+for solving complex combinatorial optimization challenges. arXiv preprint.
+[Ye et al., 2009] Ye, D., Han, X., and Zhang, G. (2009). A note on online strip packing. Journal of Combinatorial
+Optimization, 17(4):417–423.
+[Ye et al., 2024] Ye, H., Wang, J., Cao, Z., Berto, F., Hua, C., Kim, H., Park, J., and Song, G. (2024). ReEvo:
+Large language models as hyper-heuristics with reflective evolution. In Globerson, A., Mackey, L., Belgrave, D.,
+Fan, A., Paquet, U., Tomczak, J., and Zhang, C., editors, Advances in Neural Information Processing Systems
+37 (NeurIPS 2024), volume 37, pages 43571–43608. Curran Associates, Inc.
+[Zhang et al., 2025] Zhang, S., Liu, S., Lu, N., Wu, J., Liu, J., Ong, Y.-S., and Tang, K. (2025). LLM-driven
+instance-specific heuristic generation and selection.
+29
+
+
+--- Page 30 ---
+[Zhou et al., 2026] Zhou, X., Huang, J., Yang, J., Li, X., and Gao, L. (2026). DSevolve: Enabling real-time adaptive
+scheduling on dynamic flexible job shop with LLM-evolved heuristic portfolios. arXiv preprint.
+30
+
+
+--- Page 31 ---
+A
+Evolved programs of the four examples
+Listings 1–4 reproduce the four evolved programs discussed in Section 5.3 as they were returned by the search and
+selected under the validation floor of Section 3.4. Only the docstring of the function header, which is identical in
+all programs and repeats the interface of Section 3.2, has been removed; the code is otherwise unchanged, including
+the inactive variable gap_penalty in Listing 3. Every program has the signature of the seeds: it receives the strip
+width, the placed items, one candidate placement and the full candidate set, and returns a score, and the candidate
+with the highest score is placed.
+def score_placement(strip_width, placed_items, candidate, all_candidates):
+top = candidate["y"] + candidate["h"]
+min_top = min(c["y"] + c["h"] for c in all_candidates)
+max_top = max(c["y"] + c["h"] for c in all_candidates)
+span = max_top - min_top + 1
+width = candidate["w"]
+left = candidate["x"]
+right = left + width
+left_space = left
+right_space = strip_width - right
+side_penalty = -min(left_space, right_space) * 0.1
+height_penalty = -(top - min_top) / span * 10000
+x_penalty = -candidate["x"] * 0.01
+return height_penalty + side_penalty + x_penalty
+Listing 1: Example 1, Lowest-Top lineage, class moderate aspect ratio, medium width, high aspect-ratio variance,
+high width variance, 10 items.
+def score_placement(strip_width, placed_items, candidate, all_candidates):
+current_max = max((p["y"] + p["h"] for p in placed_items), default=0)
+height_increase = max(0, candidate["y"] + candidate["h"] - current_max)
+# Calculate how well the item sits in a "corner" - items that touch both bottom and side
+touches_left_wall = candidate["x"] == 0
+touches_right_wall = candidate["x"] + candidate["w"] == strip_width
+touches_bottom = candidate["y"] == 0
+touches_placed_item_below = any(
+p["x"] <= candidate["x"] + candidate["w"] and
+p["x"] + p["w"] >= candidate["x"] and
+p["y"] + p["h"] == candidate["y"]
+for p in placed_items
+)
+corner_score = 0
+if (touches_left_wall or touches_right_wall) and (touches_bottom or touches_placed_item_below):
+corner_score = 1000
+# Minimize height increase, then prefer lower placements, then leftmost
+return -(height_increase * 10000 + candidate["y"] * 100 + candidate["x"] - corner_score)
+Listing 2: Example 2, Best-Fit lineage, class square, large, high aspect-ratio variance, low width variance, 10 items.
+def score_placement(strip_width, placed_items, candidate, all_candidates):
+# More compact variant - reuse v0’s logic but adjust weights for balance
+w, h = candidate["w"], candidate["h"]
+x, y = candidate["x"], candidate["y"]
+current_max = max((p["y"] + p["h"] for p in placed_items), default=0)
+height_increase = max(0, y + h - current_max)
+right_margin = strip_width - (x + w)
+# Gap penalty based on items above candidate
+gap_penalty = 0.0
+for p in placed_items:
+if p["x"] < x + w and p["x"] + p["w"] > x and p["y"] + p["h"] <= y:
+gap_overlap = min(p["x"] + p["w"], x + w) - max(p["x"], x)
+if gap_overlap > 0:
+gap_penalty += gap_overlap
+31
+
+
+--- Page 32 ---
+# Edge bonus for touching left/right or being close to already placed items
+edge_bonus = 0.0
+if x == 0 or x + w == strip_width:
+edge_bonus = 50.0
+# Reward horizontal clustering: small gaps to neighbors
+x_gap = strip_width
+for p in placed_items:
+if p["y"] + p["h"] <= y or p["y"] >= y + h:
+# Same vertical band check
+if p["y"] < y + h and p["y"] + p["h"] > y:
+if p["x"] >= x + w:
+x_gap = min(x_gap, p["x"] - (x + w))
+elif p["x"] + p["w"] <= x:
+x_gap = min(x_gap, x - (p["x"] + p["w"]))
+cluster_bonus = -x_gap * 2 if x_gap < 20 else 0
+score = -height_increase * 10000 - y * 50 - x * 5 - right_margin * 3
+score += edge_bonus * 10 + cluster_bonus
+return score
+Listing 3: Example 3, Best-Fit lineage, class square, large, low aspect-ratio variance, high width variance, 100 items.
+def score_placement(strip_width, placed_items, candidate, all_candidates):
+cx, cy, cw, ch = candidate["x"], candidate["y"], candidate["w"], candidate["h"]
+contact = 0.0
+if cy == 0:
+contact += cw
+if cx == 0:
+contact += ch
+if cx + cw == strip_width:
+contact += ch
+for p in placed_items:
+px, py, pw, ph = p["x"], p["y"], p["w"], p["h"]
+h_ov = max(0, min(cx + cw, px + pw) - max(cx, px))
+if h_ov > 0:
+if cy == py + ph:
+contact += h_ov
+if cy + ch == py:
+contact += h_ov
+v_ov = max(0, min(cy + ch, py + ph) - max(cy, py))
+if v_ov > 0:
+if cx + cw == px:
+contact += v_ov
+if cx == px + pw:
+contact += v_ov
+current_height = max([p["y"] + p["h"] for p in placed_items], default=0)
+new_height = max(current_height, cy + ch)
+if not placed_items:
+delta_height = new_height
+else:
+delta_height = new_height - min(p["y"] for p in placed_items)
+score = contact - 5.0 * delta_height
+# Penalize floating items (items with no contact at the bottom)
+if cy > 0:
+has_bottom_contact = False
+for p in placed_items:
+if p["x"] < cx + cw and p["x"] + p["w"] > cx and cy == p["y"] + p["h"]:
+has_bottom_contact = True
+break
+if not has_bottom_contact:
+score -= 50.0
+return score
+Listing 4: Example 4, Max-Contact lineage, class moderate aspect ratio, medium width, high aspect-ratio variance,
+32
+
+
+--- Page 33 ---
+low width variance, 10 items.
+def score_placement(strip_width, placed_items, candidate, all_candidates):
+current_max = max((p["y"] + p["h"] for p in placed_items), default=0)
+height_increase = max(0, candidate["y"] + candidate["h"] - current_max)
+# Primary objective: minimize the increase in strip height.
+primary_score = -height_increase * 100000
+# Secondary objectives:
+# 1. Minimize the y-coordinate of the candidate to fill lower spaces first.
+secondary_score_y = -candidate["y"] * 10
+# 2. Minimize the x-coordinate of the candidate to encourage left filling.
+secondary_score_x = -candidate["x"] * 1
+# Tertiary objective: penalize placements that create large gaps.
+# Compute the horizontal gap to the nearest item on the left and right.
+gap_left = candidate["x"]
+gap_right = strip_width - (candidate["x"] + candidate["w"])
+min_side_gap = min(gap_left, gap_right)
+tertiary_score_gap = -min_side_gap * 5
+# Quaternary objective: aspect ratio consideration.
+aspect_ratio = candidate["h"] / candidate["w"]
+aspect_ratio_deviation = abs(aspect_ratio - 0.71)
+quaternary_score_ar = -aspect_ratio_deviation * 100
+# Combine scores with weighted priorities.
+total_score = (
+primary_score +
+secondary_score_y +
+secondary_score_x +
+tertiary_score_gap +
+quaternary_score_ar
+)
+return total_score
+Listing 5: Fitted n = 100 program of the real-data study, evolved on synthetic instances from the distribution fitted
+to the catalogue.
+def score_placement(strip_width, placed_items, candidate, all_candidates):
+top = candidate["y"] + candidate["h"]
+right = candidate["x"] + candidate["w"]
+# Calculate how much this placement would fill gaps in the skyline
+skyline = {}
+for item in placed_items:
+y_top = item["y"] + item["h"]
+for x in range(item["x"], item["x"] + item["w"]):
+if x not in skyline or skyline[x] < y_top:
+skyline[x] = y_top
+# Count supported perimeter points
+supported_perimeter = 0
+for x in range(candidate["x"], candidate["x"] + candidate["w"]):
+if x in skyline and skyline[x] == candidate["y"]:
+supported_perimeter += 1
+# Prefer placements that are:
+# 1. Lower in height (minimize max height)
+# 2. Further left (better packing towards left)
+# 3. More supported by existing items
+height_penalty = top * 1000
+left_bonus = -candidate["x"] * 10
+support_bonus = supported_perimeter * 500
+return support_bonus - height_penalty + left_bonus
+33
+
+
+--- Page 34 ---
+Listing 6: Direct n = 100 program of the real-data study, evolved on the real items.
+B
+Example generation prompt
+Listing 7 shows one complete generation prompt in the form in which it is sent to the language model, for the class
+of Example 1 (moderate aspect ratio, medium width, high aspect-ratio variance, high width variance, 10 items).
+The prompt consists of a system message, which carries the fixed instruction and the description of the instance
+distribution (③in Section 3.4), and a user message, which carries the program skeleton: the imports of the spec-
+ification, the two best programs drawn from the island renamed score_placement_v0 and score_placement_v1
+in increasing order of fitness, the docstring of the second replaced by “Improved version of score_placement_v0”,
+and the header of score_placement_v2, whose body the model is asked to complete. For illustration, the two
+elites are the Best-Fit seed (v0) and the Lowest-Top seed (v1); during the search, they are whichever programs the
+cluster sampling draws. The model returns only the body of score_placement_v2. The FunSearch reference of
+Section 4.2 sends a similar prompt without the “Problem context” paragraph, and with a different signature of the
+scoring function.
+=== system message ===
+You are an expert Python programmer specialising in combinatorial optimisation.
+Complete ONLY the body of the function shown. Output valid Python indented with 2 spaces.
+Do NOT repeat the function header. Do NOT include markdown fences or any commentary.
+Problem specification:
+- Items arrive online (no lookahead, no relocation, 90-degree rotation allowed).
+- Goal: minimise the final strip height.
+Problem context (the instance distribution you are optimising for):
+- Width ~ Normal(mean=0.15, sd=0.075);
+- Aspect ratio h/w ~ Normal(mean=2.0, sd=1.0);
+- Episode length: 10 items;
+- Strip width: 1 unit (unbounded height).
+=== user message ===
+import numpy as np
+import math
+def score_placement_v0(strip_width, placed_items, candidate, all_candidates):
+"""Score a single candidate placement. Higher is better.
+Args:
+strip_width:
+int
+- width of the strip
+placed_items:
+list of dicts with keys x, y, w, h
+candidate:
+dict with keys x, y, w, h, rid - ONE candidate to score
+all_candidates: list of dicts - ALL candidates being considered
+Returns:
+float - higher score means better placement
+"""
+current_max = max((p["y"] + p["h"] for p in placed_items), default=0)
+height_increase = max(0, candidate["y"] + candidate["h"] - current_max)
+return -(height_increase * 10000 + candidate["y"] * 100 + candidate["x"])
+def score_placement_v1(strip_width, placed_items, candidate, all_candidates):
+"""Improved version of ‘score_placement_v0‘."""
+top = candidate["y"] + candidate["h"]
+min_top = min(c["y"] + c["h"] for c in all_candidates)
+max_top = max(c["y"] + c["h"] for c in all_candidates)
+span = max_top - min_top + 1
+return -(top - min_top) / span * 10000 - candidate["x"]
+def score_placement_v2(strip_width, placed_items, candidate, all_candidates):
+"""Improved version of ‘score_placement_v1‘."""
+34
+
+
+--- Page 35 ---
+Listing 7: An exemplary generation prompt for the class of Example 1: system message and user message as sent
+to the model.
+35

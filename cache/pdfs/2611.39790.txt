@@ -1,0 +1,828 @@
+--- Page 1 ---
+BRAPO: Alternating Belief Refinement and Program Optimization for
+Sample-Efficient LLM-Guided Program Search
+Chengzhang Yu1,*
+Yiming Zhang2,*
+Zhendong Chu3,‡
+Zhanpeng Jin1,†
+1South China University of Technology
+2University of Science and Technology of China
+3Squirrel AI
+zjin@scut.edu.cn
+zc9uy@virginia.edu
+Abstract
+Large language model (LLM)-guided program
+search learns mainly which programs perform
+well. What it learns about why they perform
+well stays in text that no evaluation tests. When
+evaluations are expensive, these untested be-
+liefs limit sample efficiency, because they de-
+cide which candidates are evaluated. We treat
+budget-constrained program search as two in-
+terdependent processes: refining beliefs about
+why programs perform well and optimizing
+programs. We propose alternating belief re-
+finement and program optimization, a frame-
+work in which each round refines predictive
+beliefs with inexpensive pilot experiments be-
+fore the refined beliefs choose a candidate for
+formal evaluation. BRAPO implements this
+framework with LLM agents that state com-
+peting hypotheses, forecast the outcomes of
+their experiments in advance, and revise their
+hypotheses in light of the pilot outcomes. On
+each of two combinatorial optimization tasks
+and two model-training tasks, BRAPO reaches
+higher scores within 10 formal evaluations than
+ShinkaEvolve, AdaEvolve, and BRAPO with-
+out belief refinement. After the pilot exper-
+iments, its forecasts of the formal outcomes
+become more accurate, gaining 0.65 bits of log-
+arithmic score per forecast on average.
+1
+Introduction
+In program search guided by large language mod-
+els (LLMs), a language model repeatedly proposes
+changes to a program, and each proposal is evalu-
+ated automatically (Romera-Paredes et al., 2024;
+Novikov et al., 2025; Lange et al., 2026; Cemri
+et al., 2026). Such a search learns mainly which
+programs perform well. Its understanding of why
+they perform well is kept as text, such as summaries
+of earlier attempts or guidance for later generations
+*Equal contribution.
+†Corresponding author.
+‡Co-corresponding author.
+(Lange et al., 2026; Cemri et al., 2026). This text
+carries the search’s beliefs back into the prompt,
+yet the beliefs make no prediction that an evalu-
+ation could check. Untested beliefs suffice when
+evaluations are cheap, because the search can try
+many programs and keep the best. FunSearch used
+on the order of a million samples (Romera-Paredes
+et al., 2024), and more recent systems still use on
+the order of a hundred evaluations per run (Lange
+et al., 2026; Cemri et al., 2026).
+Recursive
+self-improvement
+(Schmidhuber,
+2007; Chen et al., 2026a) is turning program search
+toward the programs that train models, where each
+evaluation is itself a training run (Wang et al.,
+2026; Chen et al., 2026b). The authors of one
+research agent judge trial and error over hundreds
+of attempts impractical for costly endeavors such
+as pre-training foundation models (Weng et al.,
+2026). A search over such programs can evaluate
+far fewer candidates than it can write, so it must
+choose which to evaluate before seeing their
+scores. Current searches choose mainly by the
+scores of programs already evaluated, building
+new candidates on high-scoring ones drawn from
+an archive (Romera-Paredes et al., 2024; Novikov
+et al., 2025; Lange et al., 2026; Cemri et al.,
+2026).
+A few observed scores say little about
+candidates not yet written, so each choice rests on
+untested beliefs about why programs perform well.
+Systems that already work under such costs screen
+candidates with cheaper evaluations (Cheng et al.,
+2025; Li et al., 2026) or predict their scores with
+learned models (Yu et al., 2026; Liu et al., 2026).
+Both kinds of signal estimate how well candidates
+will score and leave the beliefs untested.
+We
+therefore ask whether LLM-guided program search
+can improve its sample efficiency by explicitly
+constructing, testing, and revising predictive
+hypotheses about why programs perform well.
+We treat budget-constrained program search
+as two interdependent processes: refining beliefs
+1
+arXiv:2611.39790v1  [cs.AI]  29 Nov 2026
+
+
+--- Page 2 ---
+(a) Program search
+learns which programs do well
+(b) Alternating belief refinement and program optimization
+also learns why programs do well
+archive, sampled by score
+insights kept as
+untested text
+LLM writes a candidate
+formal evaluation
+Belief refinement  on the cheap pilot tier
+Program optimization  on the expensive formal tier
+h1
+h2
+h3
+?
+u  unstated
+hypotheses Ht
+h1
+h2
+h3
+u
+frozen forecasts
+chosen for
+informativeness
+utility
+coverage
+outcomes
+pilots ℰt
+weights after
+pilots
+h1 h2 h3 u
+Bayes’ rule
+h1
+kept
+h2 → h4  new
+h3′ modified
+u  unstated
+revised ℬt
++
+candidates are written under ℬt
++
+candidates 𝒦t
+bt
+pooled forecasts
+largest expected
+improvement over bt
+select xt
+yt confirmed
+forecast of xt
+formal evaluation
+record Dt+1: every forecast checked, read next round
+Figure 1: Overview. (a) LLM-guided program search samples programs from an archive by score and keeps its
+insights as untested text. (b) Each round of alternating belief refinement and program optimization first refines
+the beliefs on the cheap pilot tier: the hypotheses and a reserve u for unstated ones freeze their forecasts, pilot
+experiments test these forecasts, Bayes’ rule reweights the hypotheses, and the hypotheses are revised into the
+refined belief state B+
+t . Candidates are then written under B+
+t , and the one with the largest expected improvement
+over the best score so far, bt, goes to the expensive formal tier. The record Dt+1 carries every checked forecast into
+the next round.
+about why programs perform well and optimizing
+programs. A search framed this way looks for bet-
+ter programs and for better beliefs about how to
+find them. We propose alternating belief refine-
+ment and program optimization (Figure 1). Each
+round first refines the beliefs with inexpensive pilot
+experiments. The search then writes candidates
+under the refined beliefs and sends the one with
+the largest expected improvement to an expensive
+formal evaluation. The beliefs consist of hypothe-
+ses about where the best program found so far is
+limited. Each hypothesis forecasts both the pilot
+scores of the ideas proposed in the current round
+and the formal scores of candidates written later,
+so pilot outcomes carry over to programs that do
+not yet exist. Because language models typically
+overstate their confidence (Xiong et al., 2024), ev-
+ery forecast is frozen before its experiment and
+judged by its outcome. Reweighting the hypothe-
+ses by Bayes’ rule only shifts probability among
+those already stated (Murphy, 2026), so the search
+also revises the hypotheses themselves. Language
+models make strongly correlated errors even across
+different models (Kim et al., 2025), so all stated hy-
+potheses can miss the same explanation. A reserve
+in the beliefs stands for the hypotheses that nobody
+has stated.
+BRAPO implements this framework with LLM
+researcher agents, which state competing hypothe-
+ses without seeing one another’s. To decide which
+ideas to pilot, it applies three principles: informa-
+tiveness, utility, and coverage. Across rounds, a
+record keeps every forecast, confirmed or contra-
+dicted, for the researchers to read.
+We evaluate BRAPO on two combinatorial op-
+timization tasks, a route-planning problem from
+ALE-Bench (Imajuku et al., 2025) and maximum
+satisfiability (MaxSAT) (Berg et al., 2024), and
+on two model-training tasks, training a HalfChee-
+tah policy in MuJoCo (Todorov et al., 2012; Tow-
+ers et al., 2025) and a language model on en-
+wik8 (Mahoney, 2006). With the same 10 formal
+evaluations, BRAPO reaches higher scores on all
+four tasks than ShinkaEvolve (Lange et al., 2026),
+AdaEvolve (Cemri et al., 2026), and BRAPO with-
+out belief refinement. On three of the four tasks, it
+exceeds the 10-evaluation scores of ShinkaEvolve
+and AdaEvolve within three formal evaluations.
+The forecasts that decide the formal evaluations
+become more accurate after the pilots, gaining 0.65
+bits of logarithmic score per forecast on average.
+Our contributions are (i) the alternating framework,
+which casts budget-constrained program search as
+interdependent belief refinement and program op-
+timization; (ii) BRAPO, which implements the
+framework with LLM agents; and (iii) experiments
+2
+
+
+--- Page 3 ---
+on four tasks showing higher scores under the same
+formal budget and more accurate forecasts after the
+pilots.
+2
+Alternating Belief Refinement and
+Program Optimization
+2.1
+Problem Formulation
+Let X be the space of programs for a task. The
+formal tier of a task is a fixed set of instances or
+seeds, each with a fixed resource limit. Running
+x ∈X on the formal tier returns its formal score
+s(x) ∈R, where higher is better. We call one
+such run a formal evaluation. The search starts
+from an initial program x0 and may spend T for-
+mal evaluations. It chooses x1, . . . , xT−1 one at
+a time, and each choice can use only the scores
+observed before it. Following a recent formulation
+of LLM-guided program search as score maximiza-
+tion under a computational budget (Cemri et al.,
+2026), we judge the search by the best formal score
+among the programs that it evaluates,
+J = max
+0≤t<T s(xt).
+(1)
+We write bt = maxt′<t s(xt′) for the best score
+before xt is chosen and call the program that attains
+it the current program ˆxt.
+A pilot experiment runs a program x on the pi-
+lot tier and returns its pilot score ˜s(x). The pilot
+tier is a cheaper version of the formal tier, with
+fewer instances or seeds, smaller resource limits,
+or a smaller model. Pilot experiments do not count
+toward T. The pilot experiments Et between the
+formal evaluations of xt−1 and xt have a total cost
+c(Et) that must not exceed a pilot budget C. Pilot
+scores do not enter J, so a pilot experiment can
+raise J only by changing which programs are later
+evaluated formally. As in multi-fidelity optimiza-
+tion (Kandasamy et al., 2019; Klein et al., 2017),
+we assume that pilot scores carry information about
+formal scores.
+Formal evaluations are expensive, so T is far
+smaller than the number of candidates that the
+search can write. Each xt must be chosen by a
+prediction of s(xt). Turning the scores of other
+programs into such a prediction requires beliefs
+about why programs perform well.
+2.2
+Beliefs as Predictive Hypotheses
+In round t, which ends with the formal evalua-
+tion of xt, the search starts from a belief state
+Bt = (Ht, qt, Dt). The belief state consists of a set
+Ht of hypotheses, their weights qt, and a record Dt
+of earlier experiments, forecasts, and outcomes. A
+hypothesis h explains where the current program
+ˆxt is limited and names a measurement that would
+refute it. An idea a suggested by a hypothesis is
+either an improvement idea, which tries to raise the
+score of ˆxt, or a diagnostic, which tests a hypothe-
+sis without trying to raise the score.
+Each hypothesis forecasts two outcomes for ev-
+ery idea. The first is the pilot score Y P
+a , the value
+of ˜s reached by a program that implements a, with
+forecast p(Y P
+a
+| h). The second is the formal
+score Y F
+a of a candidate built on a, with forecast
+p(Y F
+a | h). Through Y F
+a , a hypothesis predicts the
+formal scores of candidates before they are written.
+A pilot experiment run now bears on programs that
+are written only later, through the hypotheses it
+favors. This distinguishes belief refinement from
+screening, which uses cheap evaluations to rank
+candidates that already exist.
+The search cannot state every explanation in ad-
+vance. The weights qt therefore also extend to a
+reserve u for the hypotheses that have not yet been
+stated, with qt(u) = λ ∈(0, 1). We call each
+j ∈Ht ∪{u} a component. The belief state pre-
+dicts each outcome Y , either Y P
+a or Y F
+a , by the
+mixture
+p(Y | Bt) =
+X
+j∈Ht∪{u}
+qt(j) p(Y | j),
+(2)
+where the weights of the stated hypotheses sum to
+1 −λ. Outcomes are independent given the com-
+ponent that generates them. The reserve covers a
+range wider than all stated forecasts, so outcomes
+that every stated hypothesis rules out can still re-
+ceive probability. All forecasts are frozen before
+the experiments they concern are run. Each hypoth-
+esis is therefore judged by the outcomes it predicted
+rather than by the confidence it reports.
+2.3
+Alternating Rounds
+Rounds run for t = 1, . . . , T −1, and each has two
+steps (Algorithm 1).
+Belief refinement.
+In this step, the search keeps
+ˆxt fixed and chooses the pilot experiments Et
+within the budget C by three principles. Infor-
+mativeness favors ideas with a large mutual infor-
+mation I(Z; Y P
+a ) under Eq. (2), where Z ∼qt is
+the component that generates the outcome. Bayes’
+rule moves weight only between components that
+3
+
+
+--- Page 4 ---
+Algorithm 1 Alternating belief refinement and pro-
+gram optimization
+Require: x0, T, C
+1: Evaluate x0 formally and start the record D1
+2: for t = 1, . . . , T −1 do
+Belief refinement
+3:
+State Ht, qt, and ideas; freeze p(Y P
+a | h) and p(Y F
+a |
+h)
+4:
+Choose Et within C by the three principles
+5:
+Run Et and reweight by Eq. (3)
+6:
+Revise the hypotheses into B+
+t
+Program optimization
+7:
+Write Kt; freeze p(Yx | B+
+t ) for x ∈Kt
+8:
+Select xt by Eq. (4) and evaluate it formally
+9:
+Append the forecasts and outcomes to form Dt+1
+10: end for
+11: return the best program evaluated formally
+forecast the outcome differently. Because the com-
+ponents include the reserve, informativeness also
+favors ideas whose outcomes may fall outside every
+stated hypothesis. Beliefs act on J only through
+the candidates that are evaluated formally. Utility
+therefore favors ideas with a large expected gain
+E[Y F
+a | Bt]−bt. Candidates built on such ideas are
+likely to be evaluated. Informativeness and utility
+are both computed from the forecasts in Bt. Cov-
+erage instead favors ideas that differ most from ˆxt
+and from the ideas already chosen, because out-
+comes of different approaches test the premises
+that the stated hypotheses share. The three quan-
+tities are measured in bits, in score units, and as a
+dissimilarity, so each principle fills its own share
+of Et.
+Let At be the ideas that Et runs, and let yP
+a be
+the observed pilot score of a ∈At. The search
+reweights the components by Bayes’ rule,
+wt(j) ∝qt(j)
+Y
+a∈At
+p(yP
+a | j),
+j ∈Ht ∪{u}.
+(3)
+Weight that flows to the reserve flags outcomes
+that no stated hypothesis explains. Reweighting
+cannot supply such an explanation, since it only
+redistributes weight within Ht ∪{u}. The search
+therefore uses the outcomes to revise the hypothe-
+ses, keeping, modifying, or dropping each of them,
+or stating new ones. The result is the refined belief
+state B+
+t , which can contain hypotheses outside
+Ht.
+Program optimization.
+Under B+
+t , the search
+writes candidates Kt that change ˆxt. It forecasts
+the formal score Yx of each candidate x ∈Kt by
+p(Yx | B+
+t ), a mixture over the components of B+
+t
+in the form of Eq. (2). It then evaluates formally
+xt = arg max
+x∈Kt E
+
+(Yx −bt)+ | B+
+t
+
+,
+(4)
+the candidate with the largest expected improve-
+ment over bt (Jones et al., 1998).
+Let yt =
+s(xt) be the formal score of xt. Since bt+1 =
+max(bt, yt) = bt + (yt −bt)+ and J = bT , Eq. (4)
+chooses the candidate that the refined beliefs expect
+to raise J the most in round t. The forecasts and
+outcomes of the round are appended to the record
+to form Dt+1. The hypotheses of round t + 1 are
+based on Dt+1, so confirmed and contradicted fore-
+casts accumulate across rounds. Pilot experiments,
+which do not draw on T, are chosen for what they
+teach the beliefs. Each formal evaluation is spent
+on raising J.
+2.4
+Measuring Belief Refinement
+Frozen forecasts make belief refinement measur-
+able. Suppose that xt builds on an idea a piloted in
+round t. The formal score yt then has two frozen
+forecasts. The pre-pilot forecast p(Y F
+a | Bt) was
+made before the pilots and before xt was written.
+The post-pilot forecast p(Yxt | B+
+t ) is the one that
+chose xt. With the logarithmic score (Gneiting
+and Raftery, 2007), belief refinement in round t is
+measured in bits by
+δt = log2 p(Yxt = yt | B+
+t )
+−log2 p(Y F
+a = yt | Bt).
+(5)
+Each probability in Eq. (5) is taken from a mixture
+that gives weight 0.99 to the forecast and weight
+0.01 to a naive reference forecast built from the cur-
+rent score and the typical size of score changes on
+the same task. The mixture keeps every logarithmic
+score finite. A positive δt means that refinement
+made the beliefs that decide the formal evaluation
+predict its outcome better.
+3
+BRAPO
+BRAPO implements the framework of §2 with
+LLM agents and a host program that carry out
+the rounds of Algorithm 1. Each researcher agent
+states one hypothesis, together with ideas and fore-
+casts. They submit at the same time and see no
+other submission until all are in, so no hypothesis
+is anchored on another’s. The host freezes every
+forecast before any code that it concerns runs. Ex-
+perimenter agents write the code for each selected
+idea and candidate. The host runs this code within
+4
+
+
+--- Page 5 ---
+1
+4
+7
+10
+0.5
+0.6
+0.7
+Best score
+ALE
+1
+4
+7
+10
+0.4
+0.6
+0.8
+MaxSAT
+1
+4
+7
+10
+80
+85
+90
+MuJoCo
+1
+4
+7
+10
+1.55
+1.60
+1.65
+1.70
+1.75
+enwik8 (lower is better)
+Formal evaluations
+ShinkaEvolve
+AdaEvolve
+BRAPO w/o refinement
+BRAPO
+Figure 2: Best score against the number of formal evaluations, averaged over three studies. On enwik8, we report
+bits per byte, where lower is better.
+the resource limits of each tier and scores it. It
+also applies every rule that selects an experiment or
+updates a weight. The LLMs propose and interpret;
+explicit rules do all selection and scoring.
+The host chooses the pilot experiments by the
+three principles of §2.3 and reweights the compo-
+nents by Eq. (3). It then publishes the pilot pro-
+grams, their scores, and the updated weights to all
+researchers. Each researcher revises its hypothesis
+in light of these results and proposes a candidate.
+Every researcher then forecasts the formal score
+of every candidate. The host pools these forecasts
+in the form of Eq. (2), with equal weights on the
+researchers’ forecasts and weight λ on the reserve.
+It selects xt from the pooled forecasts by Eq. (4).
+After the formal evaluation, the host compiles the
+record from the frozen forecasts and the measured
+outcomes. Every researcher reads the record before
+stating the hypothesis of the next round.
+4
+Experiments
+4.1
+Setup
+Tasks.
+The combinatorial tasks are the route-
+planning problem of AtCoder Heuristic Contest
+027 (AHC027) from ALE-Bench (hereafter ALE)
+and MaxSAT on instances from the MaxSAT Eval-
+uation 2024.
+The model-training tasks train a
+HalfCheetah policy in MuJoCo within a fixed num-
+ber of environment steps and a byte-level language
+model on enwik8 within a fixed number of floating-
+point operations. On ALE, the score is the mean
+ratio of a lower bound to the official score over the
+instances. On MaxSAT, it is the mean score of the
+MaxSAT Evaluation 2024 over the instances. On
+MuJoCo, it is the interquartile mean of the return
+over seeds (Agarwal et al., 2021), normalized so
+that a random policy scores 0 and TQC (Kuznetsov
+et al., 2020) trained for one million steps in RL
+Baselines3 Zoo (Raffin, 2020) scores 100. On en-
+wik8, it is the negative of the bits per byte. Each
+task has its own formal tier and cheaper pilot tier
+(§2.1).
+Baselines.
+The first baseline, BRAPO w/o refine-
+ment, is BRAPO without belief refinement. It states
+no hypotheses and runs no pilot experiments, so it
+learns only from formal outcomes. It writes, fore-
+casts, and selects candidates as BRAPO does. The
+other two, ShinkaEvolve (Lange et al., 2026) and
+AdaEvolve (Cemri et al., 2026), are evolutionary-
+search systems that choose what to evaluate mainly
+by score. Each of them runs with its own code.
+Every program that they evaluate, including the
+initial program, is run on the formal tier by the host
+of BRAPO and counts as a formal evaluation. All
+systems start from the same initial program.
+Protocol.
+On each task, every system runs three
+independent searches, which we call studies. Each
+study is compared on its first T = 10 formal eval-
+uations, including that of x0. On MuJoCo, a host
+fault cut three formal evaluations short, and the
+three affected studies are compared up to the for-
+mal evaluation before the fault. Every agent of
+every system uses GLM-5.3-Flash (Z.ai, 2026). In-
+tervals are 95% percentile intervals from 10,000
+resamples of whole studies (Efron and Tibshirani,
+1986).
+4.2
+Results
+BRAPO reaches the best score within 10 formal
+evaluations on all four tasks (Table 1). BRAPO
+improves over BRAPO w/o refinement on every
+task, for example from 0.771 to 0.815 on MaxSAT
+and from 88.8 to 93.5 on MuJoCo. Figure 2 shows
+that the lead appears early. On ALE, MaxSAT, and
+5
+
+
+--- Page 6 ---
+System
+ALE ↑
+MaxSAT ↑
+MuJoCo ↑
+enwik8 ↓
+ShinkaEvolve
+0.616±0.108 0.617±0.144
+92.2±1.7
+1.628±0.069
+AdaEvolve
+0.674±0.037 0.617±0.036
+85.6±6.6
+1.599±0.117
+BRAPO w/o refinement 0.694±0.062 0.771±0.033
+88.8±2.2
+1.606±0.031
+BRAPO
+0.715±0.067 0.815±0.064
+93.5±4.9
+1.548±0.009
+Table 1: Best score within 10 formal evaluations, as the
+mean ± sample standard deviation over three studies.
+On enwik8, we report bits per byte, where lower is
+better.
+enwik8, BRAPO exceeds the 10-evaluation scores
+of both evolutionary-search systems within three
+formal evaluations.
+The gains come through the forecasts that choose
+the formal evaluations. Pooled over the four tasks,
+51 formal evaluations test candidates built on an
+idea piloted in the same round. On their outcomes,
+the post-pilot forecast earns a higher logarithmic
+score than the pre-pilot forecast, by a mean δt
+(Eq. (5)) of +0.65 bits per forecast, with a 95%
+interval of [+0.21, +1.06].
+5
+Conclusion
+Alternating belief refinement and program opti-
+mization moves LLM-guided program search from
+learning which programs perform well to learn-
+ing why they do. It refines predictive beliefs with
+pilot experiments before each formal evaluation.
+BRAPO shows that when formal evaluations are
+scarce, searching for better beliefs is an effective
+way to search for better programs.
+Declaration of Generative AI and
+AI-Assisted Technologies in the Writing
+Process
+During the preparation of this work, the authors
+used AI to assist in drafting and refining the text
+and to help with part of the data verification. After
+using this tool, the authors reviewed and edited all
+of the content and take full responsibility for the
+content of the publication.
+References
+Rishabh Agarwal, Max Schwarzer, Pablo Samuel Cas-
+tro, Aaron Courville, and Marc G. Bellemare. 2021.
+Deep reinforcement learning at the edge of the statis-
+tical precipice. In Advances in Neural Information
+Processing Systems.
+Jeremias Berg, Matti Järvisalo, Ruben Martins, Andreas
+Niskanen, and Tobias Paxian, editors. 2024. MaxSAT
+Evaluation 2024: Solver and Benchmark Descrip-
+tions, volume B-2024-2 of Department of Computer
+Science Series of Publications B. Department of Com-
+puter Science, University of Helsinki, Helsinki.
+Mert Cemri, Shubham Agrawal, Akshat Gupta, Shu
+Liu, Audrey Cheng, Qiuyang Mang, Ashwin Naren,
+Lutfi Eren Erdogan, Koushik Sen, Matei Zaharia,
+Alex Dimakis, and Ion Stoica. 2026. AdaEvolve:
+Adaptive LLM driven zeroth-order optimization.
+arXiv preprint arXiv:2602.20133.
+Mingguang Chen, Licheng Wang, and Bo Qu. 2026a.
+Recursive self-improvement in AI: From bounded
+self-refinement to autonomous research loops. arXiv
+preprint arXiv:2607.07663.
+Yueh-Han Chen, Jiaxin Wen, and Jan Hendrik Kirch-
+ner. 2026b.
+Automated researchers can mitigate
+well-characterized alignment failures. arXiv preprint
+arXiv:2608.28945.
+Junyan Cheng, Peter Clark, and Kyle Richardson. 2025.
+Language modeling by language models.
+In Ad-
+vances in Neural Information Processing Systems.
+Bradley Efron and Robert Tibshirani. 1986. Bootstrap
+methods for standard errors, confidence intervals, and
+other measures of statistical accuracy. Statistical
+Science, 1(1):54–75.
+Tilmann Gneiting and Adrian E. Raftery. 2007. Strictly
+proper scoring rules, prediction, and estimation.
+Journal of the American Statistical Association,
+102(477):359–378.
+Yuki Imajuku, Kohki Horie, Yoichi Iwata, Kensho Aoki,
+Naohiro Takahashi, and Takuya Akiba. 2025. ALE-
+Bench: A benchmark for long-horizon objective-
+driven algorithm engineering. In Advances in Neural
+Information Processing Systems.
+Donald R. Jones, Matthias Schonlau, and William J.
+Welch. 1998. Efficient global optimization of expen-
+sive black-box functions. Journal of Global Opti-
+mization, 13(4):455–492.
+Kirthevasan Kandasamy, Gautam Dasarathy, Junier
+Oliva, Jeff Schneider, and Barnabás Póczos. 2019.
+Multi-fidelity Gaussian process bandit optimisation.
+Journal of Artificial Intelligence Research, 66:151–
+196.
+Elliot Myunghoon Kim, Avi Garg, Kenny Peng, and
+Nikhil Garg. 2025. Correlated errors in large lan-
+guage models. In International Conference on Ma-
+chine Learning.
+Aaron Klein, Stefan Falkner, Simon Bartels, Philipp
+Hennig, and Frank Hutter. 2017. Fast Bayesian op-
+timization of machine learning hyperparameters on
+large datasets. In International Conference on Artifi-
+cial Intelligence and Statistics.
+6
+
+
+--- Page 7 ---
+Arsenii Kuznetsov, Pavel Shvechikov, Alexander Gr-
+ishin, and Dmitry Vetrov. 2020. Controlling overes-
+timation bias with truncated mixture of continuous
+distributional quantile critics. In International Con-
+ference on Machine Learning.
+Robert Tjarko Lange, Yuki Imajuku, and Edoardo Cetin.
+2026.
+ShinkaEvolve: Towards open-ended and
+sample-efficient program evolution. In International
+Conference on Learning Representations.
+Haoran Li, Zengle Ge, Xiaomin Yuan, Yui Lo, Songlin
+Zhou, Jiahua Ying, Haoxin Li, Qianhui Liu, Yuan-
+hang Liu, Jiaqun Liu, Guokai Chen, Mingju Chen,
+Ruinan Wang, Annan Li, Jianmin Wu, Dawei Yin,
+and Dou Shen. 2026. RLDISCOVER: LLM-driven
+co-evolution of reinforcement learning algorithms.
+arXiv preprint arXiv:2610.09218.
+Ximeng Liu, Qianlong Wang, Yingming Mao, Annan
+Li, Yatao Li, Shizhen Zhao, Jianmin Wu, Dawei Yin,
+and Dou Shen. 2026. Janus: An algorithm-evaluator
+co-evolution framework for LLM-driven discovery
+under expensive evaluation budgets. arXiv preprint
+arXiv:2608.08189.
+Matt
+Mahoney.
+2006.
+Large
+Text
+Compres-
+sion Benchmark. https://mattmahoney.net/dc/
+text.html.
+Kevin Murphy. 2026.
+Model Discovery Agent:
+LLM-assisted Bayesian experiment design for data-
+efficient discovery of mechanistic world models.
+arXiv preprint arXiv:2608.09696.
+Alexander Novikov, Ngân V˜u, Marvin Eisenberger, Em-
+ilien Dupont, Po-Sen Huang, Adam Zsolt Wagner,
+Sergey Shirobokov, Borislav Kozlovskii, Francisco
+J. R. Ruiz, Abbas Mehrabian, M. Pawan Kumar, Abi-
+gail See, Swarat Chaudhuri, George Holland, Alex
+Davies, Sebastian Nowozin, Pushmeet Kohli, and
+Matej Balog. 2025. AlphaEvolve: A coding agent for
+scientific and algorithmic discovery. arXiv preprint
+arXiv:2506.13131.
+Antonin Raffin. 2020. RL Baselines3 Zoo. https:
+//github.com/DLR-RM/rl-baselines3-zoo.
+Bernardino
+Romera-Paredes,
+Mohammadamin
+Barekatain,
+Alexander Novikov,
+Matej Balog,
+M. Pawan Kumar, Emilien Dupont, Francisco J. R.
+Ruiz, Jordan S. Ellenberg, Pengming Wang, Omar
+Fawzi, Pushmeet Kohli, and Alhussein Fawzi. 2024.
+Mathematical discoveries from program search with
+large language models. Nature, 625(7995):468–475.
+Jürgen Schmidhuber. 2007. Gödel machines: Fully self-
+referential optimal universal self-improvers. In Arti-
+ficial General Intelligence, pages 199–226. Springer,
+Berlin, Heidelberg.
+Emanuel Todorov, Tom Erez, and Yuval Tassa. 2012.
+MuJoCo: A physics engine for model-based control.
+In IEEE/RSJ International Conference on Intelligent
+Robots and Systems.
+Mark Towers, Ariel Kwiatkowski, Jordan Terry, John U.
+Balis, Gianluca De Cola, Tristan Deleu, Manuel
+Goulão, Andreas Kallinteris, Markus Krimmel, Ar-
+jun KG, Rodrigo Perez-Vicente, Andrea Pierré,
+Sander Schulhoff, Jun Jet Tai, Hannah Tan, and
+Omar G. Younis. 2025. Gymnasium: A standard
+interface for reinforcement learning environments.
+In Advances in Neural Information Processing Sys-
+tems.
+Zijun Wang, Zewen Liu, Minhua Lin, Zhaotian Weng,
+Zhan Shi, Bing He, Yisi Sang, Dakuo Wang, Benoit
+Dumoulin, Wei Jin, Yuyin Zhou, Cihang Xie, and
+Hanqing Lu. 2026. Language models as AI research
+world models. arXiv preprint arXiv:2610.12235.
+Yixuan Weng, Minjun Zhu, Qiujie Xie, QiYao Sun,
+Zhen Lin, Sifan Liu, and Yue Zhang. 2026. DeepSci-
+entist: Advancing frontier-pushing scientific findings
+progressively. In International Conference on Learn-
+ing Representations.
+Miao Xiong, Zhiyuan Hu, Xinyang Lu, Yifei Li, Jie
+Fu, Junxian He, and Bryan Hooi. 2024. Can LLMs
+express their uncertainty? An empirical evaluation
+of confidence elicitation in LLMs. In International
+Conference on Learning Representations.
+Zhongwei Yu, Yan Song, Xue Yan, Anjie Liu, Xingyu
+Lu, Yihang Chen, Huichi Zhou, Siyuan Guo, Lu-
+oyang Sun, Sihan Chen, Xiangning Yu, and Jun
+Wang. 2026. Large discovery models: Empirically-
+grounded model-based open-ended search. arXiv
+preprint arXiv:2608.15669.
+Z.ai. 2026. GLM-5.3-Flash. https://huggingface.
+co/zai-org/GLM-5.3-Flash. Accessed 2026-11-
+23.
+7

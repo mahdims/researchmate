@@ -1,0 +1,2176 @@
+--- Page 1 ---
+DISCOVERING PRACTICAL ALGORITHMS FOR
+LEAST SQUARES USING LANGUAGE MODELS
+Marco Pirazzini∗
+Yale University
+marco.pirazzini@yale.edu
+Robert Tjarko Lange
+Sakana AI
+robert@sakana.ai
+ABSTRACT
+Least squares is a central problem in scientific computing with applications across
+many domains such as the natural and social sciences. The design and imple-
+mentation of state-of-the-art algorithms for solving least squares are often based
+on worst-case theoretical analysis and tailored to provide numerically stable solu-
+tions. These principles are often too conservative in real-world settings, incurring
+severe runtime slowdowns. Manually designing per-use-case algorithm imple-
+mentations, on the other hand, requires domain knowledge and tedious trial-and-
+error. In this work, we leverage recent progress in large language model-guided
+automated discovery to automate the design of practical algorithms for numerical
+linear algebra applications. More specifically, our methodology frames the search
+for practical least squares algorithms as a meta-discovery problem: given a family
+of downstream solver tasks, we combine language model-guided algorithm evo-
+lution with robust meta-evaluation accounting for runtime and solver accuracy.
+We demonstrate the effectiveness and flexibility of our framework by discovering
+faster practical algorithms across an extensive list of synthetic and real-world least
+squares tasks. The discovered algorithms are 2× faster than optimized baselines
+on large kernel regression tasks from the SUSY dataset for high-energy particle
+physics classification with up to one million rows. Additionally, we analyze the al-
+gorithms discovered by our framework and decompose the runtime improvements
+across algorithmic changes, hyperparameter optimization, and code engineering.
+1
+INTRODUCTION
+Data-driven fitting of a linear relationship by minimizing the squared errors is one of the most
+studied problems in scientific computing, with wide-ranging applications including machine learn-
+ing (Hastie et al., 2009; Rudi et al., 2017), economics (Wooldridge, 2009), physics (Bevington &
+Robinson, 2003; Aster et al., 2005), medical sciences (Hansen et al., 2021; Vittinghoff et al., 2005),
+astronomy (Feigelson & Babu, 2012) and many more. This is known as the least squares problem
+(LS), where given a matrix A ∈Rm×n with m > n and a vector b ∈Rm, the goal is to find
+x∗= arg min
+x∈Rn ∥Ax −b∥2
+2.
+(1)
+Many algorithms with strong theoretical guarantees have been developed to solve this problem, such
+as backward-stable direct solvers based on QR or SVD factorization (Golub, 1965), faster but less
+accurate direct solvers based on the Cholesky factorization of the Gram matrix (Golub & Van Loan,
+2013), and randomized preconditioned iterative algorithms based on sketching (Murray et al., 2023).
+They have highly optimized software implementations in C/Fortran that are directly wrapped and
+made available in popular programming languages (Dongarra et al., 1990; Anderson et al., 1999).
+Despite the maturity of this field from both a mathematical and software perspective, the gap be-
+tween theory and practice is wide when it comes to runtime speed (Figure 1, right). Many algorithms
+and implementations are developed with a worst-case perspective, where the priority is to find nu-
+merically stable high-accuracy solutions on all inputs. This leads to conservative choices that are
+often excessively slow for practical applications. The worst-case viewpoint is ill-suited to bridge
+∗Corresponding author. Work performed during an internship at Sakana AI.
+1
+arXiv:2611.40024v1  [math.NA]  29 Nov 2026
+
+
+--- Page 2 ---
+Figure 1:
+Left. Given a specific family of least squares problem classes, we run LLM-guided
+evolution to discover faster practical algorithms tailored to the task. Right. The method discovers
+algorithms faster than established baselines on a variety of tasks, for example, where we vary the
+target accuracy level for large ill-conditioned matrices with size (20000, 2000) and conditioning
+106. The best baseline changes with the task, but our framework adapts to the task and can discover
+tailored improvements that are especially large in low-accuracy regimes.
+this gap: the space of feasible LS solvers is large and includes a variety of algorithmic families
+with different trade-offs. Overly conservative worst-case settings often neglect better algorithmic
+designs, which outperform on (still broad) application domains.
+Human researchers are limited by time and domain knowledge and hence often do not spend suitable
+amounts of time optimizing the tools used. Given the advent of automated LLM-guided algorithm
+discovery, we argue that investing some time in searching for a better task-specific algorithm is now
+more worthwhile, and can lead to significant runtime improvement for downstream solves. Here, we
+frame the problem of designing dedicated LS algorithms as a meta-discovery problem (Figure 1):
+given a process for generating task instances, we leverage offline test-time scaling with verifier
+feedback information to discover suitable high-performance algorithms.
+We demonstrate that this approach is capable of finding runtime improvements across a variety of
+accuracy levels and across different problem instance families. The cost of the discovery process can
+later be amortized by using the resulting optimized algorithm to solve the downstream task repeat-
+edly. We thereby move from a worst-case to a practical-case perspective on algorithm design for
+least squares. In a practical least squares task, a user has a specific workload that generates instances
+from a fixed data-generating process. Average-case analysis in which one analyzes an algorithm on
+random inputs avoids some pitfalls of worst-case analysis, but can lead to poor algorithms for in-
+puts generated by different processes. Therefore, the design of truly practical algorithms must be
+data-driven, where the resulting algorithm is adapted to instances from the data-generating process
+of the given task. In summary, we leverage the recent developments in LLM-guided evolutionary
+search to discover faster practical algorithms tailored to specific applications (Section 3). The main
+contributions of our work are the following:
+• Worst-case versus practical-case LS algorithm design framework (Section 3): We in-
+troduce an applied perspective to algorithm design and demonstrate how to illuminate the
+space of least squares algorithms. To the best of our knowledge, this provides the first
+systematic study of LLM-guided algorithm evolution applied to practical LS problems.
+• Runtime improvement discoveries (Section 4): Our method discovers faster algorithms
+for a wide array of synthetic LS problems, real-world tasks and target solution accuracy
+levels. The efficiency gains are especially strong for large-scale or low-accuracy settings.
+• Generalization & discovery analysis (Section 5): Our method can be flexibly applied to
+diverse settings and requires minimal work to customize. Additionally, we demonstrate that
+2
+
+
+--- Page 3 ---
+the discovered algorithms generalize beyond the meta-training task distribution. Finally, we
+deconstruct algorithmic improvements and contrast LLM-guided discovery with black-box
+hyperparameter tuning.
+2
+BACKGROUND AND RELATED WORK
+Least Squares Solvers.
+Least squares is a well-studied computational problem with several algo-
+rithmic families developed to find good solutions. A standard robust solver for (1) when the matrix
+has full column rank is based on a Householder QR decomposition followed by a triangular solve
+(Golub, 1965):
+A = QR
+x∗= R−1Q⊤b
+Other direct methods are based on pivoted QR, SVD, or Cholesky on the Gram matrix A⊤A (see
+Bj¨orck (2024) for a modern treatment). Sketching can be used to speed up direct methods or pre-
+conditioned iterative methods such as conjugate gradient on the normal equations (CGLS, Hestenes
+& Stiefel, 1952) or LSQR (Paige & Saunders, 1982). The core idea consists of drawing a random
+matrix S ∈Rd×m with n ≤d < m, and compressing the information of A into the smaller ma-
+trix As = SA (Murray et al., 2023; Martinsson & Tropp, 2020). A simplified description of a
+sketch-and-precondition algorithm running for k iterations with a QR-based preconditioner is the
+following.
+As = QsRs
+y0 = Q⊤
+s Sb =⇒x0 = R−1
+s y0
+(sketch-and-solve solution)
+yk = LSQR
+ AR−1
+s , b; y0, k
+
+xk = R−1
+s yk
+(sketch-and-precondition solution)
+Early work on randomized preconditioners by Rokhlin & Tygert (2008) led to faster practical algo-
+rithms (Avron et al., 2010; Meng et al., 2014; Cartis et al., 2021). More recent works on adaptive
+preconditioners (Huh et al., 2026) and backward-stable randomized solvers (Epperly et al., 2026)
+recommend sparse sketching and warm-starting as defaults for fast algorithms.
+LLM-Guided Evolutionary Program Discovery.
+LLM-guided evolutionary search as a tool for
+algorithm discovery offers an alternative avenue to traditional genetic programming or Reinforce-
+ment Learning for optimizing over the space of algorithms by representing them as computer pro-
+grams and leveraging LLMs as mutation operators. This is a very active research area popularized
+by FunSearch (Romera-Paredes et al., 2024) and refined by many works including AlphaEvolve
+(Novikov et al., 2025), OpenEvolve (Sharma, 2025), ShinkaEvolve (Lange et al., 2026), and Sky-
+Discover (Liu et al., 2026). Even more recently, A¨ıt Aoudia et al. (2026) extended these ideas by
+using coding agents instead of individual API calls. Most applications of LLM-guided search to
+mathematics and theoretical computer science focus on evaluating the output of the algorithms (e.g.,
+as a certificate for some inequality), rather than properties of the algorithm itself; see Georgiev
+et al. (2025). AlphaEvolve (Novikov et al., 2025) and AlgoTuner (Press et al., 2025) study tasks
+where the goal is to optimize the algorithm’s runtime, but neither considers general least squares
+problems. LLM-guided evolutionary algorithms have also been studied in the context of Kalman
+filtering (Greenberg et al., 2023; Saketos et al., 2026).
+Algorithm Discovery for Least Squares.
+A closely related work on data-driven discovery of
+practical algorithms for least squares is Cho et al. (2025).
+Their approach leverages Gaussian
+Process-based black-box tuning to find favorable parameter configurations for a certain family of
+sketch-and-precondition algorithms. Their approach requires specifying the hyperparameters, cat-
+egorical variables, and admissible values a priori, and is only studied in the context of randomized
+iterative algorithms. Generalizing this to fully capture the space of algorithms for least squares
+and the available hardware/software details is laborious and very difficult to achieve. Our approach
+provides a flexible alternative: algorithms are represented as computer programs and evolved using
+frontier LLMs.
+3
+
+
+--- Page 4 ---
+More recently, Xiong et al. (2026) used reinforcement learning to discover symbolic programs
+from a specified curriculum of increasingly difficult tasks. Their method succeeds in re-discovering
+known high-level algorithms, which highlights the interpretability of symbolic program discovery.
+Our settings are different in that we do not specify the prescribed sequence of algorithmic properties
+via a curriculum, and we use LLM-guided evolution to find a faster practical algorithm tailored to the
+task of interest. We will see that the algorithms discovered by our framework are also interpretable.
+3
+TASK & DISCOVERY METHODOLOGY
+The main methodological contribution of our work consists in designing a simple framework for
+evaluating the efficiency of algorithms on a specific task of interest, provided such task has a way
+to verify that the output of the algorithm satisfies the target. This applies well beyond least squares,
+but we focus on this application for its practical relevance. In Section 4, we provide evidence that
+our method works well with minimal changes across a wide range of least squares problems.
+Least Squares Algorithm Discovery Tasks.
+We define a least squares task as the tuple T =
+(Itrain, Itest, ε, msg), where Itrain = {((A1, b1), x∗
+1), ..., ((AK, bK), x∗
+K)} and Itest are sets of least
+squares data instances, ε > 0 is the accuracy target and msg is a natural language description of
+the task. Itrain is used during the meta-discovery phase to “train” an algorithm for T , while Itest
+acts as a set of held-out instance-solution pairs, which are used to study the generalization quality
+of the discovered algorithm. Throughout this paper, we focus on dense, full-rank and inconsistent
+(i.e. ∥Ax∗−b∥> 0) least squares problems. There are different notions of accuracy for a solution
+to a least squares problem as in (1). In this paper, we follow the standard (1 + ε)-approximation
+criterion in randomized numerical linear algebra (Clarkson & Woodruff, 2017) and consider the
+relative residual ratio:
+fres(x) = ∥Ax −b∥2
+∥Ax∗−b∥2
+.
+(2)
+We say that an algorithm A is feasible for solving the task T if the output of A on all instances of T
+satisfies fres ≤1 + ε. Other important notions of accuracy for least squares algorithms are forward
+error and backward error, and many of the baselines discussed above are designed to minimize these
+errors. Modifying the notion of feasibility according to these metrics is straightforward.
+LLM-Guided Program Evolution Framework.
+We explore the space of algorithms for a given
+least squares task T , which is a large and non-differentiable search space. Two components are
+needed to successfully optimize over this space: a way to effectively explore it by generating candi-
+date algorithms (C1), and a way to accurately and robustly score a candidate algorithm (C2).
+Traditionally, this search was done manually by human hypothesis testing. Here, we aim to automate
+the design of suitable algorithms based on automated iterative program refinement. Due to their
+strong coding and mathematical reasoning capabilities, modern LLMs offer a very interesting black-
+box sampling oracle for component (C1). The first natural thing to try is to just sample many times
+from (an ensemble of) LLMs and keep the best program (best-of-N). A different approach is to
+use test-time scaling frameworks inspired by evolutionary computation to balance exploration with
+exploitation of different ideas already attempted. We adopt the latter (Lange et al., 2026) but validate
+other alternatives (see Appendix C). The initial program used for every task presented in this paper
+was always the same: a randomized preconditioned iterative algorithm using a sparse sketch to
+build the preconditioner followed by LSQR. The task description “msg” was essentially fixed, with
+minimal changes describing the desired accuracy target, see Appendix B for more details.
+The natural candidate for component (C2) is the typical runtime of the algorithm on the target
+matrices, conditional on the output of the algorithm achieving sufficient accuracy. This poses several
+challenges, because measuring program runtime directly often gives a very noisy estimate of true
+runtime, due to the state of the machine at the moment of running (e.g. contention, thermal state,
+cold vs warm cache, etc.).
+The Least-Squares Discovery Objective Function.
+Let A be the algorithm currently being eval-
+uated, A0 be the initial algorithm, and T be the task of interest as defined in Section 3. For training
+matrices (Ai, bi) in T , we run algorithms A and A0 R times, and let tA(i, r) be the runtime of
+4
+
+
+--- Page 5 ---
+A(Ai, bi) on run r. Let ρ(i, r) =
+tA(i,r)
+tA0(i,r) be the ratio of the runtime of the current program over the
+starting one, then we define the log geometric-mean speedup of A as
+f(A) = −1
+K
+K
+X
+i=1
+log2 (medianr=1,...,R(ρ(i, r)))
+(3)
+Focusing on the ratio ρ relative to a fixed algorithm instead of raw runtime t has two benefits. First,
+the normalization provides a scale-invariant objective, which gives each instance equal weight in
+terms of multiplicative speedup over A0. Second, re-timing the initial program each time lowers the
+fluctuations due to machine contention at each generation. Similarly, running an algorithm R times
+has two benefits. First, many practical least squares algorithms are randomized, so we can increase
+our confidence in the algorithm’s correctness by running multiple trials. Second, taking the median
+among restarts reduces the timing noise.1 More details on other measures taken to reduce runtime
+noise are in Appendix B.
+Some candidate algorithms might fail to reach the target accuracy ε on all matrices and all runs.
+A simple way to deal with incorrect programs is to assign score −∞, but this is too non-smooth
+and does not allow close-to-working ideas to survive. We say that an instance (Ai, bi) is “solved”
+by A if all R runs reach the desired accuracy fres ≤1 + ε, and “unsolved” otherwise, and we
+add a soft penalty that gracefully degrades with the number of unsolved instances. Let S be the
+subset of solved instances, τ < 0 be a parameter demarcating the threshold between correct and
+incorrect algorithms, and g(A, S) > 0 be a penalty function defined in Appendix B. Consider the
+score function
+score(A) =
+max{f(A), τ}
+if |S| = K
+τ −g(A, S)
+if |S| < K
+(4)
+Our discovery framework combines (C1) and (C2) by using ShinkaEvolve (Lange et al., 2026) to
+generate algorithms A with evaluation function (4). The only information from T that is exposed
+to the LLM are msg, ε and some aggregate information from Itrain such as average instance size or
+conditioning, while the full instances and solutions inside Itrain are used privately by the evaluator to
+compute the score (4). Itest is only used for held-out testing.
+The total computational cost of the discovery framework consists of 2RK least squares solves per
+candidate evaluation, excluding the cost of collecting the instances in Itrain and computing their ref-
+erence solutions. The exact time required varies depending on the configuration chosen and the
+complexity of the task considered, and the amount of time waiting for a response from the LLM
+queries. For example, large-scale, high-accuracy tasks take longer to be solved so they make the
+whole discovery pipeline slower. Moreover, if someone has a machine with very controlled min-
+imal contention, they can speed up evaluation by removing co-timing or reducing the number of
+repeats. As a representative, the tasks discussed in Figure 3 below required on average around 3
+hours to produce the final algorithm, using around $10 in API spend. The dollar cost was consis-
+tently around that amount on all experiments discussed below, because it depends mostly on the
+number of generations, which is fixed to N = 200.
+A precise breakeven point for the number of downstream solves depends on the task and the baseline
+chosen for comparison, and it can range between 500 solves for the large-scale SUSY task against a
+robust baseline and around 70000 for the smaller synthetic tasks against an optimized baseline. One
+rarely has that many problems sitting and waiting to be solved all at once, but new instances might
+arrive over the course of days or weeks, and in that case a one-time discovery process running for a
+few hours (e.g. overnight) can be extremely beneficial.
+4
+DISCOVERING PRACTICAL LS ALGORITHMS
+Experimental Setup & Baselines.
+Our discovery framework supports a variety of hardware and
+programming languages, but in this paper we focus on CPU and Python (see Appendix A for more
+1The minimum is a popular choice of aggregator for dealing with runtime noise, because contention can
+only make programs slower. We choose the median because some algorithms are randomized and it removes
+outliers and avoids selecting lucky seeds.
+5
+
+
+--- Page 6 ---
+details). We generate synthetic instances A ∈Rm×n and b ∈Rm with ∥A∥2 = ∥b∥2 = 1 as follows.
+First, choose a condition number κ ≥1 and fix the optimal residual value to r∗= 0.01.
+1. Sample two random matrices with orthonormal columns U ∈Rm×n and V ∈Rn×n.
+2. Generate a list of singular values 1 = σ1 ≥σ2 ≥... ≥σn ≥0 decaying exponentially as
+σi = κ−i−1
+n−1 , and set Σ = Diag(σ). Set A = UΣV ⊤.
+3. Let w ∈Rn be a random vector on the unit sphere, u be a unit vector orthogonal to the
+column space of A, and set b = r∗u +
+p
+1 −(r∗)2Uw. This implies that ∥b∥= 1, the
+optimal residual is r∗, and x∗=
+p
+1 −(r∗)2V Σ−1w.2
+We consider several synthetic tasks, varying different parameters such as matrix size, condition
+number, and target accuracy. We compare the discovered programs with several state-of-the-art
+baselines (Appendix D):
+• QR: Householder-QR decomposition based on the LAPACK driver “gels”, which is the
+robust full-rank reference solver for the task.
+• Cholesky: Direct solver for the normal equations based on the Cholesky decomposition of
+the Gram matrix, which is the fast direct baseline.
+• Blendenpik (Avron et al., 2010): We set the embedding dimension d = 2n and warm-start
+the iterative algorithm to the sketch-and-solve initialization.
+• LSQRsparse: A sparse sketch followed by preconditioned LSQR. This replaces the sub-
+sampled trigonometric sketching operator used in Blendenpik with an OSNAP sketch of
+dimension d = 3n and column sparsity s = 8 (Nelson & Nguyˆen, 2013). This baseline is
+inspired by recent randomized solvers (Epperly et al., 2026; Huh et al., 2026), but it is more
+suitable to the practical settings discussed in this paper, see Appendix D for more details.
+The initial program used for all tasks is very similar to this baseline (Appendix B).
+Throughout all our synthetic tasks, we use 20 instances in the training phase, and we report the aver-
+age runtime of the discovered algorithm on a disjoint set of 10 test instances. As discussed in Section
+3, we focus on relative residual ratio fres as our primary notion of accuracy, but in some practical
+applications one might be interested in forward or backward error. We explore the robustness of our
+discovered algorithms to other notions of accuracy in Appendix I.
+As a real-world application, we also apply our discovery framework to the SUSY dataset (Whiteson,
+2014), which is used as a benchmark to detect exotic particles from high-energy collisions in particle
+physics (Baldi et al., 2014). We consider the kernel regression problem following Epperly (2024)
+with n = 2000 features. This is a naturally dense tall least squares problem, and discovering faster
+tailored algorithms might help researchers classify more collisions efficiently. 3
+Single-Task LS Discovery Results.
+The first synthetic task consists of matrices with size m =
+30000 and n = 2000, condition number κ = 106, and target accuracy ε = 10−4. This is a relatively
+large ill-conditioned task which needs to be solved with medium accuracy. During the exploration
+phase, the LLM-guided framework proposes and evaluates many programs, with fast improvement
+in the first few iterations but also sustained progress in the late stages (see Figure 2, left). The
+discovered algorithm is a sketch-and-precondition iterative algorithm, but differs substantially from
+the initial one, and it is 1.42× faster than the best baseline on the test set (see Figure 2, right).
+It uses a sparse sketching operator of dimension 3n and 1 non-zero per column, followed by a
+Cholesky preconditioner which falls back to QR if the Gram matrix loses positive definiteness, and
+then preconditioned Conjugate Gradient (CGLS) instead of LSQR, together with many low-level
+optimizations. Moreover, the stopping rule also differs from the one typical in CGLS (Appendix G).
+2This ensures Ax∗is isotropic on the column space of A, so iterative algorithms do not have unusually
+fast convergence due to alignment between solution and singular vectors. As usual, there will be some floating
+point error in the stored x∗that degrades with κ.
+3We omit the error bars because all runtimes are within 1 −3% of the average for all synthetic tasks. More
+fine-grained performance statistics are discussed in Appendix H.
+6
+
+
+--- Page 7 ---
+Figure 2: Left. Evolution of the search performance scores during the LLM-guided discovery
+phase. We observe initial rapid runtime performance improvements with sustained minor tuning.
+Right. Performance of the discovered algorithm against the baselines. The discovered sketch-and-
+precondition algorithm outperforms all considered baselines, with 1.42× to 5.77× speedup.
+Multi-Task LS Discovery Results.
+To study the flexibility of our method, we considered a
+grid of neighboring tasks, where we vary matrix size and condition number, with (m, n) ∈
+{(20000, 1000), (20000, 2000), (30000, 2000)} and κ ∈{102, 106, 1010}. The best baseline for
+all tasks considered here with κ < 1010 is always Cholesky on the normal equations, although this
+is not a robust solver because it fails to reach the desired accuracy at large condition numbers. The
+best baseline for ill-conditioned matrices is the randomized preconditioner from a sparse sketch. Our
+framework discovers faster algorithms for all these tasks, which are up to 1.73× faster than the best
+baseline for size (20000, 2000) and condition number 102. This is shown in Figure 3, together with
+the performance of the program discovered at size (30000, 2000) and condition number 106. This
+shows that the discovered algorithms can be empirically robust and perform better than the baselines
+across different tasks.
+Figure 3: Test-set performance comparison between baselines and in-task discovered algorithms
+(solid black line) and a fixed discovered algorithm (dashed black line), across a variety of tasks.
+Our framework discovers comparable or faster algorithms across all tasks, and these algorithms
+generalize well outside the task they were trained on.
+As a third synthetic experiment, we fix matrix size (20000, 2000) and condition number 106, and
+vary the target accuracy level ε ∈{1, 10−2, 10−4, 10−6, 10−8, 10−10}. Again, we observe a transi-
+tion where direct Cholesky is the fastest baseline when the task solvability is far from the accuracy
+floor, and then fails as the required accuracy is tighter. The discovered algorithms tie or beat every
+baseline in every task again, as shown in Figure 1.
+7
+
+
+--- Page 8 ---
+Real-World LS Discovery Results.
+Beyond the previously studied synthetic tasks, we investigate
+the usefulness of our proposed workflow in an applied real-world setting. Using the SUSY dataset
+(Whiteson, 2014) for high-energy particle physics, we form kernel regression least squares tasks by
+selecting 10 disjoint blocks of 100, 000 rows used for training, which correspond to matrices of size
+100, 000 × 2000. We then evaluate the algorithm on three disjoint sets of 1, 000, 000 rows. Since
+the exact minimizer x∗is not known for these instances, we use the result of a QR direct solve
+as a reference. On a medium accuracy task ε = 10−4, our method discovers an algorithm which
+finds a solution 2× faster than the next best baseline, while on a high accuracy task ε = 10−12 the
+speedup is 1.52×, see Table 1 for more details. The test matrices considered here have condition
+numbers between 9.5 × 106 and 1.06 × 107, coherence between 46 and 122, and the following
+average row-leverage profile.4
+(q0.01, q0.1, q0.5, q0.9, q0.99) = (0.15, 0.25, 0.64, 5.3, 8.8)
+The baselines tend to over-solve the medium-accuracy task compared to the discovered algorithm,
+but in Appendix H we show that the early stopping alone does not explain its advantage.
+Table 1: Performance of discovered algorithms on instances of 1, 000, 000 rows from the SUSY
+dataset. The error fres −1 is computed relative to the reference solution found by the QR direct
+solver, hence the 0 in the corresponding row. The reported error and runtime are the averages over
+the test set, and Cholesky fails to reach the target accuracy for ε = 10−12 (red).
+ε = 10−4
+ε = 10−12
+Program
+time (s)
+speedup
+error
+time (s)
+speedup
+error
+Discovered
+20.7
+2.00×
+2.4 × 10−5
+48.3
+1.52×
+1.1 × 10−15
+LSQRsparse (⋆)
+41.4
+1.00×
+9.4 × 10−7
+73.7
+1.00×
+4.6 × 10−14
+Blendenpik
+94.0
+0.44×
+3.4 × 10−6
+145.4
+0.51×
+1.1 × 10−13
+Cholesky
+45.6
+0.91×
+8.2 × 10−11
+45.4
+–
+8.2 × 10−11
+QR
+242.7
+0.17×
+0∗
+243.2
+0.30×
+0∗
+5
+ANALYSING THE DISCOVERED LS ALGORITHMS
+Next, we provide an in-depth study of the algorithms discovered by our methodology, highlighting
+the sources of efficiency gains. Moreover, we compare our LLM-guided discovery framework with
+hyperparameter tuning, showing that LLM search can outperform hyperparameter tuning, but the
+two can be combined to find even faster algorithms.
+Algorithm Analysis for a Fixed Task.
+We consider the algorithm discovered in the task with
+matrices of size (30000, 2000), condition number 1010, and accuracy target 10−4. This remains
+a randomized preconditioner, but most pieces of the initial program were changed, including the
+termination condition on the backward error (∆1), the sketch family (∆2), the sketch dimension
+(∆3), together with some low-level code optimization (∆4). See Figure 4 for a detailed breakdown
+of each contribution, while we defer the full description of each program to Appendix G, which
+also contains the analysis of algorithms discovered for different tasks. One particularly interesting
+discovery is a randomized preconditioner with a new stopping criterion which is mathematically
+sound and provides a speedup over the traditional backward error rule (see Appendix G, Eq. 6).
+Program Evolution versus Hyperparameter Optimization.
+Comparing arbitrary program evo-
+lution with hyperparameter optimization is generally delicate because many types of mutations are
+difficult to represent as hyperparameters. However, many randomized iterative algorithms for least
+squares naturally lend themselves to it (Cho et al., 2025), so we compared our framework with
+random hyperparameter search and more advanced hyperparameter tuning using the tree-structured
+Parzen estimator (TPE, Bergstra et al., 2011) implemented via Optuna (Akiba et al., 2019) on the
+task of the previous paragraph. Our framework outperformed both random search and TPE, and it
+kept producing improvements at later stages of the exploration. We also considered combining the
+4This is a much more skewed leverage profile than the synthetic matrices previously considered.
+8
+
+
+--- Page 9 ---
+Figure 4: Left. Breakdown of the runtime improvement achieved by the discovered algorithm. ∆1
+changed the termination condition atol from ε to 0.16√ε, ∆2 changed the sketching family from
+OSNAP with 8 nonzeroes per column to row-sampling with row-norms probabilities, ∆3 lowered
+the sketch dimension from 3n to 1.9n, and ∆4 includes some code optimizations. Performing hy-
+perparameter tuning via TPE on the discovered algorithm can further improve its performance by
+1.11×. Right. Comparison between LLM-guided discovery (black) and hyperparameter optimiza-
+tion starting from the same initial program for this task. We considered two hyperparameter search
+methods: 200 iterations of TPE (blue) or taking the best of 200 random valid configurations (grey).
+two approaches, where we run a few iterations of TPE starting from the program discovered by our
+framework, and this led to even faster algorithms; see Figure 4. This suggests that LLM-guided
+evolution can make larger “jumps” in late iterations, which helps prevent search stagnation typical
+of Bayesian hyperparameter tuning, but the local optimization provided by hyperparameter tuning
+can further refine these solutions. However, not all discovered algorithms might naturally lend them-
+selves to hyperparameter tuning, for example direct algorithms do not expose a comparable set of
+tunable hyperparameters as randomized iterative methods. Another drawback of hyperparameter
+tuning is that the search space is constrained by a user-specified family of algorithms defined by
+the hyperparameters chosen, while LLM-guided search is unrestricted and much more flexible. The
+hyperparameter configurations considered in the search is much broader than in previous works, and
+was constructed using extensive expert knowledge (Appendix E) to make tuners as competitive as
+possible with our framework, which would otherwise trivially outperform tuners by a large margin
+on these tasks.
+Program Evolution versus Random Sampling.
+We compare our framework based on LLM-
+guided evolutionary search and a best-of-N LLM sampling strategy. Both methods achieve a signif-
+icant improvement over the initial program, but the evolutionary approach used by our framework
+yields a 1.16× speedup over random sampling from LLMs, thanks to the deeper exploitation of
+previously proposed ideas (Figure 5, right). Detailed results are provided in Appendix C.
+Reproducibility and further comparison with autotuners
+So far, every discovered program is
+the result of a single run of our framework described in Section 3. However, LLMs are inher-
+ently stochastic and can produce very different answers to the same queries. Independent runs of
+our framework on the same task consistently produced significant runtime improvements over the
+strongest baselines. The exact discovered algorithms are slightly different from run to run, but their
+performance is similar, which is desirable in practice. More details on reproducibility of our discov-
+ery framework are provided in Appendix F. We also investigate the reproducibility of hyperparam-
+eter tuning. The final performance gains of LLM-guided evolution over a well-specified tuning are
+modest yet significant, however hyperparameter tuning suffers from mis-specification much more,
+and requires more expert knowledge to produce successful results. In Appendix F we also provide a
+comparison with Gaussian-Process surrogate-based autotuning, where the performance gains of our
+framework are even greater. This is possibly due to the difficulty of Bayesian optimization in han-
+dling high-dimensional search spaces with categorical variables (Eggensperger et al., 2013), such as
+the one of Table 3.
+9
+
+
+--- Page 10 ---
+Out-of-Distribution Generalization.
+To understand the out-of-distribution generalization capa-
+bilities of the algorithms discovered by our framework, we consider a task with a mix of two families
+of instances evenly split between ((m, n), κ) ∈{((20000, 1000), 1010), ((30000, 2000), 102)}. We
+evaluate the discovered algorithm over a grid of instances with different size and condition number,
+and different target accuracy levels (Figure 5, left). Runtime speedups transfer strongly across size
+and conditioning, where the algorithm outperforms all baselines, but the target accuracy generalizes
+only on the looser side, with the algorithm failing to reach the target accuracy at ε = 10−6. We also
+studied generalization capabilities to tasks which have larger structural differences from the distri-
+bution of instances used for discovery, including spectral distribution, coherence levels, and optimal
+residual scales (Appendix J). In particular, we show that the discovery can be fragile to severe task
+mis-specification, but it can be largely repaired when the mis-specification is milder.
+Figure 5: Left. Generalization of a discovered LS algorithm across a grid of different size, con-
+ditioning, and accuracy targets. The algorithm is trained at accuracy level 10−4 and a mixture of
+instances of size and conditioning moving in opposite directions, and its generalization is one-sided,
+working well at lower accuracy but failing at higher accuracy. The left axis flattens the size and
+condition number axes, making it possible to visualize this 4-dimensional data in 3D. Right. Com-
+parison between our framework (LLM evolution) and best-of-N sampling (LLM random) on a task
+with size (20000, 1000), κ = 1010, ε = 10−4, yielding 1.71× and 1.48× speedup over the seed.
+6
+CONCLUSION
+Summary.
+We introduced a framework for using LLM-guided search to discover faster algorithms
+tailored to practical least squares applications. Our results demonstrate significant runtime speedups
+over robust baselines and default implementations with minimal task-specific input, offering a way
+to automate the tedious hand-tuning required to speed up stable algorithms for LS tasks. Our frame-
+work for evaluating practical-case algorithmic tasks is flexible and can be easily modified beyond
+the least squares application discussed in this paper.
+Limitations.
+Our framework requires pre-computing solutions to some instances and repeatedly
+solving many least squares problems during evaluation, so the benefits of the faster discovered algo-
+rithms become tangible in applications which require several downstream or repeated solves. The
+algorithms discovered are often a recombination of LS techniques known to experts, whose run-
+time improvement can partly be achieved by well-specified hyperparameter tuning on a large space.
+Finding a genuinely novel high-level algorithmic discovery remains challenging. The algorithms
+discovered lack provable guarantees beyond their success on task instances, so they should be care-
+fully inspected.
+Future Directions.
+Given the flexibility of our framework, it would be very interesting to apply it
+to other tasks beyond dense least squares, for example to sparse settings or to other linear algebraic
+problems. Further understanding and improving the LLM-guided exploration framework to discover
+new provably stable algorithms is also an interesting research direction. Moreover, our framework
+currently optimizes a scalar runtime objective subject to a scalar feasibility constraint, and extending
+10
+
+
+--- Page 11 ---
+it to optimize a Pareto front of runtime and different accuracy metrics is another interesting future
+direction.
+Broader Impact & Ethical Considerations.
+We hope our work can be useful to practitioners
+who need to quickly solve many large-scale least squares problems. The algorithms discovered for
+the tasks considered in this paper and our code are publicly available in the following repository:
+https://github.com/SakanaAI/AutoDiscoLS.
+ACKNOWLEDGMENTS
+We thank Edoardo Cetin, Antares Chen, Nick Lindsay and Daniel Spielman for helpful discussions
+on different parts of this project. This work was supported, in part, by NSF CCF-2112665 (TILOS)
+and by ONR Award N00014-24-12611.
+REFERENCES
+Fayc¸al A¨ıt Aoudia, Jakob Hoydis, Sebastian Cammerer, Lorenzo Maggi, Gian Marti, and Alexan-
+der Keller. The AI telco engineer: Toward autonomous discovery of wireless communications
+algorithms. arXiv preprint arXiv:2604.19803, 2026.
+Takuya Akiba, Shotaro Sano, Toshihiko Yanase, Takeru Ohta, and Masanori Koyama. Optuna:
+A next-generation hyperparameter optimization framework. In Proceedings of the 25th ACM
+SIGKDD international conference on knowledge discovery & data mining, pp. 2623–2631, 2019.
+Edward Anderson, Zhaojun Bai, Christian Bischof, L. Susan Blackford, James Demmel, Jack Don-
+garra, Jeremy Du Croz, Anne Greenbaum, Sven Hammarling, Alan McKenney, et al. LAPACK
+users’ guide. SIAM, 3 edition, 1999.
+Mario Arioli and Iain S. Duff. Preconditioning linear least-squares problems by identifying a basis
+matrix. SIAM Journal on Scientific Computing, 37(5):S544–S561, 2015.
+Richard C. Aster, Brian Borchers, and Clifford H. Thurber. Parameter estimation and inverse prob-
+lems, volume 90. Elsevier academic press Amsterdam, 2005.
+Haim Avron, Petar Maymounkov, and Sivan Toledo. Blendenpik: Supercharging LAPACK’s least-
+squares solver. SIAM Journal on Scientific Computing, 32(3):1217–1236, 2010.
+Pierre Baldi, Peter Sadowski, and Daniel Whiteson. Searching for exotic particles in high-energy
+physics with deep learning. Nature communications, 5(1):4308, 2014.
+James Bergstra, R´emi Bardenet, Yoshua Bengio, and Bal´azs K´egl. Algorithms for hyper-parameter
+optimization. Advances in neural information processing systems, 24, 2011.
+Philip R. Bevington and D. Keith Robinson. Data reduction and error analysis for the physical
+sciences. McGraw-Hill New York, 3 edition, 2003.
+˚Ake Bj¨orck. Numerical methods for least squares problems. SIAM, 2 edition, 2024.
+Coralia Cartis, Jan Fiala, and Zhen Shao. Hashing embeddings of optimal dimension, with applica-
+tions to linear least squares. arXiv preprint arXiv:2105.11815, 2021.
+Younghyun Cho, James Demmel, Michał Derezi´nski, Haoyun Li, Hengrui Luo, Michael Mahoney,
+and Riley Murray. Surrogate-based autotuning for randomized sketching algorithms in regression
+problems. SIAM Journal on Matrix Analysis and Applications, 46(2):1247–1279, 2025.
+Kenneth L. Clarkson and David P. Woodruff.
+Low-rank approximation and regression in input
+sparsity time. Journal of the ACM (JACM), 63(6):1–45, 2017.
+Jack J. Dongarra, Jeremy Du Croz, Sven Hammarling, and Iain S. Duff. A set of level 3 basic linear
+algebra subprograms. ACM Transactions on Mathematical Software (TOMS), 16(1):1–17, 1990.
+11
+
+
+--- Page 12 ---
+Katharina Eggensperger, Matthias Feurer, Frank Hutter, James Bergstra, Jasper Snoek, Holger Hoos,
+Kevin Leyton-Brown, et al. Towards an empirical foundation for assessing bayesian optimization
+of hyperparameters. In NIPS workshop on Bayesian Optimization in Theory and Practice, vol-
+ume 10, pp. 1–5, 2013.
+Ethan N. Epperly. Fast and forward stable randomized algorithms for linear least-squares problems.
+SIAM Journal on Matrix Analysis and Applications, 45(4):1782–1804, 2024.
+Ethan N. Epperly, Maike Meier, and Yuji Nakatsukasa. Fast randomized least-squares solvers can
+be just as accurate and stable as classical direct solvers. Communications on Pure and Applied
+Mathematics, 79(2):293–339, 2026.
+Eric D. Feigelson and G. Jogesh Babu. Modern statistical methods for astronomy: with R applica-
+tions. Cambridge, 2012.
+Bogdan Georgiev, Javier G´omez-Serrano, Terence Tao, and Adam Zsolt Wagner. Mathematical
+exploration and discovery at scale. arXiv preprint arXiv:2511.02864, 2025.
+Amir Gholami, Zhewei Yao, Sehoon Kim, Coleman Hooper, Michael W. Mahoney, and Kurt
+Keutzer. AI and memory wall. IEEE Micro, 44(3):33–39, 2024.
+Gene Golub. Numerical methods for solving linear least squares problems. Numerische mathematik,
+7(3):206–216, 1965.
+Gene H. Golub and Charles F. Van Loan. Matrix computations. JHU press, 4 edition, 2013.
+Ido Greenberg, Netanel Yannay, and Shie Mannor.
+Optimization or architecture: How to hack
+kalman filtering. Advances in Neural Information Processing Systems, 36:50482–50505, 2023.
+Per Christian Hansen, Jakob Jørgensen, and William R.B. (eds.) Lionheart. Computed tomography:
+algorithms, insight, and just enough theory. SIAM, 2021.
+Trevor Hastie, Robert Tibshirani, and Jerome H. Friedman. The elements of statistical learning:
+data mining, inference, and prediction, volume 2. Springer, 2009.
+Magnus R. Hestenes and Eduard Stiefel. Methods of conjugate gradients for solving linear systems.
+Journal of research of the National Bureau of Standards, 49(6):409–436, 1952.
+Jung Eun Huh, Coralia Cartis, and Yuji Nakatsukasa. Adaptive LSQR preconditioning from one
+small sketch. arXiv preprint arXiv:2604.05065, 2026.
+Rune Karlson and Bertil W´alden. Estimation of optimal backward perturbation bounds for the linear
+least squares problem. BIT Numerical Mathematics, pp. 862–869, 1997.
+Robert Lange, Yuki Imajuku, and Edoardo Cetin. ShinkaEvolve: Towards open-ended and sample-
+efficient program evolution. In International Conference on Learning Representations, volume
+2026, pp. 74026–74078, 2026.
+Shu Liu, Mert Cemri, Shubham Agarwal, Alexander Krentsel, Ashwin Naren, Qiuyang Mang,
+Zhifei Li, Akshat Gupta, Monishwaran Maheswaran, Audrey Cheng, et al.
+SkyDiscover: A
+flexible, adaptive framework for AI-driven scientific and algorithmic discovery. In Proceedings
+of the ACM Conference on AI and Agentic Systems, pp. 1223–1227, 2026.
+Ping Ma, Michael Mahoney, and Bin Yu. A statistical perspective on algorithmic leveraging. In
+Proceedings of the 31st International Conference on Machine Learning, pp. 91–99, 2014.
+Per-Gunnar Martinsson and Joel A. Tropp. Randomized numerical linear algebra: Foundations and
+algorithms. Acta Numerica, 29:403–572, 2020.
+Xiangrui Meng, Michael A. Saunders, and Michael W. Mahoney. LSRN: A parallel iterative solver
+for strongly over- or underdetermined systems. SIAM Journal on Scientific Computing, 36(2):
+C95–C118, 2014.
+12
+
+
+--- Page 13 ---
+Riley Murray, James Demmel, Michael W. Mahoney, N. Benjamin Erichson, Maksim Melnichenko,
+Osman Asif Malik, Laura Grigori, Piotr Luszczek, Michał Derezi´nski, Miles E. Lopes, Tianyu
+Liang, Hengrui Luo, and Jack Dongarra. Randomized numerical linear algebra: A perspective on
+the field with an eye to software. arXiv preprint arXiv:2302.11474, 2023.
+Jelani Nelson and Huy L. Nguyˆen. OSNAP: Faster numerical linear algebra algorithms via sparser
+subspace embeddings. In 2013 IEEE 54th annual symposium on foundations of computer science,
+pp. 117–126. IEEE, 2013.
+Alexander Novikov, Ngˆan V˜u, Marvin Eisenberger, Emilien Dupont, Po-Sen Huang, Adam Zsolt
+Wagner, Sergey Shirobokov, Borislav Kozlovskii, Francisco J.R. Ruiz, Abbas Mehrabian,
+et al. AlphaEvolve: A coding agent for scientific and algorithmic discovery. arXiv preprint
+arXiv:2506.13131, 2025.
+Christopher C. Paige and Michael A. Saunders. LSQR: An algorithm for sparse linear equations and
+sparse least squares. ACM Transactions on Mathematical Software (TOMS), 8(1):43–71, 1982.
+Ori Press, Brandon Amos, Haoyu Zhao, Yikai Wu, Samuel Ainsworth, Dominik Krupke, Patrick
+Kidger, Touqir Sajed, Bartolomeo Stellato, Jisun Park, et al. AlgoTune: Can language models
+speed up general-purpose numerical programs?
+Advances in Neural Information Processing
+Systems, 38, 2025.
+Vladimir Rokhlin and Mark Tygert. A fast randomized algorithm for overdetermined linear least-
+squares regression. Proceedings of the National Academy of Sciences, 105(36):13212–13217,
+2008.
+Bernardino Romera-Paredes, Mohammadamin Barekatain, Alexander Novikov, Matej Balog,
+M. Pawan Kumar, Emilien Dupont, Francisco J.R. Ruiz, Jordan S. Ellenberg, Pengming Wang,
+Omar Fawzi, et al. Mathematical discoveries from program search with large language models.
+Nature, 625(7995):468–475, 2024.
+Alessandro Rudi, Luigi Carratino, and Lorenzo Rosasco. FALKON: An optimal large scale kernel
+method. Advances in neural information processing systems, 30, 2017.
+Yousef Saad. Iterative methods for sparse linear systems. SIAM, 2003.
+Vasileios Saketos, Sebastian Kaltenbach, Sergey Litvinov, and Petros Koumoutsakos. Data-driven
+discovery of interpretable kalman filter variants through large language models and genetic pro-
+gramming. In International Conference on the Applications of Evolutionary Computation (Part
+of EvoStar), pp. 200–216. Springer, 2026.
+Asankhaya Sharma. OpenEvolve: an open-source evolutionary coding agent. GitHub repository
+https://github.com/algorithmicsuperintelligence/openevolve, 2025.
+Joel A. Tropp. Improved analysis of the subsampled randomized Hadamard transform. Advances in
+Adaptive Data Analysis, 3(01n02):115–126, 2011.
+Eric Vittinghoff, David V. Glidden, Stephen C. Shiboski, and Charles E. McCulloch. Regression
+methods in biostatistics: linear, logistic, survival, and repeated measures models. Springer, 2005.
+Daniel
+Whiteson.
+SUSY.
+UCI
+Machine
+Learning
+Repository,
+2014.
+DOI:
+https://doi.org/10.24432/C54606.
+Samuel Williams, Andrew Waterman, and David Patterson. Roofline: an insightful visual perfor-
+mance model for multicore architectures. Communications of the ACM, 52(4):65–76, 2009.
+Jeffrey M. Wooldridge. Introductory econometrics: A modern approach. 2009.
+Jinglong Xiong, Xiaotian Liu, Ruoxin Wang, Zihang Liu, Yefan Zhou, Yujun Yan, and Yaoqing
+Yang. RL4RLA: Teaching ML to discover randomized linear algebra algorithms through curricu-
+lum design and graph-based search. arXiv preprint arXiv:2605.18004, 2026.
+13
+
+
+--- Page 14 ---
+APPENDIX TABLE OF CONTENTS
+A Hardware and Software Packages
+14
+B
+More details on the methodology
+14
+B.1
+Evaluation function . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+14
+B.2
+ShinkaEvolve parameters . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+15
+C Tradeoff between LLM-guided evolution and random sampling
+16
+D Baselines
+18
+E
+Hyperparameter tuning settings
+20
+F
+Reproducibility of LLM-driven discovery and further comparison with hyperparame-
+ter tuning
+21
+G Further analysis of discovered algorithms
+24
+H More details on the SUSY task
+27
+I
+Forward and backward error of discovered algorithms
+27
+J
+(Even more) out-of-distribution generalization
+29
+K Other ideas explored
+29
+K.1
+Deterministic robust proxy for runtime . . . . . . . . . . . . . . . . . . . . . . . .
+29
+K.2
+Minimizing residual error subject to a time budget . . . . . . . . . . . . . . . . . .
+30
+L
+Discovered Practical Programs for Least Squares
+31
+A
+HARDWARE AND SOFTWARE PACKAGES
+All experiments were performed on a shared node inside a SLURM-managed partition with 2TB of
+DDR5 memory and Intel Xeon Platinum 8481C 2.7GHz CPU with 104 cores. Up to 60 cores were
+used during the LLM-guided search phase to parallelize candidate evaluation, but all timings on test
+instances presented in the paper were measured with exclusive use of the node and 32GB of memory.
+We used CPython 3.14.5 with NumPy 2.4.6, SciPy 1.17.1, OpenBLAS 0.3.30, and ShinkaEvolve
+0.0.7.
+B
+MORE DETAILS ON THE METHODOLOGY
+B.1
+EVALUATION FUNCTION
+The log geometric-mean speedup function (3) is designed to reduce runtime noise (hence the me-
+dian) but also preserve signals coming from variations across instances (hence the mean).
+Let S ⊆Itrain, and define the restriction of (3) on S as
+f(A; S) = −1
+|S|
+X
+i∈S
+log2 (medianr=1,...,R(ρ(i, r)))
+14
+
+
+--- Page 15 ---
+and let σ(x) =
+1
+1+e−x be the sigmoid function. Define the infeasible scores for (4) as
+g(A, S) =
+K −|S| −σ(f(A; S))
+if |S| > 0
+K −|S|
+if |S| = 0
+This objective function was chosen so that programs with more correct instances are always better
+than programs with fewer ones, and speed differentiates programs that solve the same number of
+instances. The floor τ is added to separate the feasible and infeasible region. Throughout all our
+experiments, we fix τ = −5 and R = 3.
+The function (4) is designed so that a feasible initial program A0 always has score 0, with some tiny
+fluctuations due to runtime measurement noise, while programs with score greater than 0 are always
+feasible and faster. The score function is chosen so that score(A) = 1 means that the algorithm A
+takes half the time as A0, score(A) = −1 means double the time, and in general score(A) = s
+means a 2−s fraction of the time.
+To reduce runtime noise, we adopt the following measures.
+• We normalize the state of the machine/caches by running a fixed program before any timed
+evaluation.
+• We interleave the initial program and the current program evaluations, i.e. we compute
+tA(1, 1), tA0(1, 1), tA(1, 2), tA0(1, 2), ..., tA(K, 3), tA0(K, 3) in this order.
+• We pin processes used in the evaluation to physical cores.
+B.2
+SHINKAEVOLVE PARAMETERS
+All the experiments in this paper used the same initial program (Listing 2) and the same configuration
+of ShinkaEvolve parameters (Table 2). All runs completed 200 generations using around $10 per
+task despite the larger cost budget, but one can lower the cost even further by using a cheaper LLM
+ensemble. This might lead to lower sample efficiency to reach comparable algorithms, but it can
+still produce improvements over the baselines for a fraction of the cost.
+Listing 1: Task msg parameter used as task sys msg inside ShinkaEvolve. The only part that
+changes across different tasks is the one on the target accuracy, where we report the desired value
+and label ε ∈{1, 0.01} as “low-precision”, ε ∈{10−4, 10−6} as “moderate-precision”, and ε ∈
+{10−8, 10−10} as “high-precision”.
+"""
+You are an expert in numerical linear algebra and randomized algorithms.
+TASK: write ONE Python function that solves the overdetermined least-
+squares problem
+min_x ||A x - b||_2
+(A is a real numpy array of shape (m, n) with m >> n; b is a real numpy
+vector of shape (m,)) as FAST as possible in measured wall-clock time
+.
+‘eps‘ is the target residual accuracy ||A x - b|| <= (1 + eps) * min_x ||
+A x - b||.
+For this task, we are interested in moderate-precision solutions, so eps
+is on the order of 1e-4.
+However, it is a RUN-TIME PARAMETER, not a
+constant, and you cannot check that condition without solving the
+problem, so DECIDING WHEN TO STOP IS PART OF THE PROBLEM.
+Build a stopping test out of what you can actually see -- A, b, your
+current iterate -- and make it cheap, because whatever it costs is
+timed, but also accurate enough (failing to solve the problem to the
+desired accuracy results in a large penalty).
+You receive input data in double-precision floats, but feel free to try
+lower precision arithmetic to make the algorithm faster.
+15
+
+
+--- Page 16 ---
+GOAL: minimize the wall-clock time to a solution that reaches the
+accuracy on EVERY problem. Be fast AND dependable -- a program that
+fails an instance, or that is occasionally far slower than usual, is
+not good enough.
+Feel free to use optimized linear algebra libraries like numpy and scipy.
+Try sketching or a combination of randomized and direct methods in any
+way you see fit.
+Because the objective is REAL wall-clock time, cheap-but-good beats
+theoretically-optimal: prefer whole-array numpy BLAS-3 operations
+when possible, avoid recomputing, and minimize total time to an
+accepted x.
+"""
+Listing 2: Initial program used by our discovery framework
+# EVOLVE-BLOCK-START
+import numpy as np
+from scipy import linalg as sla
+from scipy.sparse import csr_matrix
+from scipy.sparse.linalg import LinearOperator, lsqr
+def _osnap(m, d, s):
+cols = np.repeat(np.arange(m), s)
+rows = np.random.randint(0, d, size=m * s)
+signs = np.random.choice((-1.0, 1.0), size=m * s) / np.sqrt(s)
+return csr_matrix((signs, (rows, cols)), shape=(d, m))
+def solve(A, b, eps, iter_budget):
+m, n = A.shape
+# --- Preconditioner: sketch A (OSNAP, d=3n rows), thin-QR of the sketch, M = Rˆ{-1} (right-preconditioner
+).
+d = 3 * n
+S = _osnap(m, d, 8)
+SA = S @ A
+Sb = S @ b
+R = np.linalg.qr(SA, mode="r")
+M = sla.solve_triangular(R, np.eye(n))
+# --- Warm start: sketch-and-solve, so LSQR only iterates on the residual.
+x0 = M @ (M.T @ (SA.T @ Sb))
+b_eff = b - A @ x0
+if np.linalg.norm(b_eff) <= 1e-20:
+return x0
+# --- Preconditioned LSQR on A @ M, stopping on its own backward-error test at tolerance eps.
+op = LinearOperator((m, n), matvec=lambda v: A @ (M @ v),
+rmatvec=lambda u: M.T @ (A.T @ u), dtype=np.float64)
+y = lsqr(op, b_eff, atol=eps, btol=eps, conlim=0, iter_lim=iter_budget)[0]
+return x0 + M @ y
+# EVOLVE-BLOCK-END
+# Fixed harness (timing + accuracy check), hidden from the search: it cannot bypass the timing or the grading.
+from program_run import run_solve as _run
+def run_solve(A, b, nnz, eps, iter_budget, run_idx, r_star, seed):
+return _run(solve, A, b, nnz, eps, iter_budget, run_idx, r_star, seed)
+C
+TRADEOFF BETWEEN LLM-GUIDED EVOLUTION AND RANDOM SAMPLING
+In this section, we compare the approach described in Section 3 with random sampling from an
+ensemble of LLMs. We also consider hybrid approaches where we randomly restart k ShinkaEvolve
+instances of N/k generations each. The extreme cases of k = 1 and k = N recover ShinkaEvolve
+and random LLM sampling, respectively. For settings where we use multiple restarts, we set aside
+a validation instance set Ivalid different from Itrain and Itest, which is used to co-time the discovered
+algorithms from the independent runs and select the best one. This is non-trivial because the score
+during the evolutionary phase is noisier than during validation and testing due to contention coming
+from parallel evaluations, so it should not be used to select the best algorithms. In fact, we observed
+a different validation ranking compared to the training one on multiple occasions.
+We fix N = 200 throughout and consider k = 1, 2, 5, 10, and also consider two versions of random
+sampling. The first uses msg as in Listing 1 and provides the initial program (Listing 2) to the LLM
+16
+
+
+--- Page 17 ---
+Table 2: ShinkaEvolve parameters that differ from the default ones. The number of generations is
+201 because it includes the seed program.
+Parameter
+Value
+EvolutionConfig
+num generations
+201
+max api costs
+20
+llm models
+gpt-5.3-codex
+gpt-5.6-terra
+gpt-5.6-sol
+gemini-3.5-flash
+gemini-3.1-pro-preview
+llm kwargs.reasoning efforts
+low, medium, high
+llm kwargs.max tokens
+64000
+novelty llm models
+gpt-5.6-luna
+code embed sim threshold
+0.92
+DatabaseConfig
+num islands
+4
+enable dynamic islands
+True
+stagnation threshold
+50
+migration rate
+0.1
+migration interval
+40
+archive size
+80
+archive selection strategy
+crowding
+num archive inspirations
+4
+num top k inspirations
+2
+parent selection lambda
+3
+JobConfig
+numeric threads per job
+1
+ShinkaEvolveRunner
+max proposal jobs
+12
+max evaluation jobs
+6
+max db workers
+1
+prompt, together with the same public metrics as the evolutionary runs (i.e. this is equivalent to
+k = 200). The second one is labeled “naive” because it provides the most basic seed algorithm (the
+default scipy.linalg.lstsq or direct Cholesky) and more limited context. This was meant to
+study the effect of prompting on the LLMs’ ability to discover fast least squares algorithms.
+We ran all discovery regimes on two tasks, one involving large ill-conditioned matrices (size
+(20000, 2000) and κ = 106), and one involving smaller but even more ill-conditioned matrices (size
+(20000, 1000) and κ = 1010), both with target accuracy ε = 10−4. Unsurprisingly, prompting has a
+strong influence on the exploration abilities of LLMs, as evidenced by the “naive” runs not leaving
+the initial program on both tasks. On the other hand, all other discovery regimes exhibited substan-
+tial improvements over the initial program and the other baselines. For the very ill-conditioned task,
+all evolutionary regimes performed similarly, with k = 1 and k = 10 as the best ones. The best
+regime on the other task was k = 1, outperforming k = 200 by 1.15× and k = 2 by 1.23× (Fig-
+ure 6). In light of this, we chose the settings with minimal restarts as our default methodology. This
+also makes the framework simpler and avoids the need for a validation phase to select the best pro-
+gram among the independent restarts. However, one could have chosen other settings described here
+and would have likely reached similar results, aside from the naive one. Finding more interesting
+ways to balance exploration with exploitation for optimizing functions over the space of algorithms
+remains a very interesting and open research question.
+17
+
+
+--- Page 18 ---
+Figure 6: Comparison of performance of algorithms discovered under different settings of program
+refinement (evolution) and random sampling (restarts). On the tasks considered here, the setting
+with a single LLM-guided evolutionary run outperformed the other ones, but not by a large margin
+relative to how much most regimes improve over the baselines. On the regimes with best-of-200,
+prompting was essential in exploring beyond the initial program. Direct Cholesky failed to reach the
+target accuracy for the task with condition number 1010.
+D
+BASELINES
+Direct method I: Householder QR
+The first baseline is the classical stable solver coming from
+computing A = QR and solving a triangular system Rx = Q⊤b, where Q⊤b is computed via
+Householder reflectors instead of storing Q explicitly. We use the LAPACK driver dgels and man-
+ually implement this instead of relying on the default scipy.linalg.lstsq because that uses
+an SVD decomposition and it is unnecessarily slow for full-rank least squares problems.
+Direct method II: Cholesky on the Gram matrix
+This is another classical algorithm that forms
+the normal equations A⊤Ax = A⊤b, which is a positive definite linear system when A has full
+column-rank, so it can be solved by computing the Cholesky decomposition of G = A⊤A, i.e.
+let G = LL⊤and solve LL⊤x = A⊤b using two triangular solves. This is not as numerically
+stable as QR, since it computes the Cholesky factor of a matrix with squared condition number
+κ(G) = κ(A)2, so it will not solve as many problems as QR to high-precision. However, it is much
+faster when it is applicable.
+Randomized preconditioner I: Blendenpik
+This algorithm was invented by Avron et al. (2010)
+and it follows the sketch-and-precondition template from Section 2. The sketching operator S ∈
+Rd×m is a subsampled randomized Hadamard transform (SRHT)
+S =
+rm
+d RHD
+where D ∈Rm×m is a diagonal matrix with entries chosen uniformly in {−1, +1}, H ∈Rm×m
+is the scaled Walsh-Hadamard matrix, and R ∈Rd×m is a matrix that restricts an m-dimensional
+vector to d randomly chosen (but fixed) directions (see Tropp (2011) for more details). The sketch
+dimension is fixed to d = 2n, which makes the algorithm faster than the default recommendation of
+d = 4n in Avron et al. (2010).
+Randomized preconditioner II: sparse sketching
+This uses the sparse-sign sketching operator
+of Nelson & Nguyˆen (2013), where the matrix S ∈Rd×m has d = 3n rows and exactly 8 nonzeroes
+per column with values chosen independently in
+n
+−
+1
+2
+√
+2, +
+1
+2
+√
+2
+o
+. The rows are split in 8 disjoint
+blocks and each nonzero location is chosen at random inside each block. This is a sparse matrix that
+can be applied to A much more quickly than the dense sketching operator of Blendenpik.
+18
+
+
+--- Page 19 ---
+Figure 7: Pareto frontier of runtime and relative residual accuracy for three algorithms on a com-
+bination of synthetic datasets using smoothly decaying or clustered (three clusters) singular values,
+uniform or high-coherence rows, and sizes 30000 × 1000 or 20000 × 2000, together with some
+matrices from the SUSY dataset. We plot the mean and min/max runtime per solver, but this is only
+noticeable in a few tasks.
+Figure 8: Pareto frontier of runtime and forward error on the same tasks as Figure 7.
+Termination condition for iterative algorithms
+Both randomized preconditioners use the iter-
+ative algorithm LSQR on the preconditioned system ˆA = AR−1, with R coming from the QR
+factorization of SA. This iterative algorithm stops when the scaled normal equation residual γ is
+19
+
+
+--- Page 20 ---
+below a threshold atol5. Let ˆr = ˆAx −b be the residual at x, then this termination condition is
+γ = ∥ˆA⊤ˆr∥
+∥ˆA∥∥ˆr∥
+≤atol
+This is an upper bound on the backward error in ˆA at x, and using default parameters might not
+necessarily reflect our target accuracy in the relative residual ratio fres. Therefore, we tune the
+termination parameter to
+atol = 0.03
+p
+ε(2 + ε)
+1 + ε
+This termination condition gives a sufficient condition for fres ≤1 + ε in exact arithmetic whenever
+the preconditioned matrix has condition number less than 30, which is the case for all applications
+in this paper.6 The term depending on ε is the result of converting a bound on γ to a bound on fres,
+while the constant 0.03 is fixed to control the bound on the preconditioned condition number, so
+lowering it extends the guarantee to even more poorly conditioned matrices.
+Comparison with other modern randomized preconditioners
+The baseline LSQRsparse is in-
+spired by the recommendations in the recent papers (Epperly et al., 2026; Huh et al., 2026), but kept
+much simpler to reduce robustness and increase efficiency, making it a more practical alternative.
+This is a non-standard baseline designed using our own expertise from working with these algo-
+rithms in practice. To motivate this choice, we evaluated the Pareto frontier of accuracy and runtime
+of LSQRsparse, SPIR and FOSSILS (Epperly et al., 2026).7 Across a variety of tasks with different
+sizes, coherence, and spectral distributions, LSQRsparse consistently achieves the same levels of
+accuracy fres (or lower) faster than the other solvers, see Figure 7. Each curve is constructed by run-
+ning the algorithms at different termination criteria, and picking the fastest one reaching any given
+accuracy, up to the resolution threshold defined as the point where the solutions achieved by QR and
+SVD disagree by more than the accuracy requested, which comes from floating point error.
+Since the solvers SPIR and FOSSILS are designed to be backward stable, they also have low forward
+error. Figure 8 shows that LSQRsparse also achieves small forward error much more quickly than
+these baselines on the tasks considered here.
+E
+HYPERPARAMETER TUNING SETTINGS
+The hyperparameter configurations considered in Section 5 are reported in Table 3. Note that this
+covers a more extensive family of algorithms than the previous work on hyperparameter tuning for
+randomized preconditioning (Cho et al., 2025). The stopping constant c is set so that the iterative
+algorithm terminates on backward error atol = c√ε, while the row norm/uniform mixing parameter
+α controls the tradeoff between sampling rows based on their norm or uniformly. The total search
+space is slightly smaller than the cartesian product of all hyperparameters, because some of them
+are not compatible with each other. For example, the nonzeros per row or column k is only set when
+the chosen sketch operator is sparse sign.
+The hyperparameters used during search are intended to be broad and cover a large class of algo-
+rithms, including key components in the recent randomized solvers of (Epperly et al., 2026; Huh
+et al., 2026), while the hyperparameters used in the refinement phase are narrowly centered around
+the discovered solution, i.e. γ = 1.9, α = 0.5, and c = 0.16. The refined solution selects sketch size
+γ = 2.23, row sampling leverage α = 0.58, stopping constant c = 0.36. To make it more compet-
+itive with LLM-guided code evolution, we also include some code-level optimization options such
+as which LAPACK drivers to use for certain operations.
+5We set the other termination parameter btol to 0.
+6In finite precision, there might still be some error introduced by LSQR’s running estimate of ∥ˆA∥through
+its Frobenius norm.
+7We tried implementing APLICUR from (Huh et al., 2026), but it failed to reach the desired accuracy on the
+tasks considered here because the CUR approximations lead to ill-conditioned preconditioners, which caused
+the iterative algorithm to fail to converge within the iteration budget, so we omit it.
+20
+
+
+--- Page 21 ---
+Table 3: Hyperparameter configurations used for random search and TPE on the least squares task
+with size (30000, 2000), condition number 1010, and target accuracy 10−4.
+Hyperparameter
+Allowed values
+Sampling
+Used during search by TPE (200 evaluations)
+Sketch operator
+sparse sign (col.), sparse sign (row), row sampling,
+SRHT, Gaussian
+uniform
+Sketch size factor γ
+[1, 5]
+uniform
+Nonzeros per col./row k
+{1, . . . , 100}; sparse sign only
+log-uniform (int.)
+Row probabilities
+row norms, approx. leverage; row sampling only
+uniform
+Leverage mixing α
+[0, 1]; row sampling only
+uniform
+Replacement
+without, with; row sampling only
+uniform
+Preconditioner
+QR, Cholesky, SVD, shifted CholeskyQR of SA
+uniform
+Factor precision
+double, single
+uniform
+QR routine
+NumPy, SciPy, LAPACK geqrf; QR only
+uniform
+Applying R−1
+explicit inverse, SciPy or LAPACK triangular solve; not
+SVD
+uniform
+Iterative solver
+LSQR, LSMR, CGLS, Chebyshev, heavy ball
+uniform
+Spectrum safety
+[0.5, 2]; Chebyshev, heavy ball only
+log-uniform
+Momentum scale
+[0, 1]× optimal β; heavy ball only
+uniform
+Residual replacement
+never, every 16, 32, 64 its.; CGLS, Chebyshev, heavy
+ball
+uniform
+Warm start
+none, sketch-and-solve
+uniform
+Warm-start form
+normal eq., QR of [SA | Sb]; sketch-and-solve with
+QR only
+uniform
+Stopping constant c
+[0.0003, 1]
+log-uniform
+Fallback
+none, LAPACK gels
+uniform
+Used to refine the LLM-discovered programs by TPE (50 evaluations)
+Sketch size factor γ
+[1.2, 3.2]
+uniform
+Leverage mixing α
+[0.15, 0.85]
+uniform
+Stopping constant c
+[0.05, 0.5]
+log-uniform
+F
+REPRODUCIBILITY OF LLM-DRIVEN DISCOVERY AND FURTHER
+COMPARISON WITH HYPERPARAMETER TUNING
+We investigated several reproducibility aspects of our LLM-guided discovery framework and hy-
+perparameter tuning for least squares practical algorithm discovery. We focus on the task of size
+(30000, 2000), condition number 1010 and accuracy target ε = 10−4 from Section 5.
+• We performed 10 independent discovery runs using the standard settings of the paper
+• We also investigated the effect of the initial program on the discovery, and performed 5
+independent discovery runs starting from a direct QR solver.
+• We performed 10 independent runs of TPE-based hyperparameter tuning with the settings
+of Appendix E.
+• We performed 5 independent runs of TPE-based hyperparameter tuning on the grid of hy-
+perparameters specified in (Cho et al., 2025).
+Figure 9 summarizes the results of this experiment. The initial program does not seem to affect the
+final performance of the discovered algorithms, who all perform much faster than the best baseline,
+albeit with some variability. The well-specified TPE runs are also quite reliable in improving the
+baselines, but they reach inferior performance compared to LLM-guided evolution. On the other
+hand, hyperparamter tuning can only perform well if the specified grid of parameter allows it. When
+restricting the search to the settings studied in (Cho et al., 2025), hyperparameter tuning failed to
+find an algorithm faster than LSQRsparse on this task.
+21
+
+
+--- Page 22 ---
+Figure 9: Runtime achieved by the discovered runs on many independent runs of the LLM-guided
+discovery framework and TPE, averaged over 10 matrices of size 30, 000 × 2000. This includes 10
+algorithms discovered with the standard settings used throughout the paper (dark blue), 5 algorithms
+discovered after starting from direct QR as initial program (light blue), 10 algorithms discovered
+running TPE on the configuration described in Appendix E (orange), and 5 algorithms discovered
+running TPE on the configuration of (Cho et al., 2025) (teal). The mean performance of the al-
+gorithms discovered by our framework is 5% faster than well-specified TPE, while miss-specified
+TPE is stuck at the ceiling defined by its configuration, which is much slower. The dashed lines
+represent the standard error of the mean, and they barely overlap (discovered: (1.509, 1.583)s, TPE:
+(1.576, 1.668)s).
+We compared our framework with an additional baseline that uses Gaussian-Process surrogate-based
+autotuning, implemented through the GPSampler algorithm in Optuna.8 Similar to the TPE com-
+8We did not implement the exact GP surrogate in (Cho et al., 2025) (GPTune) because it does not allow us
+to use our evaluation function for the algorithm, which is essential to make the comparison robust and minimize
+runtime noise.
+22
+
+
+--- Page 23 ---
+parison, we consider both searches over a strong configuration (Table 3) and a weaker one (the one
+in Cho et al. (2025)), with 5 and 3 independent runs, respectively.
+The algorithms found on the search space of (Cho et al., 2025) performed similarly to the ones found
+by TPE on the same space, but the ones on the larger space were much slower (Figure 10). This
+is likely due to the fact that Table 3 is higher dimensional than the one of (Cho et al., 2025), and
+contains many more categorical variables, so Bayesian optimization fails to explore the space suc-
+cessfully within the 200 iteration budget. Nevertheless, the magnitude of this difference is somewhat
+surprising.
+Figure 10: Performance of algorithms discovered by our framework and by GPSampler on multiple
+independent runs. On average, the discovered programs are roughly 40% faster than the ones found
+using GPSampler (the dashed lines represent the standard error of the mean).
+23
+
+
+--- Page 24 ---
+G
+FURTHER ANALYSIS OF DISCOVERED ALGORITHMS
+This section contains a detailed discussion of some algorithms discovered by our framework together
+with the full Python programs. We will see that these algorithms can be quite different, ranging from
+direct to iterative methods, showing that our framework can flexibly adapt to the task at hand and
+discover interpretable algorithms. Moreover, the stopping criteria used in some of these algorithms
+are an interesting novel recombination of known principles in CGLS termination analysis.
+More details on the task from Section 5.
+The initial program on this task achieves fres = 1 +
+5.8×10−8, well below the target of fres ≤1+10−4, so one might suspect that runtime improvements
+can come purely from stopping earlier. We show that the change in termination condition for the
+discovered algorithm only accounted for 1.12× speedup, and most of the gain was due to moving
+away from sparse sign sketches in favor of random row sampling. See Figure 11 for a breakdown of
+each improvement and (Listing 3, Appendix L) for the full program.
+Figure 11: Speedup decomposition of the algorithm discovered on matrices of size (30000, 2000),
+κ = 1010, and ε = 10−4. Left. Differences between the initial program (in orange) used in the
+discovery process and the best one (in blue). Right. Breakdown of performance gains from each
+change implemented.
+Algorithm Analysis for size (20000, 1000) and conditioning 106.
+The second task is the one
+with size (20000, 1000), condition number 106 and accuracy target 10−4, visualized in Figure 12.
+Here the discovered algorithm differs substantially from the initial program, switching from precon-
+ditioning to a direct Cholesky solver, which reduces runtime to roughly half. This shows that our
+framework can adapt to the task at hand and explore algorithms that are very different from the seed.
+Figure 12: Speedup decomposition of the algorithm discovered on matrices of size (20000, 1000),
+κ = 106, and ε = 10−4. Left. Differences between the initial program (in orange) used in the
+discovery process and the best one (in blue). Right. Breakdown of performance gains from each
+change implemented.
+24
+
+
+--- Page 25 ---
+Algorithm Analysis for size (20000, 2000) and conditioning 106.
+In this task, most of the
+speedup came from changing the preconditioner from R−1 coming from the QR decomposition
+of the sketched data matrix to L−⊤coming from the Cholesky decomposition of the sketched Gram
+matrix.
+An interesting discovery in this task came from the termination condition. The accuracy target on
+Equation (2) is equivalent to
+∥A(x −x∗)∥2
+2 ≤
+
+1 −
+1
+(1 + ε)2
+
+∥Ax −b∥2
+2 = η∥Ax −b∥2
+2
+(5)
+and the left-hand side can be written in terms of the Gram matrix and the gradient of the quadratic
+objective function g = A⊤(Ax −b) as
+∥A(x −x∗)∥2
+2 = g⊤(A⊤A)−1g
+Since the sketched matrix As contains a subset of the rows of A, we have A⊤
+s As ⪯A⊤A, so we can
+upper bound fres exactly through
+g⊤(A⊤
+s As)−1g ≤0.9η∥Ax −b∥2
+2
+This uses only information available to the iterative algorithm, i.e. the sketched Gram matrix and
+the current residual. The 0.9 factor is added for slack. Although mathematically well-motivated,
+this stopping criterion does not provide a speedup on this task.
+Figure 13: Speedup decomposition of the algorithm discovered on matrices of size (20000, 2000),
+κ = 106, and ε = 10−4. Left. Differences between the initial program (in orange) used in the
+discovery process and the best one (in blue). Right. Breakdown of performance gains from each
+change implemented.
+Algorithm Analysis for size (30000, 2000) and conditioning 106.
+The algorithm discovered for
+this task was also a randomized iterative solver, but with a 1-sparse sketch followed by a Cholesky-
+preconditioned CGLS. The termination condition is also non-standard, and we can explain it as
+follows. Let r = Ax −b, and B = AR−1, where R is the Cholesky factor of (SA)⊤(SA), i.e. the
+preconditioner. The discovered stopping criterion is
+∥B⊤r∥2 ≤
+√η
+1.1∥S∥2
+∥r∥2
+(6)
+where η =
+
+1 −
+1
+(1+ε)2
+
+. This is a provably sufficient stopping criterion for the accuracy target in
+exact arithmetic. Starting from the equivalent condition Equation (5) for fres ≤1+ε, the right-hand
+side can be written as
+∥A(x −x∗)∥2
+2 = (B⊤r)⊤(B⊤B)−1(B⊤r) ≤∥B⊤r∥2
+2
+σmin(B)2
+(7)
+Note that the matrix SB has orthonormal columns, because B = AR−1 where R is the Cholesky
+factor of (SA)⊤(SA). Therefore, for any vector y ∈Rn,
+∥y∥2 = ∥SBy∥2 ≤∥S∥2∥By∥2
+25
+
+
+--- Page 26 ---
+This implies that σmin(B) ≥∥S∥−1
+2 . Combining this with Equation (7) and Equation (5) shows that
+the stopping criterion implies fres ≤1 + ε. The algorithm builds a sketch matrix with (normalized)
+1-sparse columns and rows with disjoint support, so they are orthonormal, hence ∥S∥2 = 1 by con-
+struction and does not need to be computed. This is what makes the bound Equation (6) efficiently
+computable by the iterative algorithm, since ∥r∥and ∥B⊤r∥are already available by CGLS iter-
+ates. Many of these ingredients are known in standard CGLS literature (Bj¨orck, 2024; Saad, 2003),
+and related spectral analysis of preconditioners appears in (Arioli & Duff, 2015). However, these
+ideas have not been made practical in standard scientific computing libraries, and, to the best of our
+knowledge, the application to fres instead of backward error is novel. Contrary to the previous task,
+the new stopping criterion provided a 1.11× runtime speedup relative to the default CGLS stopping
+rule (Figure 14).
+Figure 14: Speedup decomposition of the algorithm discovered on matrices of size (30000, 2000),
+κ = 106, and ε = 10−4. Left. Differences between the initial program (in orange) used in the
+discovery process and the best one (in blue). Right. Breakdown of performance gains from each
+change implemented.
+Figure 15: Top. Changes introduced by the discovery process for the SUSY task at ε = 10−4, and
+their contribution to the speedup. Bottom. The same decomposition for ε = 10−12.
+Algorithm Analysis for the SUSY task
+Figure 15 presents the runtime gain decomposition for
+the algorithms discovered on the SUSY task at medium accuracy ε = 10−4 and high accuracy
+26
+
+
+--- Page 27 ---
+Table 4: Per-instance robustness of the discovered program on SUSY at ε = 10−4. Ten disjoint
+instances of 300,000 × 2000 (Gaussian-kernel least squares on SUSY), cut from rows disjoint from
+those used during discovery.
+time (s)
+Instance
+median
+q10–q90
+min–max
+max fres −1
+violations
+fwd. error
+speedup vs LSQRsparse
+0
+6.35
+6.33–6.36
+6.33–6.38
+2.7 × 10−5
+0/10
+5.8 × 10−2
+1.98×
+1
+6.35
+5.78–6.36
+5.78–6.36
+6.7 × 10−5
+0/10
+5.7 × 10−2
+1.99×
+2
+6.34
+6.31–6.35
+6.31–6.38
+2.8 × 10−5
+0/10
+5.6 × 10−2
+1.99×
+3
+6.35
+6.34–6.40
+6.34–6.55
+2.6 × 10−5
+0/10
+5.1 × 10−2
+1.99×
+4
+6.33
+6.33–6.35
+6.32–6.36
+2.8 × 10−5
+0/10
+5.2 × 10−2
+1.99×
+5
+6.35
+6.29–6.36
+5.78–6.36
+5.9 × 10−5
+0/10
+5.8 × 10−2
+1.99×
+6
+6.34
+6.32–6.35
+6.30–6.36
+3.0 × 10−5
+0/10
+5.8 × 10−2
+1.99×
+7
+6.36
+6.35–6.39
+6.34–6.40
+2.7 × 10−5
+0/10
+5.3 × 10−2
+1.99×
+8
+6.34
+5.77–6.36
+5.77–6.39
+6.6 × 10−5
+0/10
+6.1 × 10−2
+1.98×
+9
+6.35
+6.34–6.36
+6.34–6.37
+2.8 × 10−5
+0/10
+5.1 × 10−2
+1.94×
+All
+6.35 ± 0.00
+6.7 × 10−5
+0/100
+5.5 × 10−2
+1.98× [1.97, 1.99]
+ε = 10−12. The former is a randomized preconditioner based OSNAP and CGLS, while the latter is
+a direct Cholesky solve with iterative refinement.
+H
+MORE DETAILS ON THE SUSY TASK
+In this section, we provide more information on the performance of the discovered algorithms for the
+SUSY task, in particular exploring more fine-grained instance-level statistics and the Pareto frontier
+of accuracy and runtime.
+Instance-level statistics
+We focus on the SUSY task at target accuracy ε = 10−4. To obtain more
+test instances, we split the test dataset in ten matrices with 300, 000 rows instead of three matrices
+with 1, 000, 000 rows. Table 4 shows that the performance of the discovered algorithm is very
+consistent across instances. This is caused by concentration of measure, since at these scales many
+important quantities influencing the performance of randomized iterative solvers like the leading
+singular values concentrate strongly, even though the entries of the matrices can be quite different.
+Each instance is run 10 times on different random seeds, and we report the key quantiles of the
+runtime distribution, together with maximum relative residual error achieved.
+Speed vs accuracy Pareto frontier
+Even though the algorithms discussed in Table 1 achieve a
+lower accuracy than the baselines on the medium accuracy task ε = 10−4, the runtime improvement
+still holds after accounting for the exact accuracy achieved by the algorithms. Figure 16 shows
+the Pareto frontier for both relative residual and forward error. In terms of relative residual, the
+discovered algorithm improvement over the baselines can be as large as 3.5× at low accuracy (ε =
+0.1). This figure also uses the 10 smaller matrices of size 300, 000 × 2000, so we can generate error
+bars using the maximum and minimum runtime, but those are again barely visible.
+I
+FORWARD AND BACKWARD ERROR OF DISCOVERED ALGORITHMS
+The algorithms discovered in the main paper are designed to be fast conditioned on achieving the
+relative residual accuracy specified by the task. This does not directly control other important ac-
+curacy metrics such as forward and backward errors. Recall that the forward error of a vector x is
+defined as ∥x∗−x∥2/∥x∗∥2, while the backward error is the norm of the perturbation to the input
+data required to produce an instance for which x is an exact solution. This is difficult to compute
+exactly, and a standard alternative that is easier to compute is the Karlson-W´alden estimator (Karl-
+son & W´alden, 1997). Figure 17 shows the achieved forward and backward errors of the algorithms
+discussed in Section 4, Figure 3. The discovered algorithms have comparable forward and backward
+errors to the baselines belonging to the same class of classical randomized iterative solvers. Table
+27
+
+
+--- Page 28 ---
+Figure 16: Runtime vs relative residual (and forward error) Pareto frontier for the SUSY task. The
+algorithm discovered for a medium accuracy target is Pareto optimal for any ε ≥10−11, while the
+one discovered for a high-accuracy target dominates the end of the curve.
+5 shows the forward and backward error of the discovered algorithms and baselines for the SUSY
+task, which follow a similar pattern. If the focus of the analysis changes to prioritizing these errors,
+the baselines should also change to include Epperly et al. (2026), but it is beyond the scope of this
+paper.
+Figure 17: Top. Forward error achieved by different algorithms on the SUSY task. Each datapoint
+is the average runtime over the fastest configuration of the algorithm reaching the target error over a
+test set of 10 random matrices. Bottom. Same as above for the KW estimate of the backward error.
+28
+
+
+--- Page 29 ---
+J
+(EVEN MORE) OUT-OF-DISTRIBUTION GENERALIZATION
+In this section we investigate the behavior of the discovered algorithms on tasks that differ from
+the training settings more strongly than in Section 5. We focus on the algorithm discovered for
+the synthetic task with size (30000, 2000), target accuracy ε = 10−4, smoothly decaying singular
+values, condition number 1010, uniform leverage scores and optimal residual r∗= 0.01. This is the
+algorithm discussed in Figure 4, and we chose it because it performs row sampling, which is known
+to be brittle when the leverage scores of the rows concentrate on a few rows, which coincides with
+having high coherence. We varied the following characteristics of the task.
+• Spectral distribution: Instead of smoothly decaying singular values, consider clustered
+singular value distributions, where the singular values are tightly clustered around 1 and
+10−10 in equal amounts (clust2) or around 1, 10−3, 10−5, 10−8 and 10−10 in equal amounts
+(clust5).
+• Optimal residual: Consider both optimal residual r∗= 0.01 and less consistent instances
+with r∗= 0.5.
+• Coherence level: We consider both tasks with unit coherence (uniform leverage) or high
+coherence (skewed leverage), following the T1 construction from (Ma et al., 2014).
+Combining all these features leads to 8 tasks, and the performance of the discovered algorithm on
+them is collected in Table 6. The improvement over the best baseline generalizes across all tasks
+except for the high-coherence ones, where the algorithm fails to solve the least squares instances to
+any useful level of accuracy. This is not surprising, because these instances are very different from
+the task provided to our discovery framework. Different instances from the typical ones are likely
+to arise in practice, but hopefully the task of interest is well-defined enough to observe a few outlier
+instances in the training set. To simulate this, we discover an algorithm for a task which contains
+8 matrices from the original training set, and 2 matrices with high coherence. When tested on only
+high-coherence instances, this algorithm still fails to reach the target accuracy on a few instances,
+but it is much more robust than the original one.
+K
+OTHER IDEAS EXPLORED
+This appendix collects a couple of approaches that were considered for part of this project and later
+dropped from the final version of our framework, but they might be of interest to some readers.
+K.1
+DETERMINISTIC ROBUST PROXY FOR RUNTIME
+Since measured runtime is noisy and depends on many hardware and software-specific factors that
+are hard to control, we investigated using a deterministic proxy for runtime as score function for
+ShinkaEvolve. We took inspiration from the Roofline Model (Williams et al., 2009; Gholami et al.,
+2024) to measure the “speed” of each operation according to its arithmetic intensity. Given a ma-
+chine with peak compute throughput P (i.e. number of FLOPs per second) and peak memory
+throughput W (i.e. number of bytes moved per second), the performance of an operation op un-
+Table 5: Forward and backward error on the SUSY task.
+ε = 10−4
+ε = 10−12
+Program
+forward
+backward
+forward
+backward
+Discovered
+6.2 × 10−2
+2.9 × 10−8
+2.1 × 10−7
+2.3 × 10−15
+LSQRsparse
+1.3 × 10−2
+5.9 × 10−9
+2.8 × 10−6
+1.2 × 10−12
+Blendenpik
+2.3 × 10−2
+1.1 × 10−8
+4.1 × 10−6
+1.9 × 10−12
+Cholesky
+3.8 × 10−4
+5.0 × 10−12
+3.8 × 10−4
+5.0 × 10−12
+QR
+3.3 × 10−11
+7.7 × 10−17
+3.3 × 10−11
+7.7 × 10−17
+29
+
+
+--- Page 30 ---
+Table 6: Out-of-distribution test of two discovered programs at the Fig. 4 setting (30000 × 2000,
+κ = 1010, ε = 10−4). Disco1 is the original program (Figure 4). Disco2 was discovered by the
+same search with 2 of those 10 replaced by high-coherence matrices. Each number is the result of
+timing 5 matrices on 3 different seeds, for a total of 15 program evaluations. The instances on which
+Disco2 fails the accuracy target of ε = 10−4 have error at most 2.7 × 10−4.
+LSQRsparse
+Disco1
+Disco2
+Task
+Time
+Pass
+Time
+Max Err.
+Pass
+Time
+Max Err.
+smooth, unif, resid0.01
+2255
+15
+1440
+4.5e-5
+15
+1522
+6.0e-5
+clust2, unif, resid0.01
+2255
+15
+1449
+4.2e-5
+15
+1528
+6.7e-5
+clust2, unif, resid0.5
+2278
+15
+1465
+4.5e-5
+15
+1544
+6.8e-5
+clust5, unif, resid0.01
+2248
+15
+1443
+4.9e-5
+15
+1525
+6.5e-5
+clust5, unif, resid0.5
+2237
+15
+1436
+4.5e-5
+15
+1519
+6.3e-5
+clust2, high, resid0.01
+2273
+0
+3413
+4.0
+13
+1679
+1.4e-4
+clust2, high, resid0.5
+2320
+0
+2863
+2.4
+13
+1719
+1.1e-4
+clust5, high, resid0.01
+2223
+0
+3364
+0.83
+11
+1665
+2.7e-4
+clust5, high, resid0.5
+2237
+0
+2644
+23
+13
+1649
+1.1e-4
+der the roofline model is given by
+Pop = min
+P
+W · Iop
+where Iop is the arithmetic intensity, i.e. the ratio between the number of FLOPs performed and the
+number of bytes moved. Since the peak compute throughput is typically much larger than the peak
+memory throughput, having higher arithmetic intensity leads to higher performance. We calibrated
+the throughput of general matrix-matrix multiplication on our machine and defined the weight of an
+operation as
+w(op) = Pgemm
+Pop
+We then used it to build a “wrapper” library around Numpy and Scipy containing common linear
+algebra operations used by least squares solvers, which also returned the FLOPs performed weighted
+by their throughput. For a program p composed of basic linear algebra operations op, its weighted
+cost is
+Cp =
+X
+op∈p
+FLOPS(op)w(op)
+Rather than reproducing the precise runtime, the purpose of the proxy is to rank programs according
+to their runtime, so it can be used as score function during the discovery phase. This was especially
+promising for least squares algorithms, which use a composition of BLAS-2 and BLAS-3 operations.
+This succeeded in reducing the variance of runtime measurement, however it introduced too much
+bias which made it much less competitive against the final version of the score function we use.
+There are two main issues: (i) a single roofline is often not sufficient to model performance on
+modern machines with different memory levels and accelerators, and (ii) having to describe the
+library to the LLM prompt introduced a lot of bias in the proposed algorithms.
+K.2
+MINIMIZING RESIDUAL ERROR SUBJECT TO A TIME BUDGET
+Our evaluation function is designed to minimize runtime subject to a target accuracy level. The
+reversed question is also interesting, i.e. finding the algorithm that maximizes accuracy subject to a
+time budget. We ran a few experiments with this score function and the algorithms we discovered
+were often inferior to the ones found by our current setup. One reason is that when the same accuracy
+can be reached by two algorithms that are both inside the time budget, this objective function does
+not discriminate between them and might choose the slower one.
+30
+
+
+--- Page 31 ---
+L
+DISCOVERED PRACTICAL PROGRAMS FOR LEAST SQUARES
+In this section, we present the complete programs discovered by our framework for the tasks dis-
+cussed in Appendix G. The full list of programs for all tasks considered in the paper will be released
+in a public repository at the time of publication.
+Listing 3: Program discovered for the task of size (30000, 2000), conditioning 1010, and accuracy
+target 10−4
+# EVOLVE-BLOCK-START
+import numpy as np
+from scipy import linalg as sla
+from scipy.linalg.lapack import dtrtrs
+from scipy.sparse.linalg import LinearOperator, lsqr
+_TINY2 = 1e-40
+def solve(A, b, eps, iter_budget):
+"""Solve min_x ||A x - b||_2 using sampled-QR preconditioned LSQR."""
+m, n = A.shape
+if n == 0:
+return np.empty(0, dtype=np.float64)
+# A modest reduction from 2n lowers both sampled-matrix construction and
+# QR cost while retaining a well-conditioned preconditioned operator.
+d = min(m, max(n + 16, int(1.9 * n)))
+if d == m:
+SA = np.array(A, dtype=np.float64, order="F", copy=True)
+Sb = np.array(b, dtype=np.float64, copy=True)
+else:
+# Reuse the energy array as the probability array to reduce allocations
+# and full memory passes.
+probabilities = np.einsum("ij,ij->i", A, A, optimize=True)
+total = float(probabilities.sum())
+if not np.isfinite(total) or total <= 0.0:
+return np.zeros(n, dtype=np.float64)
+probabilities *= 0.5 / total
+probabilities += 0.5 / m
+probabilities /= probabilities.sum()
+# Sampling without replacement avoids wasting sketch rows on duplicates.
+idx = np.random.choice(m, size=d, replace=False, p=probabilities)
+inclusion = d * probabilities[idx]
+np.minimum(inclusion, 1.0, out=inclusion)
+scale = 1.0 / np.sqrt(inclusion)
+SA = np.array(A[idx], dtype=np.float64, order="F", copy=True)
+SA *= scale[:, None]
+Sb = b[idx] * scale
+# Form this before QR overwrites the sampled matrix.
+rhs = SA.T @ Sb
+R = sla.qr(
+SA,
+mode="r",
+overwrite_a=True,
+check_finite=False
+)
+R = np.asfortranarray(R)
+# Warm start from the sampled normal equations.
+w, info = dtrtrs(R, rhs, lower=0, trans=1, overwrite_b=1)
+if info != 0:
+w = sla.solve_triangular(
+R, rhs, trans="T", lower=False, check_finite=False
+)
+x0, info = dtrtrs(R, w, lower=0, trans=0, overwrite_b=1)
+if info != 0:
+x0 = sla.solve_triangular(
+R, w, lower=False, check_finite=False
+)
+residual = b - A @ x0
+residual_norm2 = float(residual @ residual)
+if residual_norm2 <= _TINY2:
+return x0
+AT = A.T
+def matvec(v):
+z, _ = dtrtrs(R, v, lower=0, trans=0)
+return A @ z
+31
+
+
+--- Page 32 ---
+def rmatvec(u):
+g = AT @ u
+z, _ = dtrtrs(R, g, lower=0, trans=1, overwrite_b=1)
+return z
+operator = LinearOperator(
+(m, n),
+matvec=matvec,
+rmatvec=rmatvec,
+dtype=np.float64
+)
+# Objective error is quadratic in the normalized normal-equation residual
+# after sketch preconditioning. The cap also prevents an excessively loose
+# test when callers request low accuracy.
+target = max(float(eps), 0.0)
+atol = min(1.0e-2, 0.16 * np.sqrt(target))
+y = lsqr(
+operator,
+residual,
+atol=atol,
+btol=0.0,
+conlim=0.0,
+iter_lim=int(iter_budget),
+show=False
+)[0]
+correction, info = dtrtrs(
+R, y, lower=0, trans=0, overwrite_b=1
+)
+if info != 0:
+correction = sla.solve_triangular(
+R, y, lower=False, check_finite=False
+)
+return x0 + correction
+# EVOLVE-BLOCK-END
+# ...
+Listing 4: Program discovered for the task of size (20000, 1000), conditioning 106, and accuracy
+target 10−4
+# EVOLVE-BLOCK-START
+import numpy as np
+from scipy import linalg as sla
+def solve(A, b, eps, iter_budget):
+"""
+Super-fast overdetermined least-squares solver:
+1) Solves normal equations via fast Cholesky factorization.
+2) Estimates optimal residual and gradient in O(nˆ2) to perform
+the exact stopping check without doing costly O(mn) matvecs.
+3) Falls back to exact computation and one-step refinement if needed.
+"""
+m, n = A.shape
+# 1. Compute AtA and Atb using optimized NumPy GEMM/GEMV
+AtA = A.T @ A
+Atb = A.T @ b
+# 2. Diagonal boost for stability
+tr = float(AtA.diagonal().sum())
+lam = max(1e-14 * tr / n, 1e-20)
+# Add the boost to AtA in-place (AtA is a temporary copy, so this is safe)
+np.fill_diagonal(AtA, AtA.diagonal() + lam)
+# 3. Cholesky factorization
+try:
+c, lower = sla.cho_factor(AtA, lower=False, overwrite_a=False, check_finite=False)
+x = sla.cho_solve((c, lower), Atb, overwrite_b=False, check_finite=False)
+except Exception:
+# Robust fallback for extreme cases
+return sla.lstsq(A, b, lapack_driver="gelsy", check_finite=False)[0]
+# 4. Ultra-fast exact stopping test
+b_norm2 = b.dot(b)
+if b_norm2 <= 1e-20:
+return np.zeros(n, dtype=A.dtype)
+tol_factor = (2.0 * eps + eps**2) / (1.0 + eps)**2
+# O(nˆ2) gradient and residual estimation
+AtA_x = AtA @ x
+unreg_AtA_x = AtA_x - lam * x
+g = Atb - unreg_AtA_x
+r_norm2 = b_norm2 - 2.0 * x.dot(Atb) + x.dot(unreg_AtA_x)
+32
+
+
+--- Page 33 ---
+# If the residual might have had catastrophic cancellation (highly consistent system),
+# fall back to exact O(mn) calculation.
+if r_norm2 < 1e-11 * b_norm2:
+r = b - A @ x
+r_norm2 = r.dot(r)
+g = A.T @ r
+dx = sla.cho_solve((c, lower), g, check_finite=False)
+w_norm2 = max(g.dot(dx), 0.0)
+# Typical case: returns immediately here after almost zero extra cost
+if w_norm2 <= tol_factor * r_norm2:
+return x
+# 5. Iterative Refinement
+x += dx
+# Small budget loop for refinement; usually 1 step is more than enough
+for _ in range(min(5, iter_budget)):
+r = b - A @ x
+r_norm2 = r.dot(r)
+if r_norm2 <= 1e-20:
+return x
+g = A.T @ r
+dx = sla.cho_solve((c, lower), g, check_finite=False)
+w_norm2 = max(g.dot(dx), 0.0)
+if w_norm2 <= tol_factor * r_norm2:
+return x
+x += dx
+return x
+# EVOLVE-BLOCK-END
+# ...
+Listing 5: Program discovered for the task of size (20000, 2000), conditioning 106, and accuracy
+target 10−4
+# EVOLVE-BLOCK-START
+import numpy as np
+from scipy import linalg as sla
+from scipy.linalg.blas import dsyrk
+from scipy.linalg.lapack import dpotrf, dpotrs, dposv
+def solve(A, b, eps, iter_budget):
+"""
+Row-subsampled Cholesky-preconditioned CG for dense least squares.
+For g = A.T @ (b - A@x), the excess squared residual is
+g.T @ inv(A.T@A) @ g.
+If G = As.T@As is formed from any subset of A’s rows, then
+G <= A.T@A
+in the positive-semidefinite order, and consequently
+g.T @ inv(A.T@A) @ g <= g.T @ inv(G) @ g.
+This supplies a cheap, observable stopping certificate.
+"""
+m, n = A.shape
+At = A.T
+requested = max(0, int(iter_budget))
+tolerance = float(eps)
+# Four rows per unknown generally gives a strong preconditioner while
+# requiring only 40% of the full Gram work when m/n is ten.
+sample_size = min(m, 4 * n)
+if tolerance > 0.0 and requested > 0 and sample_size < m:
+indices = np.random.choice(m, size=sample_size, replace=False)
+indices.sort()
+As = A[indices, :]
+bs = b[indices]
+G = dsyrk(1.0, As.T, trans=0, lower=0)
+sampled_rhs = As.T @ bs
+factor, factor_info = dpotrf(
+G, lower=0, clean=0, overwrite_a=True
+)
+if factor_info == 0:
+x, solve_info = dpotrs(
+factor, sampled_rhs, lower=0, overwrite_b=True
+)
+# Release the large sampled copy before repeatedly scanning A.
+del As, bs, G, sampled_rhs, indices
+if solve_info == 0 and np.all(np.isfinite(x)):
+residual = b - A @ x
+gradient = At @ residual
+z, z_info = dpotrs(
+33
+
+
+--- Page 34 ---
+factor, gradient, lower=0, overwrite_b=False
+)
+rho = float(np.dot(gradient, z))
+residual_sq = float(np.dot(residual, residual))
+# Equivalent to 1 - 1/(1+eps)ˆ2, evaluated without
+# cancellation for small eps.
+target_fraction = (
+tolerance * (2.0 + tolerance)
+/ ((1.0 + tolerance) * (1.0 + tolerance))
+)
+certificate_limit = 0.90 * target_fraction
+if (
+z_info == 0
+and np.isfinite(rho)
+and rho >= 0.0
+and rho <= certificate_limit * residual_sq
+):
+return x
+if z_info == 0 and np.isfinite(rho) and rho > 0.0:
+direction = z.copy()
+# Bound the speculative work: an unusually poor sample
+# is cheaper and safer to abandon for the direct fallback.
+max_iterations = min(requested, 24)
+for _ in range(max_iterations):
+Adirection = A @ direction
+Hdirection = At @ Adirection
+denominator = float(np.dot(direction, Hdirection))
+if (
+not np.isfinite(denominator)
+or denominator <= 0.0
+):
+break
+alpha = rho / denominator
+x += alpha * direction
+residual -= alpha * Adirection
+gradient -= alpha * Hdirection
+z_new, z_info = dpotrs(
+factor, gradient, lower=0,
+overwrite_b=False
+)
+if z_info != 0:
+break
+rho_new = float(np.dot(gradient, z_new))
+if not np.isfinite(rho_new) or rho_new < 0.0:
+break
+residual_sq = float(np.dot(residual, residual))
+if rho_new <= certificate_limit * residual_sq:
+# Recompute both quantities from A to eliminate
+# accumulated CG recurrence error before accepting.
+true_residual = b - A @ x
+true_gradient = At @ true_residual
+true_z, true_info = dpotrs(
+factor, true_gradient, lower=0,
+overwrite_b=False
+)
+if true_info == 0:
+true_certificate = float(
+np.dot(true_gradient, true_z)
+)
+true_residual_sq = float(
+np.dot(true_residual, true_residual)
+)
+if (
+np.isfinite(true_certificate)
+and true_certificate >= 0.0
+and true_certificate
+<= certificate_limit * true_residual_sq
+):
+return x
+# Restart CG from the accurately recomputed
+# gradient if the recurrence was optimistic.
+if (
+np.isfinite(true_certificate)
+and true_certificate > 0.0
+):
+residual = true_residual
+gradient = true_gradient
+z_new = true_z
+34
+
+
+--- Page 35 ---
+rho_new = true_certificate
+direction = z_new.copy()
+rho = rho_new
+continue
+break
+if rho_new == 0.0:
+return x
+beta = rho_new / rho
+direction *= beta
+direction += z_new
+rho = rho_new
+# Dependable fallback for singular samples, nearly consistent systems,
+# exhausted budgets, or unusually slow preconditioned convergence.
+full_gram = dsyrk(1.0, At, trans=0, lower=0)
+full_rhs = At @ b
+_, x, info = dposv(
+full_gram, full_rhs, lower=0,
+overwrite_a=True, overwrite_b=True
+)
+if info == 0:
+return x
+# Rank-revealing QR preserves the original unregularized objective.
+x, _, _, _ = sla.lstsq(
+A, b,
+cond=None,
+overwrite_a=False,
+overwrite_b=False,
+check_finite=False,
+lapack_driver="gelsy",
+)
+return x
+# EVOLVE-BLOCK-END
+# ...
+Listing 6: Program discovered for the task of size (30000, 2000), conditioning 106, and accuracy
+target 10−4
+# EVOLVE-BLOCK-START
+import numpy as np
+from scipy import linalg as sla
+from scipy.sparse import csr_matrix
+_TINY = 1e-20
+_RNG = np.random.default_rng()
+def _osnap(m, d):
+"""Balanced signed one-sparse embedding with deterministic ||S||_2 <= 1."""
+cols = np.arange(m, dtype=np.int32)
+rows = cols % d
+_RNG.shuffle(rows)
+counts = np.bincount(rows, minlength=d)
+signs = _RNG.integers(0, 2, size=m, dtype=np.int8).astype(np.float64)
+signs *= 2.0
+signs -= 1.0
+signs /= np.sqrt(counts[rows])
+S = csr_matrix((signs, (rows, cols)), shape=(d, m))
+return S, 1.0
+def solve(A, b, eps, iter_budget):
+"""Solve min_x ||Ax-b|| with OSNAP-preconditioned, certified CGLS."""
+m, n = A.shape
+if n == 0:
+return np.empty(0, dtype=np.float64)
+# A 3n-row sketch provides a highly reliable preconditioner.
+d = min(m, 3 * n)
+S, snorm_bound = _osnap(m, d)
+SA = S @ A
+Sb = S @ b
+del S
+# Compute SA.T @ SA using highly-optimized BLAS GEMM.
+G = SA.T @ SA
+try:
+R = sla.cholesky(G, lower=False, overwrite_a=True, check_finite=False)
+except sla.LinAlgError:
+# Robust fallback if normal-equation rounding loses definiteness.
+R = np.linalg.qr(SA, mode="r")
+if not R.flags.f_contiguous:
+R = np.asfortranarray(R)
+# Cache LAPACK dispatch for the triangular solves outside the loop.
+35
+
+
+--- Page 36 ---
+trtrs = sla.get_lapack_funcs("trtrs", (R,))
+# Warm start: solve R.T @ R @ x = SA.T @ Sb
+rhs = SA.T.dot(Sb)
+z = trtrs(R, rhs, lower=0, trans=1, unitdiag=0, overwrite_b=1)[0]
+x = trtrs(R, z, lower=0, trans=0, unitdiag=0, overwrite_b=1)[0]
+del SA, Sb, G, rhs, z
+r = b - A.dot(x)
+rnorm_sq = float(np.dot(r, r))
+if rnorm_sq <= _TINY:
+return np.asarray(x, dtype=np.float64)
+# Certified stopping criterion based on the sketch norm.
+e = max(float(eps), 0.0)
+eta_sq = e * (2.0 + e) / ((1.0 + e) ** 2) if e > 0.0 else 0.0
+stop_ratio = eta_sq / (1.21 * snorm_bound * snorm_bound)
+# CGLS on B = A Rˆ{-1}, updating x directly.
+g = A.T.dot(r)
+g_res = trtrs(R, g, lower=0, trans=1, unitdiag=0, overwrite_b=1)[0]
+gamma = float(np.dot(g_res, g_res))
+if gamma <= stop_ratio * rnorm_sq:
+return np.asarray(x, dtype=np.float64)
+p = g_res.copy()
+q = np.empty(m, dtype=np.float64)
+A_T_r = np.empty(n, dtype=np.float64)
+direction_x = np.empty(n, dtype=np.float64)
+budget = max(0, int(iter_budget))
+for _ in range(budget):
+np.copyto(direction_x, p)
+dir_res = trtrs(R, direction_x, lower=0, trans=0, unitdiag=0, overwrite_b=1)[0]
+A.dot(dir_res, out=q)
+qq = float(np.dot(q, q))
+if not np.isfinite(qq) or qq <= _TINY:
+break
+alpha = gamma / qq
+# Perform memory-saving, in-place scaling and additions
+dir_res *= alpha
+x += dir_res
+q *= alpha
+r -= q
+rnorm_sq = float(np.dot(r, r))
+if rnorm_sq <= _TINY:
+return np.asarray(x, dtype=np.float64)
+A.T.dot(r, out=A_T_r)
+at_res = trtrs(R, A_T_r, lower=0, trans=1, unitdiag=0, overwrite_b=1)[0]
+gamma_new = float(np.dot(at_res, at_res))
+if gamma_new <= stop_ratio * rnorm_sq:
+return np.asarray(x, dtype=np.float64)
+if not np.isfinite(gamma_new) or gamma <= _TINY:
+break
+p *= gamma_new / gamma
+p += at_res
+gamma = gamma_new
+return np.asarray(x, dtype=np.float64)
+# EVOLVE-BLOCK-END
+# ...
+36
