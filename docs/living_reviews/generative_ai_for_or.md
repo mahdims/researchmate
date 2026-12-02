@@ -1,10 +1,21 @@
 # Living Review: Generative AI for OR
 
-**Last Updated:** 2026-11-24
+**Last Updated:** 2026-12-02
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-02 (1 papers)
+
+### [How Much Can Large Language Models Help Solve MIPs?](https://arxiv.org/abs/2611.38194)
+
+**2026-11-27** | Stanford University, Shanghai University of Finance and Economics, Cardinal Operations | M=7 P=7 I=7 *discuss*
+
+*Method:* LLM agent (Codex session) with internet/literature search and solver access (Gurobi/COPT/OR-Tools) that analyzes instance structure, designs heuristics, derives cuts/proofs, plus iterative skill distillation into reusable skill packages | *LLM role:* research_agent
+
+> Huang et al. introduce LLM4MIP, an LLM agent benchmark on 217 open MIPLIB 2017 instances, letting Codex search online and invoke Gurobi/COPT to exploit instance structure; they report 59 primal-bound and 136 dual-bound improvements, resolving 49 instances to optimality. The numbers are impressive but come from a single run per instance, with most dual-bound improvements requiring heavy human verification and no statistical significance tests. The key transferable idea is iterative skill distillation: after solving a batch, they distill reusable primal/dual skill prompts and apply them to unseen instances, showing 15.81 pp mean gap reduction versus an LLM without skills. This matters for LLM-assisted MIP solving and algorithm design, as it shows LLMs can produce instance-specific cuts and heuristics, though open MIPLIB instances may not represent practical workloads.
+
 
 #### 2026-11-24 — backfill of papers missed 2026-09-09 to 2026-11-13 (22 papers)
 

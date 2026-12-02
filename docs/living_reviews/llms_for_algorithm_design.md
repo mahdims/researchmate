@@ -1,10 +1,53 @@
 # Living Review: LLMs for Algorithm Design
 
-**Last Updated:** 2026-11-27
+**Last Updated:** 2026-12-02
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-02 (5 papers)
+
+### [Is Evolution Worth Its Tokens? A Token-Fair Study of LLM Program Search](https://arxiv.org/abs/2611.40326)
+
+**2026-11-30** | Rutgers University, UC San Diego, Carnegie Mellon University, Independent Researcher | M=7 P=8 I=7 **MUST-READ** *discuss*
+
+*Method:* FlashEvolve: short restartable refinement attempts (<=2 programs per prompt, no archive) with rule-based patience stopping, restarts with different algorithm, and periodic LLM-written notes, all under a single per-problem token ledger | *LLM role:* heuristic_generator
+
+> The paper introduces FlashEvolve, a lightweight refinement-only LLM program search that keeps prompts to at most two programs and charges every model call to a single per-problem token ledger; it compares against best-of-N and archive-based ShinkaEvolve/OpenEvolve ports on ALE-Bench, CO-Bench, and held-out AtCoder contests. Pre-registered runs with Claude Sonnet 4.6 show FlashEvolve and independent refinement outscore the ShinkaEvolve port by roughly 140-158 points and best-of-N by roughly 116-133 on ALE-Bench at 600k tokens, with caveats about baseline porting and statistical separation. The key takeaway is that archive prompts raise the token price per tested program and gain less per program; under a fixed budget, short restartable refinement on public feedback dominates elaborate evolutionary memory. This matters for LLM evolutionary search because token-fair accounting should become standard when evaluating sample-efficient search algorithms.
+
+### [BRAPO: Alternating Belief Refinement and Program Optimization for Sample-Efficient LLM-Guided Program Search](https://arxiv.org/abs/2611.39790)
+
+**2026-11-29** | South China University of Technology, University of Science and Technology of China, Squirrel AI | M=8 P=8 I=8 **MUST-READ** *discuss*
+
+*Method:* Alternating belief refinement and program optimization: LLM researcher agents state competing predictive hypotheses (plus a reserve for unstated hypotheses), freeze forecasts, run cheap pilot experiments selected by informativeness/utility/coverage, reweight hypotheses via Bayes' rule, revise hypotheses, then write candidates and formally evaluate the one maximizing expected improvement (Eq. 4) | *LLM role:* heuristic_generator
+
+> BRAPO frames budget-constrained LLM program search as alternating between refining predictive hypotheses about why programs perform well and optimizing programs. Each round, LLM agents state competing hypotheses and freeze forecasts, cheap pilot experiments selected by informativeness/utility/coverage reweight hypotheses via Bayes' rule, and the refined beliefs then choose one candidate for expensive formal evaluation. Across ALE routing, MaxSAT, MuJoCo, and enwik8, BRAPO reports higher best scores within 10 formal evaluations than ShinkaEvolve, AdaEvolve, and a no-refinement ablation, with a +0.65 bit log-score forecast improvement. The evidence is limited, but the core idea—treating LLM search's untested beliefs as falsifiable forecasts and using cheap pilots to refine them—is a concrete, transferable mechanism for sample-efficient LLM evolutionary search.
+
+### [Tree Sampling for Reinforcement Learning in Automated Algorithm Design with LLMs](https://arxiv.org/abs/2611.39893)
+
+**2026-11-29** | City University of Hong Kong, Hong Kong Yuwin Technology, Contemporary Amperex Technology | M=7 P=8 I=7 *discuss*
+
+*Method:* Algorithm Tree Policy Optimization (ATPO): tree-structured rollout (NI ideas x NC codes) with two-level GRPO advantage estimation (idea-level via top-K softmax aggregation, code-level) and PPO-clipped policy update with LoRA | *LLM role:* heuristic_generator
+
+> Zhang et al. introduce Algorithm Tree Policy Optimization (ATPO), which integrates tree-structured rollout sampling into LLM-based automated algorithm design by sampling multiple ideas per prompt and multiple implementations per idea, then using two-level GRPO advantages for idea and code segments. Results on ASP, OBP, and TSP show improved search performance in most settings, e.g., TSP gap drops from 11.31 to 7.90 for FunSearch with Qwen2.5-7B, though wins over GRPO are not uniform and significance tests are absent. The key transferable idea is to estimate idea-level potential via top-K softmax aggregation over multiple code implementations, enabling more stable intermediate credit assignment than outcome-only supervision. This is relevant to RL-infused evolutionary search because it provides a concrete mechanism for better training signal at the idea/plan level, an area central to improving sample efficiency and policy-guided evolution.
+
+### [How Good Are Coding Agents at Automatic Algorithm Design?](https://arxiv.org/abs/2611.36339)
+
+**2026-11-26** | Southern University of Science and Technology, Zhongguancun Academy | M=7 P=8 I=7 *discuss*
+
+*Method:* Empirical benchmark of general-purpose coding agents (Codex, Kimi-code, Zcode, DeepSeek Harness) autonomously editing/creating solver codebases in isolated workspaces with execution feedback | *LLM role:* code_writer
+
+> Lv et al. benchmark four general-purpose coding agents across PFSP, large-scale TSP, and three ROADEF industrial problems under improvement and from-scratch conditions. Results are quantitative: on held-out PFSP, improving IG reduces mean gap from 2.05% to 0.45–1.08%, and from-scratch solvers reach −0.22% to −0.46%; on TSP, agent EAX modifications do not beat a simple population-100 control, and from-scratch solvers remain far behind expert references on TSP and ROADEF 2018/2022. The key insight is that autonomous codebase-level search can match or beat fixed-workflow methods when improving supplied solvers, but apparent gains may be configuration-level, and constructing complex solvers from scratch remains a major limitation. This matters for LLM evolutionary search because it shows where coding agents can replace or complement external evolutionary orchestration and where stronger algorithmic guidance is needed.
+
+### [Discovering Practical Algorithms for Least Squares using Language Models](https://arxiv.org/abs/2611.40024)
+
+**2026-11-29** | Sakana AI, Yale University | M=6 P=6 I=6 *discuss*
+
+*Method:* LLM-guided evolutionary program search (ShinkaEvolve) over Python least-squares solver code, scored by log geometric-mean runtime speedup relative to seed with soft feasibility penalty | *LLM role:* evolutionary_search
+
+> This paper applies LLM-guided evolutionary code search to discover task-specific least-squares solvers, reporting 1.4–2× runtime reductions versus tuned randomized preconditioning baselines on synthetic ill-conditioned problems and up to 2× on SUSY kernel regression with 1M rows. The results are backed by co-timed median measurements and multiple independent runs. The key transferable insight is the evaluation objective: score candidates by log-geometric-mean runtime ratio against a co-timed seed solver, with a soft feasibility penalty instead of hard rejection. This makes noisy runtime optimization more robust and could be adopted in other LLM-driven algorithm search domains. The work matters primarily as an application benchmark, not as a fundamental advance in evolutionary search.
+
 
 #### 2026-11-27 (1 papers)
 
