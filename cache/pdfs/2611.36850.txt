@@ -1,0 +1,1726 @@
+--- Page 1 ---
+1
+Checkpoint-Aware Coordination of LLM Training
+Loads for Power Grid Flexibility
+Jiaming Cheng, Student Member, IEEE, and Duong Tung Nguyen, Member, IEEE
+Abstract—Pausing large language model training can reduce
+demand during a constrained period. The grid must also serve
+the load when jobs resume. We distinguish executed from saved
+work to schedule training, checkpoint writes, resource release,
+and recovery jointly with grid dispatch and payments to data
+centers. Column generation uses shortest-path pricing to bound
+the optimal cost. On a 73-bus network, a plan chosen without
+line limits fails peak-load redispatch. Joint coordination serves
+the same jobs within the original ratings and lowers grid cost
+plus payments relative to the agreed baseline in all 40 realized-
+input cases. Across these cases, choosing the first write and using
+a fixed two-hour interval of training work thereafter retains at
+least 90.37% of the optimal net savings available with per-write
+timing. In a three-bus case with equal write counts, choosing
+every write reduces local generation under tight deadlines and
+uneven import windows. Forecast-based planning raises realized
+cost on the tested peak day even with fast-unit recommitment
+and startup-inclusive accounting.
+Index Terms—Checkpointing, column generation, demand
+response, direct-current optimal power flow, large language
+model training.
+I. INTRODUCTION
+U.S. data-center electricity demand is projected to grow
+through 2030 [1]. A field trial reduced cluster power for
+several hours by adjusting workloads [2]. Large language
+model (LLM) training can shift demand by pausing jobs and
+finishing their work later.
+A grid coordinator must decide how much training to defer
+and when jobs can resume within grid limits. Holding keeps
+graphics processing units (GPUs) reserved. Releasing them
+frees capacity, and the job must reload a checkpoint or repeat
+work to resume. Writes and restores use time, power, and
+shared storage input/output (I/O) [3], [4]. Concurrent restarts
+compete for storage and can overload a line. The coordinator
+must serve recovery while each campus meets deadlines and
+accounts for writing, waiting, and repeated work.
+Prior work coordinates workload shifts through dispatch or
+prices [5], [6]. Checkpoint-aware dispatch takes execution into
+account by scheduling waits and GPU modes at preset progress
+boundaries [7] or by using checkpoint alerts to manage uncer-
+tain write times [8]. Both checkpoint-aware approaches take
+save points or candidate write times as inputs. This leaves the
+choice of where in training to save before GPU release outside
+the dispatch problem. Moving a write can change the work a
+job must repeat and when the grid serves recovery.
+We choose complete job trajectories jointly with grid dis-
+patch and campus payments. Paths record executed and saved
+The authors are with the Ira A. Fulton Schools of Engineering, Arizona
+State University, Tempe, AZ, USA. Email: {jiaming,duongnt}@asu.edu.
+work, power, GPU use, and I/O. Shared campus resources and
+direct-current optimal power flow (DCOPF) constraints couple
+the paths. Payments cover cost increases over the agreed
+schedule.
+• Modeling. We represent holding, GPU release, restora-
+tion, and recomputation under common deadlines and
+resource limits. The model can choose each write or
+optimize the first write and fix the interval in training
+work for later writes.
+• Solution approach. Grid-aware checkpoint trajectory
+generation (GACTG) prices job trajectories by shortest
+paths using dual prices for power, shared resources, and
+compensation. It returns a feasible schedule and a lower
+bound on optimal cost.
+• Numerical results. Fixed-load redispatch shows how
+omitting line limits can yield an infeasible plan. Matched
+comparisons distinguish savings from rescheduling train-
+ing, releasing GPUs, and choosing write times. The first-
+write mode retains most savings on the reference days.
+With equal write counts, choosing each write reduces
+local generation when uneven import windows leave little
+time to wait.
+II. RELATED WORK
+Grid coordination and flexibility procurement. Workload
+shifts can reduce electricity costs or emissions [9]–[11]. Trace,
+field, and interconnection studies quantify flexibility and ca-
+pacity impacts [2], [12]–[14]. Dispatch and expansion models
+represent flexible demand [5], [15], and procurement studies
+design incentives [6], [16]. These models leave checkpoint and
+recovery loads implicit.
+Training execution and checkpoint recovery. Parallel train-
+ing systems configure GPU allocations [17]. Checkpointing
+balances write overhead and lost work [3] and supports repar-
+titioning [4] and preemption [18]. Measurements characterize
+training power [19], [20], and host-memory staging overlaps
+training with durable writes [21], [22]. Timing writes and
+concurrent restores within transmission limits lies outside
+these studies.
+Checkpoint-aware power-system coordination. Checkpoint-
+aware dispatch chooses waits and GPU modes at fixed progress
+boundaries [7] or uses candidate write windows from the
+campus [8]. Batteries buffer checkpoint power changes [23].
+Other models represent interruption as virtual storage [24] or
+choose a site-level repeat interval using average power and
+expected failure loss [25]. These formulations leave individual
+save-point choices outside network dispatch.
+arXiv:2611.36850v1  [cs.GT]  27 Nov 2026
+
+
+--- Page 2 ---
+2
+Fig. 1. Joint dispatch, training paths, and campus payments. The selected
+paths determine the loads at the campus connection buses.
+We coordinate each job’s save points, release, and recovery
+with network dispatch and campus compensation. Job trajec-
+tories account for write and recovery loads, shared resources,
+and recomputation.
+III. SYSTEM MODEL
+The coordinator plans dispatch and training in slots T =
+{0, . . . , T −1}. Each slot lasts ∆hours. Slot boundaries are
+T + = {0, . . . , T}. Power is in MW, energy in MWh, and
+storage bandwidth in GB/s. Fig. 1 illustrates the coordination
+between the power grid and participating artificial intelligence
+(AI) data centers, including the checkpoint-aware training
+lifecycle.
+A. Power Network and Resources
+Let N, E, G, R, I denote buses, lines, conventional gener-
+ators, renewables, and data centers. Resources g, r, and i
+connect at n(g), n(r), and n(i). Bus n0 is the angle reference.
+Generator output pg,t has limits P g, P g and fixed binary
+commitment ug,t. Its convex piecewise-linear cost Cg,t(pg,t)
+in $/h includes no-load cost online and is zero offline. Ramp
+limit Rg is in MW/slot. Startup and shutdown limit output
+to Sg = max{P g, Rg}. Renewable availability P
+ren
+r,t is dis-
+patched as pren
+r,t , with curtailment
+pcurt
+r,t
+= P
+ren
+r,t −pren
+r,t .
+(1)
+Curtailment incurs a penalty ccurt
+r
+≥0 in $/MWh. The loss-
+less direct-current (DC) approximation represents active-power
+dispatch, ramping, and transmission limits [5]. It excludes
+reactive power, voltage limits, and frequency dynamics. Line
+e = (n′, n) has susceptance be (including any transformer tap)
+and rating F e. Its signed flow is fe,t. Bus angles are θn,t and
+fixed demand is P fix
+n,t.
+B. Training Lifecycle
+Requirements and modes. Each job belongs to one campus job
+set Ji, with J = S
+i Ji. Job j has arrival boundary Aj ∈Z,
+work Wj, and deadline Dj ∈T +. Work counts optimizer steps
+or a fixed normalization. Model, data, batch size, sequence
+length, and optimizer are fixed. Each feasible mode m ∈Mj
+(a finite set) specifies gang size Gjm, rate ϱjm in work
+units/hour, and incremental information technology (IT) power
+P tr
+jm, subject to memory and parallelism requirements [17].
+GPUs are interchangeable within a pool. Mode changes release
+the gang before compatible restoration or initialization.
+The nominal work increment is ∆xjm = ϱjm∆> 0. The
+finite grid Xj contains 0, Wj, initial progress, and all progress
+reachable by clipped increments in the horizon. For every
+mode and policy, a training slot credits at most the remaining
+work and reserves a full slot of GPUs, I/O, and power.
+Executed and saved progress. Let Kj list supported check-
+point formats and U j be the maximum unsaved work in the
+same units as Wj. At an operation boundary, a job’s state and
+progress satisfy
+s = (t, x, q, v, m, k), t ∈T +,
+(2a)
+v ∈{new, active, off, done},
+(2b)
+m ∈Mj ∪{∅}, k ∈Kj ∪{∅},
+(2c)
+x, q ∈Xj,
+(2d)
+0 ≤q ≤x ≤Wj,
+(2e)
+Uj(s) := x −q ≤U j.
+(2f)
+Here x is executed progress and q is durably saved progress.
+Active jobs have m ∈Mj, with m = ∅otherwise. Check-
+point format k = ∅implies q = 0, which can also be saved
+in a valid checkpoint. Recovery uses the latest completed
+checkpoint [3], [4].
+All policies start job j at the same admissible state s0
+j =
+(0, x0
+j, q0
+j , v0
+j , m0
+j, k0
+j). New jobs have x = q = 0 and no
+checkpoint. Initially active jobs have Aj ≤0. Off jobs have
+x = q.
+Training, holding, and writing. Training requires an active
+job. Its clipped work increment and state update are
+γjm(x) = min{∆xjm, Wj −x}, 0 ≤x < Wj,
+(3a)
+(t, x, q) 7−→(t + 1, x + γjm(x), q), t + 1 ≤Dj.
+(3b)
+An active job can hold for one slot at fixed progress and
+mode. It retains Gjm GPUs, draws P hold
+jm
+≥0, and can resume
+training without reloading state.
+An active job writes synchronously for τ ck
+jm ≥1 slots. In
+the write update, primes denote end-state values.
+t′ = t + τ ck
+jm, x′ = x, q′ = x, k′ = kck
+jm.
+(4)
+Here kck
+jm is the format saved in mode m. The job stays active
+and uses its write profile, including when x = q.
+Release, recovery, and completion. A graceful stop requires
+an active job with a valid checkpoint and x = q. An abrupt
+stop of an active job discards x −q by setting x′ = q. Both
+enter the off state and release the gang after τ sd
+jm ≥0 shutdown
+slots. A zero-slot shutdown can connect distinct states at the
+same time boundary.
+New and off jobs can wait. With k̸ = ∅and binary
+compatibility χj(k, m′) = 1, an off job restores to active mode
+m′ with x′ = q. Training then repeats any work discarded at
+release. Reading, repartitioning, and recovery use τ rs
+jkm′ ≥1
+slots [4], [18]. New and off jobs can also initialize in mode
+m′ after τ init
+jm′ ≥1 slots, setting x′ = q′ = 0 and k′ = ∅.
+Waiting uses no job resources for one slot. Other operations
+start at or after Aj. Each runs to completion by Dj and
+reserves its profiles in slots t, . . . , t′ −1. Endpoints obey (2)
+and preserve components unless specified. Finalization starts
+
+
+--- Page 3 ---
+3
+active at x = Wj, takes τ fin
+jm ≥1 slots, saves format kck
+jm, and
+releases the gang. Then
+v = done, x = q = Wj, m = ∅, k̸ = ∅, t ≤Dj.
+(5)
+Each training arc l adds γj,m(l)(xl), where xl and m(l) are its
+source progress and mode. Abrupt stops lose x−q, and resets
+from off lose the retained q. Other arcs leave x unchanged.
+Summing these changes from x0
+j to terminal progress Wj gives
+x0
+j +
+X
+l∈Ltr
+jh
+γj,m(l)(xl) −
+X
+l∈h
+ωjl = Wj,
+(6)
+where Ltr
+jh collects training arcs in path h and ωjl is discarded
+progress on abrupt-stop and reset arcs and zero on all other
+arcs.
+C. Trajectories and Shared Resources
+For job j, graph Qj = (Sj, Lj) has admissible states
+as nodes and complete legal operations as arcs. The rank
+(t, 1{v=off}) increases lexicographically. Positive durations
+advance time and zero-duration shutdown goes from active
+to off. Thus the graph is acyclic. The paths Hj from s0
+j
+to (5) correspond to legal sequences because each arc joins
+admissible states and passes its endpoint to the next arc. The
+selected path is hj.
+For arc l of job j, Gjl,t, Bjl,t, and pIT
+jl,t give GPU occu-
+pancy, storage bandwidth, and incremental IT power in slot
+t. These nonnegative profiles are zero outside the operation’s
+slots. We sum them along each path.
+Gjh,t =
+X
+l∈h
+Gjl,t, Bjh,t =
+X
+l∈h
+Bjl,t, pIT
+jh,t =
+X
+l∈h
+pIT
+jl,t.
+(7)
+Campus limits Gmax
+i
+, Bmax
+i
+, P max
+i
+apply to GPU use, storage
+bandwidth, and facility power. Writes, restores, and finaliza-
+tion share I/O capacity. We assume enough persistent storage
+for all retained checkpoints and in-progress replacements. The
+selected IT profile and facility demand are
+pIT
+j,t = pIT
+jhj,t,
+(8a)
+P DC
+i,t
+= P idle
+i,t
++ ηi
+X
+j∈Ji
+pIT
+j,t.
+(8b)
+Idle power P idle
+i,t
+≥0 covers hardware and auxiliaries. Op-
+erations add power above it, zero for off-GPU waits. Each
+additional IT MW adds ηi ≥1 facility MW. Power usage
+effectiveness measures total facility energy divided by IT
+energy [26]. Facility energy per slot is P DC
+i,t ∆.
+D. Baselines and Private Costs
+The agreed paths hbase
+j
+∈Hj jointly meet resource and
+network limits [6], [16]. Tariff ρi,t is in $/MWh. Additive
+fees cop
+jh cover operations, nontraining GPU reservations, and
+lost work. Arc endpoints determine discarded progress. The
+single-mode tests charge each lost unit for its known GPU
+hours. Campus payments use the total private-cost change.
+cjh =
+X
+t∈T
+ρi,tηipIT
+jh,t∆+ cop
+jh,
+(9a)
+∆cjh = cjh −cj,hbase
+j
+,
+(9b)
+∆Ci =
+X
+j∈Ji
+∆cj,hj,
+(9c)
+Mi = max{0, ∆Ci}.
+(9d)
+Fixed costs cancel; demand charges and other nonadditive
+costs are excluded. For baseline private cost Cbase
+i
+, the re-
+imbursed campus cost obeys
+Cbase
+i
++ ∆Ci −Mi = Cbase
+i
++ min{0, ∆Ci} ≤Cbase
+i
+.
+(10)
+Participation does not increase modeled private cost under
+accurate inputs. This condition does not establish truthful
+reporting or incentive compatibility.
+Operational implementation. Under the assumed voluntary
+agreements, each data center provides supported training
+modes, checkpoint and recovery profiles, resource limits,
+and an agreed baseline schedule. The grid-side coordinator
+jointly selects training trajectories and network-constrained
+generation dispatch. The data-center scheduler executes the
+selected checkpoint, GPU release, and restoration operations
+through its training runtime. Updated job states and resource
+availability could support subsequent coordination rounds.
+IV. PROBLEM FORMULATION
+Binary zjh selects trajectory h for job j. The coordinator
+chooses trajectories, dispatch, angles, line flows, and payments
+to minimize grid operating cost plus compensation. The tra-
+jectories set campus demand in (11e), which enters the multi-
+period DCOPF in (11g)–(11n) [27]. Load, renewable supply,
+and commitment ug,t are given. The reference study uses
+baseline-demand unit commitment (UC) and realized profiles.
+§VI-G evaluates day-ahead plans.
+At bus n, Gn, Rn, In collect local resources and Ein
+n , Eout
+n
+collect incoming and outgoing lines. The model is
+P : min ∆
+h X
+g,t
+Cg,t(pg,t) +
+X
+r,t
+ccurt
+r
+pcurt
+r,t
+i
++
+X
+i
+Mi,
+(11a)
+s.t.
+X
+h∈Hj
+zjh = 1, ∀j,
+(11b)
+X
+j∈Ji
+h∈Hj
+Gjh,tzjh ≤Gmax
+i
+, ∀i, t,
+(11c)
+X
+j∈Ji
+h∈Hj
+Bjh,tzjh ≤Bmax
+i
+, ∀i, t,
+(11d)
+P DC
+i,t
+= P idle
+i,t
++ ηi
+X
+j∈Ji
+h∈Hj
+pIT
+jh,tzjh, ∀i, t,
+(11e)
+0 ≤P DC
+i,t
+≤P max
+i
+, ∀i, t,
+(11f)
+P gug,t ≤pg,t ≤P gug,t, ∀g, t,
+(11g)
+0 ≤pren
+r,t ≤P
+ren
+r,t , ∀r, t,
+(11h)
+pg,t −pg,t−1 ≤Rgug,t−1 + Sg(1 −ug,t−1), ∀g, t ≥1, (11i)
+pg,t−1 −pg,t ≤Rgug,t + Sg(1 −ug,t), ∀g, t ≥1,
+(11j)
+fe,t = be(θn′,t −θn,t), ∀e = (n′, n), t,
+(11k)
+|fe,t| ≤F e, ∀e, t,
+(11l)
+θn0,t = 0, ∀t,
+(11m)
+
+
+--- Page 4 ---
+4
+X
+g∈Gn
+pg,t +
+X
+r∈Rn
+pren
+r,t +
+X
+e∈Ein
+n
+fe,t
+= P fix
+n,t +
+X
+i∈In
+P DC
+i,t +
+X
+e∈Eout
+n
+fe,t, ∀n, t,
+(11n)
+Mi ≥0, Mi ≥
+X
+j∈Ji
+h∈Hj
+∆cjhzjh, ∀i,
+(11o)
+zjh ∈{0, 1}, ∀j, h.
+(11p)
+(11b) gives each job one unit of weight over its legal paths.
+(11c) and (11d) limit GPU occupancy and shared storage
+bandwidth, respectively, at each campus and slot. (11e) adds
+idle power and scales IT load for facility overhead. (11f)
+bounds campus demand between zero and the interconnection
+limit. (11g) bounds online output and sets offline output to
+zero. (11h) bounds renewable dispatch by zero and availability.
+(11i) and (11j) limit increases and decreases to Rg between
+online slots and cap startup and shutdown output at Sg. They
+start at t = 1, with no pre-horizon output constraint. (11k)
+computes signed flows from angle differences. (11l) enforces
+ratings in both directions, and (11m) fixes the reference
+angle at zero. (11n) balances generation and imports against
+fixed demand, campus load, and exports at each bus. (11o)
+requires nonnegative payments that cover any campus private-
+cost increase. Binary choices (11p) select exactly one path
+per job. The objective (11a) adds payments to dispatch cost
+Cgrid, yielding (9d). Dispatch cost includes generation and
+curtailment penalties. Startup cost is fixed by commitment,
+and tariffs enter private costs. Piecewise-linear costs make P
+a mixed-integer linear program (MILP).
+A. Value and Problem Structure
+Let Cbase
+grid be the minimum grid operating cost at the agreed
+baselines and Ccoord
+grid
+the grid cost under a coordinated plan.
+Define gross and net values by
+Ccoord
+proc =
+X
+i∈I
+Mi,
+(12a)
+V gross = Cbase
+grid −Ccoord
+grid ,
+(12b)
+V net = V gross −Ccoord
+proc .
+(12c)
+Selecting the agreed paths with baseline dispatch and zero
+payments is feasible, so the optimal objective C⋆≤Cbase
+grid .
+Thus V net,∗= Cbase
+grid −C⋆≥0. For any lower bound LB
+and feasible cost UB, subtracting LB ≤C⋆≤UB from the
+baseline cost gives
+Cbase
+grid −UB ≤V net,∗≤Cbase
+grid −LB.
+(13)
+V. SOLUTION APPROACH
+A direct solve of (11) has one binary variable per path
+and can require exponentially many variables. The arc-flow
+MILP includes every operation arc and job flow balance, with
+the same integer and relaxed optimal values (Appendix A).
+Dantzig–Wolfe decomposition exploits local job feasibility by
+generating paths per job and keeping campus capacity, network
+dispatch, and payments in the master [28], [29].
+GACTG records executed and saved progress, GPU allo-
+cation, and checkpoint format in each acyclic job graph. The
+state determines what work survives release and which restores
+are compatible. Each arc carries slot-level resource use and
+additive private cost. The campus payment constraint gives
+one dual weight to the local job-cost changes. Nodal and
+resource duals complete the arc weights. Pricing then finds an
+exact shortest path over all legal trajectories for each job. The
+restricted master objective and minimum reduced costs lower-
+bound the full linear programming (LP) objective. Replay and
+redispatch verify the recovered integer schedule.
+A. Master Problem and Prices
+The restricted master problem (RMP) uses zjh ≥0 and a
+path pool b
+Hj, initialized with the agreed paths. These paths
+ensure initial feasibility. Each solve updates path weights,
+dispatch, and duals. Substitute (11e) into the capacity and
+balance constraints. The lower bound P DC
+i,t
+≥0 is redundant
+by nonnegative profiles and idle power. In the Lagrangian,
+αi,t, βi,t, ψi,t, κi ≥0 multiply GPU use, I/O, and power minus
+their limits, and the private cost increase minus payment,
+respectively. Use −σj on P
+h zjh −1 and ∆λn,t on the right-
+hand side minus the left-hand side of (11n). Collecting the
+coefficient of zjh gives
+¯cjh = −σj + κi∆cjh +
+X
+t∈T
+
+αi,tGjh,t + βi,tBjh,t
++ (ψi,t + ∆λn(i),t)ηipIT
+jh,t
+
+.
+(14)
+Here λn,t is the locational marginal price (LMP) in $/MWh.
+The coefficient of Mi is 1−κi. Since Mi ≥0, dual feasibility
+requires κi ≤1. Complementary slackness gives κi = 1 for
+Mi > 0 and κi = 0 for a slack payment inequality.
+B. Exact Path Pricing
+Let cjl be the contribution of arc l to the private cost cjh
+in (9a). Additivity of costs and resource profiles gives, for
+j ∈Ji,
+cjh =
+X
+l∈h
+cjl, h ∈Hj,
+(15a)
+wjl = κicjl +
+X
+t∈T
+
+αi,tGjl,t + βi,tBjl,t
++ (ψi,t + ∆λn(i),t)ηipIT
+jl,t
+
+, l ∈Lj,
+(15b)
+¯cjh =
+X
+l∈h
+wjl −κicj,hbase
+j
+−σj, h ∈Hj.
+(15c)
+The last two terms in (15c) are job constants. Set the source
+distance to zero and others to infinity. Relax arcs in topo-
+logical order to find the minimum reduced-cost terminal path
+in O(|Sj| + |Lj|) per job on preordered lists, even with
+negative weights. Each round adds negative reduced-cost paths
+and resolves the RMP. In the RTS graphs, reachability and
+completion-time bounds prune states outside feasible paths
+(Appendix A).
+C. Bounds and Integer Recovery
+Let D collect rounds with an optimal RMP and exact full-
+family pricing at its current unsmoothed dual solution, before
+
+
+--- Page 5 ---
+5
+path fixing. In round d, the RMP objective is Z(d)
+RMP. The
+bound is
+¯cmin,(d)
+j
+= min
+h∈Hj ¯c(d)
+jh , j ∈J ,
+(16a)
+LB(d) = Z(d)
+RMP +
+X
+j∈J
+min{0, ¯cmin,(d)
+j
+},
+(16b)
+LBbest = max
+d∈D LB(d).
+(16c)
+Validity of (16b). Set δj = min{0, ¯cmin,(d)
+j
+} and replace σj
+with σj + δj. Every full-master path then has dual slack
+¯c(d)
+jh −δj ≥0. The other dual constraints still hold. Strong
+duality gives Z(d)
+RMP for the original dual objective. Each
+convexity row has right-hand side one, so the shift adds P
+j δj
+to that objective. Weak duality bounds the full LP objective
+from below, which in turn bounds the integer optimum.
+Taking the maximum preserves validity. When all minima are
+nonnegative, the original dual and the RMP solution certify
+the full LP optimum.
+Several dual values may be optimal at ∆Ci = 0. This can
+slow column generation. We also use Wentges smoothing to
+find columns [30].
+eµ(d) = ϑµc + (1 −ϑ)µ(d), 0 ≤ϑ < 1.
+(17)
+The current duals are µ(d), and µc starts at µ(1) and updates
+when LBbest improves. Smoothed and dive duals generate
+candidate columns. Heuristic and smoothed pricing iterations
+do not contribute to the global certificate. The bounds remain
+valid at early termination.
+Dive-and-price fixes integral LP selections, then repeatedly
+fixes a job to the path with the largest fractional weight and
+resumes pricing. An infeasible fix is reversed and its column
+excluded. A restricted MILP searches all generated columns
+with dive restrictions removed. Replay and redispatch verify
+the best integer plan, including the baseline candidate, and
+give cost UB with absolute gap UB −LBbest.
+VI. NUMERICAL EVALUATION
+A. Test System and Workloads
+The Reliability Test System of the Grid Modernization
+Laboratory Consortium (RTS-GMLC) has 73 buses, 120
+branches, and 73 thermal units totaling 8.1 GW [31]. We
+use continuous line ratings, published ramps and minimum
+up/down times, and convex piecewise-linear heat-rate costs.
+Photovoltaics (PV), wind, concentrating solar, and hydro can
+be spilled at zero penalty. Grid cost covers fuel and no-load
+costs. Before scheduling, we select dates from the hourly day-
+ahead series by peak load (Aug. 26), highest PV share of
+demand (Mar. 29), highest wind energy (Jan. 7), and near-
+median daily energy (Dec. 8). Reference cases use 15-min
+real-time averages (∆= 0.25 h, T = 96) and commitment
+based on those inputs and campus baselines.
+Three AI campuses host 15, 25, and 35 jobs at 230-kV
+buses 121, 215, and 323, which have the largest sum of
+incident ratings in their areas. Their nominal baseline peaks
+(150, 300, and 500 MW) total 10.85% of the Aug. 26 15-
+min system peak including campuses. We sample gang sizes
+TABLE I
+DECLARED EXECUTION AND CONTRACT PARAMETERS
+Idle power / training increment
+0.25 / 0.86 kW/GPU
+Hold / write / restore increment
+0.08 / 0.12 / 0.20 kW/GPU
+Write duration (nominal / reserved)
+5 / 15 min
+Restore / initialization duration
+15 min†
+Checkpoint shard per GPU
+0.14 GB (107 parameters)
+Storage bandwidth per campus
+200 GB/s
+Unprotected work Uj
+8 units (2 training h)
+Marginal overhead factor ηi
+1.2
+Contract tariff ρi,t
+$70/MWh
+GPU-time charge
+$0/GPU-h (reference)
+†Above 8192 GPU equivalents, restore and initialization take 30 min.
+and durations from Acme pretraining jobs and scale gangs to
+match campus peaks [21]. The 10th and 90th percentiles across
+750 jobs are 2,450.91 and 29,410.90 GPU equivalents. These
+are power-scaled computing capacities rather than observed
+physical GPU counts for individual jobs. The resulting profiles
+assume proportional scaling of computing capacity, power,
+and checkpoint state size. Campus-scale operation profiles are
+scenario inputs.
+Durations are clipped to 2–16 h. Training credits one work
+unit per slot, with quotas shortened to fit arrival, baseline
+operations, and deadlines. Initially active jobs (probability 0.4)
+have fresh checkpoints. Other jobs arrive in the first half of the
+day. H100 idle and Llama-2 70B low-rank adaptation (LoRA)
+measurements inform GPU power [19]. Table I adds assumed
+non-GPU power, operation and storage profiles, and overhead.
+The baseline starts new jobs at arrival. Jobs train contin-
+uously between writes, save after two hours of unprotected
+work, and finalize. We add 30% to baseline durations from
+arrival and round up to whole slots for deadlines. GPU capac-
+ity is 10% above peak baseline occupancy, and interconnection
+limits are 125% of nominal baseline peaks. The two-hour work
+cap is 8 units at 15 min or 24 at 5 min. Idle facility power
+is 1.2 times idle IT power. Each RTS-GMLC job has one
+available execution mode. Appendix B checks recovery and
+mode availability.
+Operation power and checkpoint size scale with gang size.
+Checkpoints use 14 bytes per parameter in decimal GB. En-
+ergy and I/O use the reserved duration in Table I. Finalization
+uses the write profile, and initialization uses restore power with
+zero I/O. Shutdown takes zero slots. A checkpoint of Sj GB
+uses Sj/(3600∆τ) GB/s over its τ reserved slots.
+B. Comparison Policies
+Joint chooses each write within the unsaved-work limit. The
+first-write variant chooses the initial work cap and write point
+for each job. Later writes use a common two-hour training
+interval. Both select paths, dispatch, and payments jointly.
+The controls share jobs, baselines, campus limits, and
+payment rules. We fix each policy’s job paths and redispatch
+generation under the original line limits and commitment
+(Appendix C).
+• Base follows the agreed fixed-cadence schedule.
+• Periodic requires two hours of unsaved work before each
+intermediate write, including the first [3], [23].
+• HoldOnly uses Periodic’s cadence and keeps GPUs as-
+signed until completion.
+
+
+--- Page 6 ---
+6
+• CompObl selects paths to minimize grid operating cost,
+then settles payments.
+• NetObl relaxes line limits during path selection.
+• Price minimizes the energy cost of the selected paths at
+fixed baseline locational marginal prices plus payments [16].
+• Checkpoint-state scheduling (CS) adapts off-GPU waiting
+at preset progress boundaries [7] to the single-mode jobs.
+• Envelope chooses a campus power target subject to dispatch
+and cumulative energy constraints, then fits job paths to that
+target [15].
+C. Grid Limits Shape Feasible Schedules
+A pause helps the grid only if it can serve the load when
+jobs resume. In peak sample 7, redispatch of NetObl requires a
+6.42-MW increase if only circuit 107–203’s rating can change
+(Appendix B). Joint, first-write, Periodic, and HoldOnly serve
+the same jobs at the original ratings and commitment. Median
+Joint savings are larger on the solar and wind days (Table II).
+TABLE II
+REDISPATCH FEASIBILITY AND NET SAVINGS BY POLICY
+Median share of Joint net savings (%)
+Policy
+Feasible (/40)
+Solar
+Wind Median energy
+Peak
+Base
+40
+0.00
+0.00
+0.00
+0.00
+Periodic
+40
+94.31
+92.10
+85.38
+79.14
+HoldOnly
+40
+74.41
+70.23
+62.64
+22.61
+CompObl
+40
+95.41
+88.93
+47.04
+1.25
+NetObl
+39
+98.97
+85.06
+99.33
+63.68
+Price
+32
+71.70
+52.71
+-44.41
+23.87
+Envelope
+32 -19.76 -28.17
+-631.85 -939.38
+CS
+40
+94.15
+90.35
+83.12
+79.14
+Median net savings ($k)
+Joint (proposed)
+40
+13.12
+11.89
+2.40
+1.20
+The feasible count uses fixed-load redispatch. For each control, we divide its
+net savings by Joint’s in each feasible case, then take the median for that day.
+Negative shares indicate costs above Base.
+On the solar day, release and recovery move training toward
+lower prices and surplus renewable output (Fig. 2).
+Price can concentrate demand in low-price slots where
+capacity is limited. Envelope fits job paths to its dispatch-
+feasible target, which can change the load in constrained slots.
+Both controls fail some fixed-load replays. Envelope’s median
+savings share is negative on every reference day (Table II).
+The peak day has the smallest median Joint savings and the
+lowest median share for feasible NetObl plans. Transfer limits
+therefore affect the cost of recovery even when redispatch can
+serve the scheduled load.
+0
+8
+16
+24
+Hour
+300
+600
+900
+1200
+Demand (MW)
+Base
+Joint
+Periodic
+(a) Demand (solar day).
+0
+8
+16
+24
+Hour
+0
+50
+100
+150
+Mean LMP ($/MWh
+Base
+Joint
+Periodic
+(b) Mean campus-bus LMP.
+Fig. 2. Campus demand and mean campus-bus prices on the solar reference
+day. Joint avoids 442.23 MWh of curtailment relative to Base.
+D. Scheduling and Release Drive Most Savings
+Holding shifts training while keeping GPUs assigned. Re-
+lease lets other jobs use those GPUs, and a checkpoint
+preserves work for recovery. Median retained savings rise from
+HoldOnly to Periodic in all four day types (Table II). In solar
+sample 1, holding and release account for 92.38% of the Joint
+plan’s net savings (Appendix D). In the three-bus ablation,
+restoration lets jobs release their GPUs and later resume from
+saved work. The gain is clearest when the corridor binds
+(Appendix B).
+E. Checkpoint Timing and Operating Sensitivities
+Choosing the first write. An earlier first write can preserve
+progress before a planned release. With a common two-hour
+training interval after the first write, first-write retains at least
+90.37% of optimal Joint net savings in each of the 40 reference
+cases (Appendix D). Table III gives the share of Joint plan
+savings retained by first-write for sample 1 on each reference
+day.
+TABLE III
+NET SAVINGS RETAINED BY FIRST-WRITE FOR SAMPLE 1
+Reference day
+Solar
+Wind
+Median energy
+Peak
+Retained (%)
+98.28
+98.67
+96.95
+97.48
+In the peak-line case, one job first writes in the same slot
+under both policies. Joint releases it with less saved work and
+restores before the line binds. First-write restores during a
+binding slot (Appendix D).
+Choosing each write. Fig. 3 compares Joint with a tuned fixed
+policy at equal write counts in a constructed three-bus test. The
+tuned policy chooses each job’s first write and repeat interval.
+0
+2
+4
+6
+Training (h)
+Joint
+Fixed
+(a) First job’s progress.
+0
+2
+4
+6
+8
+Time (h)
+0
+20
+40
+60
+Demand (MW)
+(b) Campus demand.
+Fig. 3. Equal write counts for two jobs with 5-min slack. Shading marks
+three uneven import windows. Markers show completed writes and dotted
+lines show available imports.
+The final segment has a two-hour cap on unsaved work.
+Under both policies, jobs retain their GPUs and can wait and
+write synchronously.
+With little time to wait, Joint places job 1’s second write
+and job 2’s first write in separate import windows. In the
+two-job case, these low-power slots avoid 2.70 MWh of local
+generation at equal facility energy and compensation.
+The tuned fixed cadence aligns writes in uniform windows.
+At 30% deadline slack, both policies in these tests can wait
+to avoid local generation (Appendix D).
+Write-power sensitivity. We average write and training power
+over each intermediate checkpoint reservation using the block-
+ing fraction, with fixed work credit and durability rules. In the
+case in Fig. 3, choosing each write saves $539.47 with a full-
+slot dip and $1.25 with 0.59 s of blocking (Appendix D).
+
+
+--- Page 7 ---
+7
+F. Costs and Resource Limits Affect Savings
+A schedule that cuts generation costs can require enough
+payment to erode its net savings. At $0.25/GPU-h in solar
+sample 1, Joint and Periodic retain GPUs until completion
+with equal daily energy. First-write captures most of the timing
+benefit (Appendix D). Longer-than-planned restores cause
+missed deadlines in the recovery duration check (Appendix B).
+Campus location and size. Repartitioning the same 75 jobs
+with fixed total capacity changes which jobs share GPUs
+and storage and which buses serve their recovery load. Joint
+savings fall as solar-day sites are added. Wind-day savings
+reach a minimum at nine sites and partly recover at twelve
+(Appendix D, Campus siting).
+Magnitude of savings. A separate 366-day realized-input test
+for 2020 (sample 1) yields $1.55M (0.27%) in net savings
+and 47.37 GWh less curtailment. Work and checkpoints reset
+daily. Joint and Base share each day’s fixed unit commitment.
+The percentage uses baseline system dispatch cost excluding
+startup charges. Participating campuses supply the flexibility.
+This ratio does not directly measure the economic value of
+each delivered MW of flexibility. Read it alongside avoided
+curtailment, network feasibility, and compensation costs.
+G. Savings Depend on Forecasts and Commitment
+Day-ahead (DA) plans repeat hourly forecasts across four
+slots, and conditional perfect foresight (PF) uses realized
+profiles. In the first panel of Table IV, PF chooses paths
+under realized Base commitment with DA slow units. Replay
+fixes paths and slow units and recommits fast combustion
+turbines (CTs). The second panel uses a common retrospective
+commitment that serves both baselines. Costs include fuel, no-
+load, startup, and payments.
+TABLE IV
+STARTUP-INCLUSIVE REALIZED SAVINGS ($K)
+Solar
+Peak
+Policy
+DA
+PF
+DA
+PF
+Recommitted fast units
+Joint
+10.24
+55.40
+-16.57
+0.70
+Periodic
+13.77
+52.52
+-14.97
+0.26
+Price
+9.12
+52.12
+-48.97
+0.02
+CS
+14.04
+50.22
+-14.90
+0.12
+Common commitment
+Joint
+–
+37.73
+–
+0.66
+First-write
+–
+37.40
+–
+0.65
+Each panel uses its own realized Base. Dashes mark infeasible redispatch.
+Startup charges count off-to-on transitions after slot 0. The recommitted panel
+allows different initial fast-unit states.
+In the recommitted peak replay, DA Joint costs more than
+Base and incurs higher startup charges. On the solar day,
+CS and Periodic lead under DA, and Joint leads under PF.
+With common commitment, DA Joint and first-write exceed
+available supply on both days even after relaxing line and ramp
+limits.
+Rolling replay. In a separate four-day replay, policies share
+a fixed daily commitment serving forecast Base at 5% higher
+background load. Rolling planners blend forecasts with recent
+observations and replan every four hours. Both DA planners
+retain Base within budget. The median day alone is feasible
+TABLE V
+SOLAR-DAY COMPUTATION BY WORKLOAD SIZE AND SLOT DURATION
+GACTG
+Arc-flow
+Jobs Slot (min) Arcs (M) Time (s) Gap (%)
+Time (s) Gap (%)
+24
+15
+0.40
+48.02
+0.14
+1815.78 (TL)
+0.06
+48
+15
+0.77
+143.33
+< 0.01
+727.16
+< 0.01
+75
+15
+1.39
+20.49
+< 0.01
+564.80
+< 0.01
+150
+15
+2.78
+54.29
+< 0.01
+897.07
+< 0.01
+300
+15
+5.89
+35.13
+< 0.01 323.93 (MEM)
+–
+12
+5
+6.33
+310.70
+0.04 284.92 (MEM)
+–
+24
+5
+9.10
+248.08
+0.01 404.53 (MEM)
+–
+48
+5
+17.23
+228.88
+< 0.01 400.28 (MEM)
+–
+GACTG uses one thread (30 min for pricing and diving, 120 s for the restricted
+MILP). Arc-flow uses eight threads (30-min solve limit, 22 GB per run). Times
+exclude common preprocessing (2.40–12.69 min). Gaps are relative to feasible
+cost. TL and MEM mark time and memory stops.
+for all policies. Relative to their DA counterparts, rolling first-
+write and Joint cut wind-day unserved energy by 50.41 and
+49.44 MWh and deepen a peak shortage that persists at campus
+idle load.
+H. Scalability and Solution Quality
+Table V compares GACTG and arc-flow across job counts
+and slot lengths on the solar day. Times cover model construc-
+tion and solving.
+GACTG finds feasible schedules throughout. Arc-flow hits
+memory limits with finer slots or more jobs. The 150-job
+bound improves mainly in iteration 2 (Fig. 4).
+1
+4
+8
+Pricing iteration
+600
+608
+616
+Bound ($k)
+LB
+UB (ref.)
+(a) Full bound history.
+4
+6
+8
+Pricing iteration
+616.20
+616.22
+Bound ($k)
+LB
+UB (ref.)
+(b) Zoom, iterations 4–8.
+Fig. 4. Global lower bounds for 150 jobs, with a zoom and the final
+feasible upper-bound reference.
+Matched-budget results. With one thread, a nominal 90-s
+budget, and a 3-GB soft memory limit, the tests start from
+Base. For 75 jobs, GACTG saves $10,722.93 in 21.88 s (gap
+$9.38). For 150 jobs, GACTG saves $12,914.24 in 12.71 s (gap
+$10.84). Arc-flow retains Base, stopping at the soft memory
+limit (80.57 s) and time limit (95.40 s), respectively.
+118-bus network. We use line ratings and generation costs
+from the Power Grid Library (PGLib) [32]. Net savings
+increase with solar availability in the matched 75-job cases
+(Appendix E).
+VII. CONCLUSION
+With realized inputs, joint scheduling serves the peak work-
+load under the original ratings. A flexible first write and a
+common later training interval retain most net savings in the
+reference cases. Per-write control reduces local generation
+in cases with tight deadlines and uneven import windows.
+Forecast errors can undo savings on the peak day. Future
+
+
+--- Page 8 ---
+8
+work will measure write power, time to durable save, and
+restore time with shared campus storage. Broader forecast
+replays with adjustable unit commitment can test when rolling
+coordination reduces shortfalls and costs.
+APPENDIX
+A. Graph and Reproducibility Details
+Arc-flow equivalence. Join completion states to one sink
+with zero-cost, zero-use arcs. Balance and acyclicity allow
+a positive-flow source-to-sink path. Subtract its minimum
+flow and repeat. Each step eliminates an arc, and acyclicity
+precludes circulation. Path weights thus sum to one, and
+integer flow selects one path. Conversely, convex combinations
+give unit flows with the same additive profiles and costs.
+Exact graph reductions. Contract zero-use pre-arrival waits
+and keep states on source-to-completion paths. In the single-
+mode RTS graphs, an active state requires at least Wj−x train-
+ing slots plus finalization. New jobs also need initialization.
+For off jobs, take the faster completion bound of initialization
+from zero and compatible recovery from q. Done states need
+zero time. Discard a state if its bound exceeds the time to
+deadline.
+GACTG uses ϑ = 0.5. Up to two RTS arc-flow runs execute
+concurrently. Arc-flow uses one thread for the 118-bus tests.
+Timing protocol. For the matched-budget tests, we time
+construction and solving after common preprocessing and
+GACTG pricing warm-up. Replay and redispatch are untimed.
+B. Mechanism and Execution Checks
+Three-bus network. We cross 24 four-job workloads with two
+load windows and two corridor limits on four logical GPUs.
+Jobs start without checkpoints. Forbidding intermediate writes
+and allowing them without checkpoint restoration (WriteOnly)
+yield the same optima. Restoration adds value mainly when
+the corridor binds (Table VI). In one case, zero-power holding
+needs six GPUs to keep the training times of write–release–
+restore. Faster modes change the cost of recomputation and
+the value of recovery.
+TABLE VI
+RECOVERY-ENABLED INCREMENTS ACROSS 96 THREE-BUS SCENARIOS
+Condition
+Positive
+Zero
+Unresolved
+Reference
+47
+48
+1
+Zero incremental holding power
+36
+60
+0
+IEEE 30-bus network. Across 216 cases with three site/size
+settings and three ramp limits, quadratic-cost certificates show
+higher costs than Joint in 111 NetObl cases (all at bus 8) and
+53 CompObl cases, even with tie breaking favorable to each
+control.
+RTS-GMLC dispatch. Removing line limits makes seven of 17
+failed replays feasible. Five exceed generation capacity even
+after relaxing line and ramp limits. For peak NetObl, circuit
+107–203 needs 6.42 MW more when other ratings are fixed.
+With all ratings adjustable, the minimum maximum overload
+is 2.82 MW.
+Single-GPU execution. Nine RTX 3070 runs pass state and
+loss checks (43M parameters, three seeds, 256-step packets).
+Recovery avoids one recomputed packet and finishes 14.43–
+27.24 s earlier than reset.
+Dual-GPU recovery. Two jobs share an A100 node’s network
+volume. All 18 restores match uninterrupted training at the
+next update and completion. Concurrent restores have longer
+median per-job readiness times than isolated restores. From the
+common request, the pair completes sooner with concurrent
+restores than with staggered starts in all three trials.
+Recovery slack. Adding 15 min to each of 25 restores and
+shifting later operations makes 20 jobs late on the 5-min solar
+grid. Planning the longer restores in prior off-GPU waits meets
+deadlines and network limits for $1,516.36 more.
+C. Comparison Models
+Path restrictions. Joint uses Hj. Periodic permits intermediate
+writes only at x −q = U j. First-write selects one of eight
+caps by exact pricing on the 15-min grid. At zero saved
+progress, including after reset, this cap limits training and
+sets the write point. Later writes use the common two-hour
+cap. With the same jobs, line limits, profiles, and payments,
+C⋆
+Joint ≤C⋆
+first-write ≤C⋆
+Periodic. CS permits off-GPU waits
+at preset boundaries and forbids holding, abrupt release, and
+reset.
+Objective and network controls. CompObl minimizes Cgrid
+over the full feasible set, then settles payments. NetObl solves
+P without (11l), then restores line limits for evaluation. For
+frozen baseline LMPs λbase
+n(i),t, Price solves
+min ∆
+X
+i,t
+λbase
+n(i),tηi
+X
+j∈Ji,h∈Hj
+pIT
+jh,tzjh +
+X
+i
+Mi,
+(18)
+subject to trajectory selection, GPU, I/O, interconnection, and
+payment constraints. Its selection stage has no dispatch or line-
+flow variables.
+Aggregate-energy control. Envelope selects incremental IT
+power vi,t jointly with dispatch, minimizing Cgrid. Let Eearly
+i,t
+and Elate
+i,t
+be cumulative energies from baseline operation
+sequences placed at their earliest starts and latest completions.
+Along with dispatch and interconnection limits, the envelope
+imposes
+0 ≤vi,t ≤vi, P DC
+i,t
+= P idle
+i,t
++ ηivi,t, ∀i, t,
+(19a)
+Elate
+i,t
+≤∆
+t
+X
+t′=0
+vi,t′ ≤Eearly
+i,t
+, ∀i, t,
+(19b)
+∆
+X
+t
+vi,t = Ebase
+i
+, ∀i.
+(19c)
+Here vi is all-GPU training power and Ebase
+i
+is baseline
+daily incremental IT energy. A second optimization selects
+one path per job under GPU and I/O limits to minimize
+∆P
+i,t |ηi
+P
+j∈Ji,h∈Hj pIT
+jh,tzjh −ηivi,t|. The replayed paths
+determine the reported cost and dispatch feasibility.
+D. Additional Timing and Operating Tests
+Solar increments. In solar sample 1, net savings rise by
+$7,476.30 from Base to HoldOnly and by $2,430.55 from
+HoldOnly to Periodic. First-write and later-write control add
+$632.99 and $184.38, respectively.
+
+
+--- Page 9 ---
+9
+Two-hour limit. In each of the 40 reference cases, choosing
+every write saves at most $433.86 over first-write and at most
+9.63% of optimal Joint net savings. On 12 days sampled
+by quarter and baseline congestion, first-write retains 90.61–
+99.17% of Joint plan net savings. Table VII gives cost dif-
+ferences for Table III’s four cases and two additional peak
+cases.
+TABLE VII
+COST OF FIXING LATER WRITES AT THE COMMON INTERVAL ($)
+Case
+Plan difference Optimal difference
+Solar
+184.38
+[174.33, 192.48]
+Wind
+151.90
+[140.46, 166.19]
+Median
+85.89
+[79.08, 94.20]
+Peak
+28.60
+[19.78, 35.49]
+Peak sample 2
+89.70
+[87.97, 91.02]
+Peak sample 7
+44.47
+[36.89, 52.84]
+Differences are first-write minus Joint. The first four cases share a workload.
+For a control P versus Joint (J), brackets use [LBP −UBJ, UBP −LBJ] to
+bound C⋆
+P −C⋆
+J. Peak samples 2 and 7 retain 90.50% and 95.81% of Joint
+plan savings, respectively.
+Tuned cadence. Exact pricing tests a first and a repeat interval
+per job. The final segment uses the common two-hour cap.
+Choosing every write cuts optimal cost by $54.20–61.20 in
+peak sample 2 and $34.53–52.84 in the peak-line case.
+Peak-line recovery. The bus-215 job first writes in slot 30 in
+both plans. Joint releases at 32 saved units, restores at 75,
+and writes at 83. First-write releases at 40 units and restores
+at 84. Line 107–203 binds at 175 MW in slots 83–84 in both
+plans. Across the full schedules, Joint cuts generation cost by
+$119.27 and raises payments by $74.80 relative to first-write.
+Slot length and operation profiles. Repeating 15-min inputs
+on the 5-min grid preserves energy and adds decisions and
+ramp checks. Work, deadlines, checkpoint sizes, capacities,
+and commitment are common.
+Equal write counts. The three-bus cases cross one or two jobs,
+three uniform or uneven 45-min windows, and 5-min or 30%
+slack. Jobs keep GPUs, make three 5-min writes, and finalize
+in 15 min. All four segments have a two-hour cap. The tuned
+fixed policy requires equal training work in the two interior
+segments (Table VIII).
+TABLE VIII
+REDUCTIONS FROM CHOOSING EACH WRITE AT EQUAL WRITE COUNTS
+Uniform windows
+Uneven windows
+Jobs
+Slack
+Cost ($)
+MWh
+Cost ($)
+MWh
+1
+5 min
+0.00
+0.00
+166.13
+0.83
+2
+5 min
+0.00
+0.00
+539.47
+2.70
+1
+30%
+18.24
+0.00
+0.00
+0.00
+2
+30%
+0.00
+0.00
+0.00
+0.00
+MWh is local generation avoided relative to the tuned fixed policy. Slack is
+relative to the agreed schedule. The $18.24 difference reflects one extra hold
+under the fixed policy.
+Short write-power dips. The two-job gain is $315.65 at a
+148.8-s blocking time [33]. At 0.59 s [22], both RTS baselines
+fail redispatch under the original commitments. At shared
+commitments, the gain from choosing every write over first-
+write falls from $170.73–190.81 to at most $11.07 (solar) and
+from $37.27–52.39 to at most $3.86 (peak-line). Joint still
+saves $10,217.65 and $1,166.60 on the two days. The peak-
+line plan meets its binding 175-MW rating.
+TABLE IX
+FIXED-WORK COST INCREMENT OF PERIODIC OVER JOINT ($)
+Slot/
+Write
+Restore/
+Power
+Solar
+Plan [LB, UB]
+Wind
+Plan [LB, UB]
+15/15
+1/1
+817.37 [803.30, 825.47]
+762.39 [746.37, 776.68]
+5/15
+1/1 1008.02 [944.56, 1052.08]
+868.00 [833.60, 957.73]
+5/10
+1/1
+499.56 [462.88, 597.00] 1215.78 [1174.44, 1252.69]
+5/5
+1/1
+421.55 [372.68, 474.30]
+—
+5/5
+0.5/1
+416.82 [379.22, 460.03]
+—
+5/5
+2/1
+312.45 [289.05, 355.97]
+—
+5/5
+1/0.5
+575.00 [526.81, 631.36]
+—
+5/5
+1/1.5
+307.08 [280.01, 346.01]
+—
+Slot and write durations are in minutes. Write includes finalization. Restore
+duration and write, finalization, and restore power scale from Table I. Restore
+times round up to slots. Brackets bound optimal differences. Dashes mark
+wind Base cases that fail redispatch at the fixed commitment.
+Storage bursts. Across 40 cases, GPU caps bound campus 15-
+min average I/O by 67.31 GB/s. Applying measured save and
+restore times [22] to modeled checkpoint sizes gives peak-
+line bursts of 810.95 GB/s (Base) and 344.31 GB/s (both
+coordinated plans). Pacing these batches to 200 GB/s takes
+207.04 s and 87.90 s, respectively. Joint’s longest batch takes
+129.49 s. All batches meet their reservations.
+Joint costs less than Periodic for feasible baselines (Ta-
+ble IX). On the 5-min grid, raising write reservations from
+10 to 15 min raises the optimal gap on solar and lowers it on
+wind. The solar 5- and 10-min bounds overlap. The five wind
+baselines with 5-min writes resume training earlier and meet
+campus limits and deadlines. They fail redispatch under the
+common commitment.
+Matched operating conditions. For sample 11 with fixed work,
+a $0.25/GPU-h fee cuts solar Joint releases from 24 to one.
+At 15% deadline slack, both days have lower total savings.
+Across 19 matched solar and wind cases, GPU-time charges
+of $0.05, $0.10, and $0.25/GPU-h retain median shares of
+68.57%, 55.35%, and 50.45% of zero-charge savings.
+In solar sample 1 at $0.25/GPU-h, the Periodic and first-
+write plans cost $1,934.26 and $385.05 more than the Joint
+plan, respectively.
+Release and strict cadence. An early write advances a bus-
+323 job’s release and restore by 30 min on the solar reference
+day. Its Periodic path adds $45.34 in dispatch cost at equal
+compensation. In the two-window case, fixed cadence and
+Joint tie at 5- and 15-min writes with the common four-hour
+cap on the final segment.
+Observed congestion windows. We use 15-min averages of the
+negated published New York real-time zonal congestion-price
+component [34]. Pairs of windows at $50/MWh or more for
+45 min or longer, with gaps of 30 min to 6 h below threshold,
+occur on 19 New York City and 36 Long Island days out of
+725 complete days per zone. Of 72 RTS campus-days, one has
+a 45-min window at $10/MWh and none has two.
+Campus siting. We assign the same 75 jobs to the highest-
+rated connections at fixed total capacity, idle power, and
+commitment. Each site serves its baseline peak (Table X).
+E. Additional Network Results
+The 118-bus tests use RTS daily shapes, all thermal units
+online, and per-slot ramps of 10% of output range. Campus
+
+
+--- Page 10 ---
+10
+TABLE X
+NET SAVINGS WITH THE SAME 75 JOBS ACROSS CAMPUSES ($K)
+Solar
+Wind
+Sites
+Joint Periodic
+CS
+Joint Periodic
+CS
+3 10.72
+9.91 9.87 11.41
+10.65 10.49
+6 10.25
+9.29 9.24
+9.86
+8.96
+8.73
+9 10.01
+9.16 9.09
+8.69
+7.74
+7.53
+12
+9.77
+9.04 8.97
+9.00
+8.19
+8.00
+Gaps are below 0.10%. After pricing converges, the restricted MILP uses a
+10−6 relative gap target and no time limit.
+TABLE XI
+CONSTRUCTED 118-BUS SAVINGS AND ABSOLUTE CERTIFICATE GAPS
+Renewable Arcs
+GACTG
+Time (s)
+Jobs Day
+peak (%)
+(M) Saving ($) Gap ($) GACTG Arc-flow
+24 Solar
+30 0.52
+17.27
+1.43
+8.74
+305.80†
+75 Solar
+30 1.26
+26.06
+1.61
+10.81
+310.99†
+150 Solar
+30 2.52
+47.14
+1.01
+36.51
+324.56†
+75 Wind
+30 1.26
+25.08
+1.06
+15.11
+–
+75 Solar
+60 1.26
+304.37
+0.96
+9.28
+311.76†
+75 Solar
+90 1.26
+1054.84
+9.35
+14.40
+311.04†
+Renewable peaks use nominal background load. Both methods use one thread.
+Arc-flow limits are 300 s and 12 GB. † indicates a time limit. A dash
+marks a skipped run. Times include construction and solving after common
+preprocessing. Periodic and CS retain 47.42–87.72% of Joint savings.
+peaks total 11% of nominal background load. Matched 75-
+job solar runs vary renewable availability (Table XI). Arc-
+flow reaches the time limit with Base as its incumbent in all
+five solar runs, with a $18.68 gap for 24 jobs and zero lower
+bounds otherwise.
+ACKNOWLEDGMENT
+The authors used large language models (LLMs) to assist
+with manuscript polishing and grammar checking.
+REFERENCES
+[1] S. J. Smith et al., “United States data center energy usage report: 2025
+update,” Lawrence Berkeley National Laboratory, Tech. Rep. LBNL-
+2001758, 2026.
+[2] P. Colangelo et al., “Turning AI data centers into grid-interactive
+assets: Results from a field demonstration in Phoenix, Arizona,” 2025,
+arXiv:2507.00909.
+[3] J. Mohan, A. Phanishayee, and V. Chidambaram, “CheckFreq: Frequent,
+fine-grained DNN checkpointing,” in Proc. USENIX FAST, 2021, pp.
+203–216.
+[4] X. Lian et al., “Universal checkpointing: A flexible and efficient
+distributed checkpointing system for large-scale DNN training with
+reconfigurable parallelism,” in Proc. USENIX ATC, 2025, pp. 1519–
+1534.
+[5] A. Tsiligkaridis, P. Andrianesis, A. K. Coskun, M. C. Caramanis, and
+I. C. Paschalidis, “Distributed economic dispatch in power networks
+incorporating data center flexibility,” IEEE Trans. Sustain. Comput.,
+vol. 10, no. 4, pp. 768–783, 2025.
+[6] Y. Zhang, A. Tsiligkaridis, I. C. Paschalidis, and A. K. Coskun, “Data
+center and load aggregator coordination towards electricity demand
+response,” Sustain. Comput. Inform. Syst., vol. 42, 2024, Art. no. 100957.
+[7] X. Tong, E. Du, H. Jiang, L. Chen, and Q. Wang, “Execution-feasible
+dispatch of LLM pre-training loads for renewable-dominant AI data
+centers,” 2026, arXiv:2610.13047.
+[8] Z. Liu, R. Yang, X. Cui, and F. Y. Hou, “Privacy-preserving coordinated
+operation of power grids and AI data centers: A checkpoint-aware
+three-phase scheme,” 2026, arXiv:2609.26365.
+[9] Z. Liu, M. Lin, A. Wierman, S. H. Low, and L. L. H. Andrew, “Greening
+geographical load balancing,” ACM SIGMETRICS Perform. Eval. Rev.,
+vol. 39, no. 1, pp. 193–204, 2011.
+[10] W. A. Hanafy, Q. Liang, N. Bashir, D. Irwin, and P. Shenoy, “Car-
+bonScaler: Leveraging cloud workload elasticity for optimizing carbon-
+efficiency,” Proc. ACM Meas. Anal. Comput. Syst., vol. 7, no. 3, 2023,
+Art. no. 57.
+[11] A. Radovanovi´c et al., “Carbon-aware computing for datacenters,” IEEE
+Trans. Power Syst., vol. 38, no. 2, pp. 1270–1280, 2023.
+[12] A. Caprara, Y. Yu, F. Teng, A. Junyent-Ferré, E. Bullich-Massagué, and
+M. Aragüés-Peñalba, “Data center workload flexibility for power system
+demand response: Evidence from Alibaba traces,” Int. J. Electr. Power
+Energy Syst., vol. 178, 2026, Art. no. 111940.
+[13] F. Acun, C. Hankendi, E. Levine, H. Reynolds, J. Bardwick, and A. K.
+Coskun, “Investigating power consumption flexibility of AI data centers
+for demand response participation,” in Proc. ACM e-Energy, 2026, pp.
+344–348.
+[14] T. H. Norris, T. Profeta, D. Patino-Echeverri, and A. Cowie-Haskell,
+“Rethinking load growth: Assessing the potential for integration of
+large flexible loads in US power systems,” Nicholas Institute for
+Energy, Environment & Sustainability, Duke University, Durham, NC,
+Tech. Rep. NI R 25-01, Feb. 2025.
+[15] M. Chen et al., “Aggregated model of data network for the provision of
+demand response in generation and transmission expansion planning,”
+IEEE Trans. Smart Grid, vol. 12, no. 1, pp. 512–523, 2021.
+[16] M. Chen, C. Gao, M. Shahidehpour, and Z. Li, “Incentive-compatible
+demand response for spatially coupled internet data centers in electricity
+markets,” IEEE Trans. Smart Grid, vol. 12, no. 4, pp. 3056–3069, 2021.
+[17] L. Zheng et al., “Alpa: Automating inter- and intra-operator parallelism
+for distributed deep learning,” in Proc. USENIX OSDI, 2022, pp.
+559–578.
+[18] J. Thorpe et al., “Bamboo: Making preemptible instances resilient for
+affordable training of large DNNs,” in Proc. USENIX NSDI, 2023, pp.
+497–513.
+[19] R. Vercellino et al., “Measurement of generative AI workload power
+profiles for whole-facility data center infrastructure planning,” 2026,
+arXiv:2604.07345.
+[20] E. Choukse et al., “Power stabilization for AI training datacenters,”
+2025, arXiv:2508.14318.
+[21] Q. Hu et al., “Characterization of large language model development in
+the datacenter,” in Proc. USENIX NSDI, 2024, pp. 709–729.
+[22] B. Wan et al., “ByteCheckpoint: A unified checkpointing system for
+large foundation model development,” in Proc. USENIX NSDI, 2025,
+pp. 559–578.
+[23] X. Lu, J. Qiu, J. Lin, S. An, M. Sun, and J. Zhao, “Battery-assisted
+operation of hyperscale AI data centers under connect-and-manage
+interconnection practices,” 2026, arXiv:2605.14105.
+[24] B. Liu, Q. Guo, and R.-G. Cong, “Interruptible AI training as virtual
+energy storage for renewable integration in computing centers,” Energy
+for Sustainable Development, vol. 96, 2027, Art. no. 102159.
+[25] J. Zhang and Y. Wang, “Sustainable grid integration of AI data centers:
+Carbon-aware co-optimization of training workloads and battery storage
+under renewable uncertainty,” Sustainability, vol. 18, no. 18, 2026,
+Art. no. 9504.
+[26] O. Van Geet and D. Sickinger, “Best practices guide for energy-efficient
+data center design,” National Renewable Energy Laboratory, Tech. Rep.
+NREL/TP-5R00-89843, 2024.
+[27] B. Stott, J. Jardim, and O. Alsaç, “DC power flow revisited,” IEEE
+Trans. Power Syst., vol. 24, no. 3, pp. 1290–1300, 2009.
+[28] J. Desrosiers and M. E. Lübbecke, “A primer in column generation,” in
+Column Generation, G. Desaulniers, J. Desrosiers, and M. M. Solomon,
+Eds. Boston, MA, USA: Springer, 2005, pp. 1–32.
+[29] C. Barnhart, E. L. Johnson, G. L. Nemhauser, M. W. P. Savelsbergh,
+and P. H. Vance, “Branch-and-price: Column generation for solving huge
+integer programs,” Oper. Res., vol. 46, no. 3, pp. 316–329, 1998.
+[30] P. Wentges, “Weighted Dantzig–Wolfe decomposition for linear mixed-
+integer programming,” Int. Trans. Oper. Res., vol. 4, no. 2, pp. 151–162,
+1997.
+[31] C. Barrows et al., “The IEEE reliability test system: A proposed 2019
+update,” IEEE Trans. Power Syst., vol. 35, no. 1, pp. 119–127, 2020.
+[32] IEEE PES Task Force on Benchmarks for Validation of Emerging Power
+System Algorithms, Power Grid Library (PGLib-OPF), ver. 23.07, 2023.
+[33] L. Pasqualin et al., “Reducing model checkpointing times by over 10x
+with PyTorch distributed asynchronous checkpointing,” PyTorch, Jun.
+2024.
+[34] New York Independent System Operator, Real-Time Market LBMP –
+Zonal (P-24A), 2024–2025.
