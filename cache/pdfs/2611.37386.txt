@@ -1,0 +1,2526 @@
+--- Page 1 ---
+Towards LLM-Driven Automation of Lagrangian Relaxation
+Design for Mixed-Integer Linear Programs∗
+Yoonju Sim†a, Jimin Nam‡a, Jungwon Ahn§a, and Changhyun Kwon¶a,b,c
+aDepartment of Industrial and Systems Engineering, KAIST, Daejeon 34141, Republic of Korea
+bGraduate School of AI for Mathematics, KAIST, Daejeon 34141, Republic of Korea
+cOmelet, Inc., Daejeon 34051, Republic of Korea
+November 30, 2026
+Abstract
+Lagrangian relaxation (LR) exploits the structure of mixed-integer linear programs
+(MILPs), but choosing constraints to dualize and designing primal heuristics require problem-
+specific expertise.
+Existing automated methods rely on matrix structure and problem-
+independent rules rather than the algebraic formulation. Large language models (LLMs),
+by contrast, can reason over both formulations and solver feedback. We present AutoLR, a
+computational laboratory where LLM agents score relaxations via Dual AUC and generate
+solver-free primal recovery and improvement programs. Across twenty MILP benchmarks, ten
+from published LR studies and ten held-out, initial LLM proposals surpass random, expert,
+and structure-detection baselines within three evaluations and capture most relaxation gains.
+Generated heuristics restore feasibility on every call across all viable benchmarks, whereas
+generic heuristics often fail. Lagrangian dual information offers selective, problem-dependent
+improvements. Together, AutoLR and its benchmark suite provide a controlled testbed for
+integrating LLMs into Lagrangian relaxation.
+Keywords: LLM agents; Lagrangian relaxation; mixed-integer linear programming; algorithm
+design; decomposition
+1
+Introduction
+General-purpose solvers often struggle to find strong bounds or feasible solutions for mixed-integer
+linear programming (MILP) problems within practical time limits. Overcoming this limitation
+typically requires exploiting problem structure through decomposition methods (Wolsey, 1998;
+Conforti et al., 2014). Among these, Lagrangian relaxation (LR) is one of the most widely
+used frameworks and is closely related to Dantzig–Wolfe reformulation and column generation
+(Geoffrion, 1974; Fisher, 1981; Frangioni, 2005).
+∗A preliminary version of this work was presented at AI4Sci Korea 2026, Seoul, Korea, September 2026, and
+appeared in its non-archival e-proceedings (Sim et al., 2026b).
+†syj5268@kaist.ac.kr
+‡jimia622@kaist.ac.kr
+§ingarden117@kaist.ac.kr
+¶Corresponding author: chkwon@kaist.ac.kr
+1
+arXiv:2611.37386v1  [math.OC]  27 Nov 2026
+
+
+--- Page 2 ---
+Dualizing selected constraints into the objective with Lagrangian multipliers yields simpler
+subproblems whose optimal values provide valid dual bounds, while recovering feasible solutions
+remains a separate task. An LR algorithm therefore relies on two key problem-specific elements,
+relaxation design and primal heuristics, which in practice are typically tailored manually to
+each formulation (Tang et al., 2011; Naderi et al., 2020; Gao et al., 2024). This manual design
+demands domain expertise, mathematical reasoning, and extensive computational trial-and-error,
+an engineering cost that limits the practical adoption of decomposition on new models.
+Relaxation design faces a trade-off between bound strength and computational tractability.
+Relaxing additional constraints can simplify the retained subproblems, but it may weaken the
+optimal dual bound and increase the number of Lagrangian multipliers (Geoffrion, 1974; Wolsey,
+1998). Existing automated methods partition the numeric constraint matrix into independent
+blocks (Bergner et al., 2015; Weiner et al., 2020) or score candidate relaxations with static proxies
+(Weiner et al., 2023). Yet partitioning solely to create many small blocks can yield weak bounds
+or unbounded subproblems. Conversely, retaining a large coupled block can yield a tight bound at
+moderate scale but slow sharply on larger instances. Both outcomes depend on how a relaxation
+behaves under a finite budget, which matrix structure and static proxies cannot fully anticipate.
+Even when a relaxation yields a strong dual bound, its subproblem solutions typically violate
+the relaxed constraints, so primal heuristics are needed to recover feasible solutions to the original
+model. Effective LR heuristics repair these violations and locally improve the objective using
+problem-specific logic, but each is hand-crafted for a particular formulation (Alaoui-Selsouli
+et al., 2012; Ding et al., 2014; Gu et al., 2019). Generic alternatives such as Relaxation Induced
+Neighborhood Search (RINS; Danna et al., 2005), Relaxation Enforced Neighborhood Search
+(RENS; Berthold, 2014), and Feasibility Jump (FJ; Luteberget and Sartor, 2023) avoid this
+effort by relying on problem-independent sub-MIPs or local moves. However, they ignore what
+the violated constraints represent and often fail to recover feasibility within tight time limits.
+Effective primal recovery thus depends on formulation-specific logic, which has so far relied
+largely on manual design.
+For both tasks, a human expert supplies what existing automated methods lack. The expert
+designs an LR algorithm for a new MILP by reading the formulation, reasoning about the
+resulting subproblem structures, evaluating promising relaxations computationally, and crafting
+primal heuristics from observed violations. Automating this process requires a distinct capability
+for each step: algebraic reasoning over the formulation to identify constraint roles and select which
+to relax, interpretation of numerical feedback under finite time budgets, and problem-specific
+code generation to recover feasible solutions. Because these capabilities must work together in a
+sequential workflow, LR offers a natural testbed for agentic operations research.
+Recent large language model (LLM) research in optimization has progressed along two main
+fronts: automating mathematical modeling from natural language (Ahmaditeshnizi et al., 2024;
+Huang et al., 2025) and designing heuristics or solver components (Novikov et al., 2025; Baek,
+2026; Kong et al., 2026; Cheng et al., 2026; Hou et al., 2026). Yet automated modeling hands
+the resulting MILP directly to a general-purpose solver, heuristic and end-to-end algorithm
+frameworks seek primal solutions without dual bounds, and existing exact-method agents either
+tune low-level solver rules or implement human-prescribed decompositions rather than deciding
+2
+
+
+--- Page 3 ---
+how to decompose a new model. Automating both constraint selection and paired primal recovery
+directly from an algebraic MILP therefore remains largely unexplored.
+To close this gap, we present AutoLR, a computational laboratory in which two LLM agents
+design, test, and refine LR algorithms over a unified solver engine. The Relaxation Design Agent
+proposes constraint selections from the formulation, tests them under a finite solver budget, and
+refines them from solver feedback before selecting one relaxation for the model. Each candidate
+is scored by Dual AUC, a time-integrated measure of the normalized dual-bound trajectory
+over the budget. Given the selected relaxation, the Primal Heuristic Agent writes, tests, and
+refines solver-free programs for initial recovery and improvement. The resulting relaxation and
+executable heuristic are fixed offline at the formulation level, so online solving requires no LLM
+calls. Because AutoLR organizes this workflow into modular stages rather than a single black box,
+it also lets us isolate the contributions of initial proposals, iterative search, and Lagrangian dual
+information against controlled baselines. To evaluate this workflow under finite solver budgets
+and test generalization beyond published LR studies, we pair Dual AUC with a twenty-benchmark
+MILP suite combining ten published LR formulations with ten held-out MILPs that have no
+published LR designs.
+Across these twenty benchmarks, our experiments clarify both the strengths and the limits
+of LLM-guided decomposition.
+When paired with solver evaluation, reading the algebraic
+formulation enables both frontier and compact open-weight models to propose initial relaxation
+pools that outperform random and structure-detection baselines. Subsequent iterative search,
+whether LLM-guided or based on Bayesian optimization (BO), mainly improves run-to-run
+consistency. In primal heuristic generation, formulation-aware code synthesis recovers feasible
+solutions on unseen hard instances for every benchmark whose selected relaxation remains viable
+at hard scale, whereas generic MILP heuristics frequently fail. Lagrangian dual information yields
+selective, problem-dependent gains in primal recovery. Most designs obtained on medium-scale
+instances also transfer to harder unseen instances, although subproblem scaling occasionally
+becomes a bottleneck. Together, these results suggest that offline, formulation-level automation
+can reduce the engineering cost of applying decomposition to new models.
+This paper makes three main contributions. First, we devise AutoLR, an agentic workflow
+that designs reusable constraint-family Lagrangian relaxations and solver-free primal heuristics at
+the formulation level, so that all LLM costs are incurred offline and online solving requires no LLM
+calls. Second, we propose the Dual AUC metric for evaluating finite-budget dual-bound progress
+and release a twenty-benchmark MILP suite spanning seven application domains, which separates
+published LR formulations from held-out MILPs without published LR designs. Third, we evaluate
+relaxation design across frontier and compact open-weight models against classical search and
+structure-detection baselines, and evaluate primal recovery with and without Lagrangian dual
+information against generic MILP heuristics. Together, these experiments separate the roles
+of formulation-based initialization and iterative search, and characterize when medium-scale
+designs transfer to harder instances. All twenty benchmark formulations, baseline relaxations,
+instance-level analyses, code, and data are available at https://github.com/syj5268/AutoLR.
+The remainder of this paper is organized as follows. Section 2 provides background on LR
+and reviews related work, and Section 3 presents AutoLR. Section 4 reports the main results
+3
+
+
+--- Page 4 ---
+for relaxation design and primal heuristic generation. Section 5 examines selected relaxation
+structures, scale transfer, search trajectories, and joint primal–dual progress. Finally, Section 6
+discusses implications and limitations and concludes the paper.
+2
+Background and Related Work
+This section introduces LR and its notation, then reviews related work on constraint selection,
+primal heuristics, and LLMs in optimization.
+2.1
+Lagrangian Relaxation
+Classical decomposition approaches for MILPs include Benders decomposition, Dantzig–Wolfe
+reformulation with column generation, and Lagrangian relaxation (Wolsey, 1998). Among them,
+LR moves complicating constraints directly into the objective with Lagrangian multipliers to
+obtain valid dual bounds and simpler subproblems (Geoffrion, 1974; Fisher, 1981). Consider an
+MILP minx∈X{c⊤x | Ax ≥b} with finite optimal value v∗, where X imposes variable bounds
+and integrality requirements. Equality constraints follow the same formulation with unrestricted
+multipliers. Partitioning the rows into relaxed and retained sets (AR, bR) and (AF , bF ) defines
+XF = {x ∈X | AF x ≥bF }. In practice, this partition operates on constraint families, indexed
+sets of constraints sharing a common algebraic expression, so each family is relaxed or retained
+as a whole. For multipliers λ ≥0, the Lagrangian dual function is
+L(λ) = min
+x∈XF
+
+c⊤x + λ⊤(bR −ARx)
+	
+,
+(1)
+and the Lagrangian dual is vLD = supλ≥0 L(λ) ≤v∗. When XF separates into variable blocks,
+the relaxed problem (1) decomposes into independent subproblems, though even a single retained
+block can yield a useful bound if it is easier to solve than the original model.
+The tightness of this bound is determined by the convex hull of XF (Geoffrion, 1974), since
+vLD = min{c⊤x | ARx ≥bR, x ∈conv(XF )}.
+(2)
+If XF has the integrality property, conv(XF ) equals its continuous relaxation and vLD reduces
+to the LP relaxation value, whereas tighter bounds arise when conv(XF ) strengthens the LP
+relaxation while keeping XF tractable. For the same retained set XF , vLD also equals the LP
+bound of the corresponding Dantzig–Wolfe reformulation, which solves the same subproblems
+during column generation.
+As summarized in Fig. 1, building an LR algorithm around a chosen relaxation requires a
+subproblem solver, a dual optimization method, and a primal heuristic. Subproblems can be
+solved by specialized algorithms for known structures or by a generic MILP solver. Because
+L(λ) is concave and nonsmooth, dual optimization relies on subgradient, volume, or proximal
+bundle methods (Fisher, 1981; Kiwiel, 1990; Feltenmark and Kiwiel, 2000).
+Among them,
+bundle and volume methods aggregate subproblem solutions x(λ) across iterations into a point
+xt ∈conv(XF ) (Barahona and Anbil, 2000; Frangioni, 2005). Because subproblem solutions
+x(λ) generally violate ARx ≥bR, and even xt may be fractional or infeasible, primal heuristics
+4
+
+
+--- Page 5 ---
+𝐴! ↦𝜆
+min
+!∈#  𝑐$𝑥
+s. t. 𝐴𝑥≥𝑏
+Input (MILP)
+Relaxation Design
+Solving Subproblem
+Dual Optimization
+Primal Heuristics
+Parameter tuning & Configuration
+𝐿! 𝜆=
+min
+"!∈$",! 𝑐! −𝐴%,!
+' 𝜆
+'𝑥!
+max
+"#$  𝐿𝜆
+𝐿𝜆 = * 𝐿% 𝜆
+&
+%'(
++ 𝜆)𝑏!
+𝑥"
+Infeasible
+Feasible
+Repair
+Which constraints 
+to relax?
+How to solve 
+subproblems?
+How to update 
+multipliers?
+How to recover 
+feasibility?
+subproblem 1
+subproblem K
+𝐴(𝑥≥𝑏(
+𝐴*𝑥≥𝑏*
+𝐴+𝑥≥𝑏+
+⋮
+⋮
+𝐴,𝑥≥𝑏,
+Repeat until convergence / Time limit
+𝑥𝜆!
+Figure 1: Workflow of a Lagrangian relaxation algorithm and its core design components.
+are needed to recover feasible solutions to the original model. Whereas generic MILP solvers
+and bundle methods can be reused across formulations, relaxation design and primal heuristics
+remain highly problem-dependent.
+2.2
+Relaxation Design and Primal Heuristics
+In classical LR applications, both the choice of relaxed constraints and the primal heuristic are
+crafted manually for each problem class (Fisher, 1981; Frangioni, 2005). This subsection reviews
+classical practice and existing automation attempts for relaxation design on the dual side and
+primal heuristics on the primal side.
+On the dual side, selecting which constraint families to relax affects bound tightness, subprob-
+lem tractability, and the difficulty of dual optimization. Published LR studies typically make
+this choice to preserve tractable structure in the retained problem. For example, Naderi et al.
+(2020) retain knapsack and assignment subproblems in a capacitated transshipment problem,
+and Gao et al. (2024) relax capacity constraints to obtain single-item lot-sizing subproblems.
+Without domain knowledge, automatic structure-detection methods identify linking rows that
+separate the constraint matrix into independent blocks and score partitions using structural
+metrics such as relative border area and block balance (Bergner et al., 2015; Khaniyev et al., 2018)
+or data-driven models (Basso and Ceselli, 2023). However, these methods favor block-diagonal
+partitions without considering dual-bound quality or convergence. For example, in Fig. 2, the
+single-block relaxation of Tang et al. (2011) for a steelmaking order-batching problem achieves a
+small bound gap, whereas hMETIS partitioning (Bergner et al., 2015), which splits the rows into
+balanced blocks while minimizing the number of linking rows, creates thousands of blocks yet
+encounters an unbounded subproblem during dual optimization, leaving a negative best bound
+and a bound gap exceeding 100%. Even among methods designed for LR, Weiner et al. (2020)
+search over relaxations using matrix structure alone, and Weiner et al. (2023) rank candidates
+using structural features and a single dual-function evaluation, not an iterative dual-bound
+trajectory.
+On the primal side, an LR heuristic repairs violations of the relaxed constraints and locally
+improves a feasible solution bx ∈X satisfying Abx ≥b using subproblem solutions, Lagrangian
+multipliers, and aggregate primal points (Fisher, 1981; Frangioni, 2005). Without problem-specific
+5
+
+
+--- Page 6 ---
+0
+10
+20
+Variable index (×103)
+0
+10
+20
+30
+40
+Constraint index (×103)
+Nonzero entry
+Dualized row
+Subproblem
+(a) Expert: 500 relaxed rows, 1 block; bound
+gap = 5.3%.
+0
+10
+20
+Variable index (×103)
+0
+10
+20
+30
+40
+Constraint index (×103)
+Nonzero entry
+Dualized row
+Subproblem
+(b) hMETIS: 205 relaxed rows, 6,356 blocks;
+bound gap > 100%.
+Figure 2: Constraint–variable incidence structures of two relaxations on benchmark P05 (Tang
+et al., 2011). The inset in (b) magnifies the diagonal subproblem blocks. Bound gap is 100(U −
+b)/|U| within 120 s, where b is the best LR lower bound and U is the Gurobi incumbent.
+design, generic MILP heuristics rely on problem-independent strategies such as the Feasibility
+Pump (Fischetti et al., 2005) and neighborhood sub-MIP heuristics including RINS (Danna
+et al., 2005) and RENS (Berthold, 2014). Aggregate primal points can guide such neighborhood
+sub-MIPs, although success depends on the fractional point and the time limit on the sub-MIP.
+Alternatively, FJ avoids solving sub-MIPs and uses local search over variable values to reduce
+weighted constraint violations (Luteberget and Sartor, 2023). Generic heuristics thus sacrifice
+formulation-specific repair logic, whereas problem-specific Lagrangian heuristics require manual
+design.
+2.3
+LLMs in Optimization
+LLM research in optimization ranges from automated formulation (Ahmaditeshnizi et al., 2024;
+Huang et al., 2025) to automated algorithm design, spanning both heuristic and exact methods.
+For heuristic algorithm design, evolutionary frameworks such as AlphaEvolve and ReEvo evolve
+heuristic code (Novikov et al., 2025; Ye et al., 2024), and AutoCO coevolves temporary constraint-
+relaxation heuristics for primal search (Liu et al., 2026). QuantumEvo similarly evolves reusable
+variable-ordering heuristics for binary decision diagrams, evaluating them by the quantum cost
+of synthesized circuits (Sim et al., 2026a). Like AutoLR’s primal heuristics, the discovered
+programs run without online LLM calls. With advances in frontier LLMs, greedy refinement (Sun
+et al., 2026) and even single-query generation (Baek, 2026) also produce strong primal heuristics.
+For large-scale OR problems drawn from the literature, FrontierOR benchmarks end-to-end
+algorithm code generation by feasible solution quality and runtime against Gurobi, finding that
+designing scalable algorithms beyond direct solver calls remains difficult (Kong et al., 2026). For
+exact algorithm design, LLMs generate branching and cutting-plane strategies (Hou et al., 2026;
+Zheng et al., 2026), while DecompGym tests coding agents that implement predefined Benders
+6
+
+
+--- Page 7 ---
+Phase 1
+Run on each instance
+Phase 2
+Across instances
+Phase 3
+Use the best relaxation
+Relaxation Design Agent
+Best relaxation for this instance
+Selection
+Best of instance 1
+Best of instance 2
+Best of instance n
+Compare across 
+instances
+One best 
+relaxation
+Primal Heuristic Agent
+Plan heuristic strategies
+Primal-dual gap
+Stage 1 
+Initialization
+Propose 3 candidates
+Stage 2 Adaptive Search
+Select 
+candidates
+Run LR
+Dual
+AUC
+Feedback with block count, border area
+Code Generation
+Repair code
+infeasible → feasible
+Improve code
+feasible → better
+…
+Figure 3: AutoLR framework: a unified computational environment with two agents for relaxation
+design and primal heuristic generation.
+or column-generation decompositions (Cheng et al., 2026).
+When candidate evaluations are costly, LLM-guided algorithm design also intersects with
+black-box optimization. Although LLMs can warm-start BO or guide sequential search (Liu et al.,
+2024; Roohani et al., 2025), recent benchmarks find that iterative LLM search often matches
+rather than outperforms classical BO (Gupta et al., 2025; Demir et al., 2026).
+Building on this literature, Section 3 introduces AutoLR. Unlike systems that implement
+a predefined decomposition or search only for primal incumbents, AutoLR selects constraint
+families, separates initialization from iterative search, and generates primal heuristics tailored to
+the chosen relaxation.
+3
+AutoLR: A Computational Laboratory for Lagrangian Relax-
+ation
+We present AutoLR, a computational laboratory for designing and evaluating Lagrangian
+relaxation algorithms, as illustrated in Fig. 3. It combines a unified computational environment
+with two LLM-driven agents, the Relaxation Design Agent and the Primal Heuristic Agent. The
+environment provides a modular LR engine, structural analysis, and evaluation procedures while
+holding the subproblem solver and dual optimization method fixed across all comparisons.
+Given a formulation F and a set of instances I, AutoLR integrates both agents into a
+three-phase agentic workflow.
+Phase 1 searches over constraint-family relaxations on each
+instance in I, Phase 2 selects a single relaxation z∗for the formulation, and Phase 3 generates a
+repair-and-improvement program P ∗for z∗. Together with the LR engine, (z∗, P ∗) forms an LR
+algorithm that can be applied to unseen instances without further design. Section 3.1 details
+the evaluation metric with Phases 1 and 2, Section 3.2 details Phase 3, and Algorithm 1 in
+Appendix A summarizes the complete three-phase workflow.
+7
+
+
+--- Page 8 ---
+3.1
+Relaxation Design Agent
+The Relaxation Design Agent seeks a relaxation with high dual-bound performance on instance
+I within an LR time budget T. It selects the constraint families to dualize. Let mmodel denote
+the number of constraint families in the formulation. A candidate relaxation is represented by a
+binary mask z ∈{0, 1}mmodel, where zj = 1 dualizes every row in constraint family j and zj = 0
+retains it. The remainder of this subsection describes candidate evaluation, iterative search, and
+final relaxation selection.
+3.1.1
+Evaluation by Dual AUC
+Evaluating candidate relaxations requires a metric of their dual-bound performance under a
+fixed computational budget. Let vLD(z) denote the optimal Lagrangian dual value for mask
+z. For a bound b obtained within T, the gap v∗−b splits into the Lagrangian duality gap
+v∗−vLD(z) and the remaining gap vLD(z) −b. The duality gap is determined by the dualized
+families alone, whereas the remaining gap also depends on the computation completed within T.
+As an immediate consequence of (2) (Geoffrion, 1974), the following observation characterizes
+how additional dualization affects vLD(z).
+Observation 1. For minimization, z′ ≤z implies vLD(z) ≤vLD(z′) ≤v∗.
+Observation 1 shows that keeping more constraints can strengthen the optimal dual bound.
+These constraints may also make the subproblems harder to solve and thus slow the approach
+to that bound. Both effects determine the bound reached within T, but the final bound alone
+depends on the particular choice of T and does not reflect when that bound was reached.
+Therefore, building on Berthold’s (2013) discussion of primal and dual integrals, we define
+Dual AUC, denoted by S(z; I, T), as the average normalized dual-bound quality over [0, T]:
+S(z; I, T) = 1
+T
+Z T
+0
+qI
+ bz(t)
+
+dt = Eτ∼U(0,T)
+
+qI
+ bz(τ)
+
+,
+(3)
+where bz(t) is the best dual bound available for candidate z on instance I at time t, and qI(b)
+is its normalized quality against a fixed feasible reference value UI > 0. For minimization,
+qI(b) = max{0, b/UI}, whereas for maximization, qI(b) = UI/b when b > 0 and zero otherwise. If
+UI < 0, negating the objective converts between minimization and maximization so that UI > 0.
+The integrand is zero before the first finite bound, and bounds obtained after T contribute no
+area. Equivalently, Dual AUC is the expected normalized quality of the best available bound at
+a time drawn uniformly from [0, T]. This interpretation gives equal weight to all times in [0, T]
+without assuming that computational budgets in practice are uniformly distributed.
+3.1.2
+Relaxation Search and Selection
+To obtain a single relaxation z∗for formulation F, Phase 1 searches over candidate masks on each
+instance I ∈I across R replicates, and Phase 2 consolidates those runs into one selection. Phase 1
+splits each search run into two stages, initial candidate generation and iterative refinement, so that
+formulation-based reasoning can be distinguished from feedback-driven search. The Relaxation
+8
+
+
+--- Page 9 ---
+Design Agent uses LLMs in both stages. The same two-stage protocol also supports random
+initialization and random or combinatorial BO search (Baptista and Poloczek, 2018) as controlled
+baselines.
+In Phase 1, Stage 1 generates the initial candidate pool before any LR run to isolate what
+the agent infers from the objective, indexed constraint expressions, and family row counts. For
+each instance I ∈I and replicate r = 1, . . . , R, the agent proposes three distinct masks that are
+evaluated under budget T to seed the search history H. The prompt asks for relaxations that
+reduce subproblem cost while preserving bound strength.
+Then, Stage 2 refines the pool iteratively. In each round, the agent first proposes a shortlist
+of unevaluated masks. Before running LR, a structural preview π(c; I) is computed for each
+shortlisted candidate c without solving subproblems, drawing on the same structural descriptors
+used in automatic structure detection (Bergner et al., 2015): the connected-component block
+count and the relative border area, namely the fraction of dualized rows. The selection step then
+inspects these previews alongside H to choose one mask to evaluate by Dual AUC under budget
+T and append to H. Proposal rationales are omitted so that selection relies solely on structural
+previews and observed Dual AUC, avoiding verbosity bias (Zheng et al., 2023). Search continues
+until an evaluation cap N or stopping rule is met and returns the highest-scoring mask zI,r.
+Phase 2 consolidates repeated searches across I into a single relaxation z∗to limit sensitivity
+to instance-specific and single-run variation. If no run achieves a positive Dual AUC on I,
+Phase 2 selects no relaxation. When a single mask wins strictly more than half of the runs,
+Phase 2 selects that majority winner. Otherwise, it evaluates any missing (z, I) pairs among the
+distinct run winners and selects the mask with the highest mean Dual AUC over I.
+3.2
+Primal Heuristic Agent
+The Primal Heuristic Agent constructs a solver-free program P = (Rϕ, Qψ) in Phase 3 for the
+selected relaxation z∗. This subsection details the program structure, gap-based evaluation
+and verification, and the plan-and-revise loop.
+The program separates initial recovery Rϕ
+from improvement Qψ so that a feasible incumbent is established before anytime local search
+begins. Each candidate receives the instance’s variables, objective coefficients, constraints, and a
+frozen terminal state sI = (xLR, λ, x, X) containing the final subproblem solution, Lagrangian
+multipliers, bundle aggregate primal point, and past iteration records of (xLR, λ, L(λ)). The
+initial recovery function Rϕ(I, z∗, sI) returns a first feasible solution bx from sI without restricting
+its internal strategy. When bx is feasible, the improvement function computes ex = Qψ(I, z∗, sI, bx)
+and replaces bx only if ex is feasible and strictly better. Both functions share a single time limit
+per call, and generated programs cannot call external solvers.
+Each generated program P is evaluated on an instance I by its primal–dual gap against the
+fixed LR bound dI,
+γI(P) =
+|fI(P) −dI|
+max{|fI(P)|, ϵ},
+(4)
+where fI(P) is the recomputed objective of a feasible solution, ϵ > 0 guards against zero
+denominators, and any call that fails to return a feasible solution within the time limit is logged
+with γI(P) = 1 and rejects the candidate. A verifier checks that P neither calls external solvers
+9
+
+
+--- Page 10 ---
+nor modifies the model, runs it in an isolated subprocess, validates all variable domains and
+constraints, and recomputes fI(P). Candidate programs are then ranked by the mean gap
+γ(P) =
+1
+|I|
+P
+I∈I γI(P) over I.
+The verifier also checks that the initial recovery function uses the dual state sI. It replays
+Rϕ with the dual state removed and rejects any program whose output remains identical across
+every instance in I. Because using sI does not guarantee better objectives, Section 4.4 compares
+this agent against an LR-blind variant that constructs an initial feasible solution directly from
+the instance without sI.
+The agent uses a plan-and-revise loop rather than population-based evolution, motivated by
+recent studies on few-query synthesis and greedy refinement (Sun et al., 2026; Baek, 2026). It
+first plans and implements three distinct strategies, allowing at most five error-driven corrections
+per strategy to fix syntax or runtime errors. A candidate passes only if it returns a feasible
+solution on every instance in I, and the lowest-gap program becomes P ∗. Three sequential
+revision rounds then use per-instance objectives, gaps, runtimes, and failure logs to update P ∗
+whenever a revision lowers γ. The final program P ∗is paired with z∗and can be applied to
+unseen instances.
+4
+Experimental Results
+This section evaluates AutoLR across twenty MILP benchmarks. After summarizing the experi-
+mental setup in Section 4.1, the experiments address three questions: how much of the relaxation
+gain comes from formulation-based initialization and iterative search in Section 4.2, how LLM
+choice and pool size affect initialization in Section 4.3, and how generated solver-free heuristics
+perform on unseen hard instances and what Lagrangian dual states contribute in Section 4.4.
+4.1
+Setup
+All experiments run on an AMD Ryzen 9 5900X workstation with 24 CPUs using Julia, JuMP 1.29,
+and Gurobi 13.0. The LR engine uses Gurobi as the subproblem solver and a proximal bundle
+method initialized at λ = 0 with a 10−5 optimality tolerance under a budget of T = 120 seconds,
+and primal solutions are verified to a 10−6 feasibility tolerance. Unless noted otherwise, both
+agents use Claude Opus 5.5 with high reasoning effort, and token usage and API costs are
+detailed in Appendix C. Agents have no internet access and no tools such as web search, browsing,
+or code execution. Each model is queried as a single structured-output API request: Claude
+Opus 5.5 via the Anthropic Messages API, GPT-5.6-sol via the OpenAI Chat Completions API,
+and Qwen3.8-27B on a self-hosted vLLM server.
+Each benchmark comprises three medium and three hard instances, with complete formulations
+and data in the repository. Medium instances are used for algorithm design, whereas hard
+instances, which Gurobi does not solve to optimality within 120 seconds, are used to evaluate
+transfer. The validation set, P01–P10, reconstructs MILPs from published LR studies with their
+expert relaxations, and the held-out set, T01–T10, consists of ten MILPs without a published LR
+design. Appendices E and F summarize both benchmark suites, including their sources, Gurobi
+MIP gaps, and relaxations. The T-second Gurobi incumbent serves as the reference value UI.
+10
+
+
+--- Page 11 ---
+Table 1: Initialization and search performance on the validation and held-out sets. Entries report
+benchmark-averaged Dual AUC ± standard deviation across three replicates, where Pool best is
+the best initial candidate and Final is the best after search. Best (%) is the percentage of runs
+reaching the highest final Dual AUC observed across the search policies on each instance.
+Validation
+Held-out
+Init.
+Search
+Pool best
+Final
+Best (%)
+Pool best
+Final
+Best (%)
+Expert
+None
+0.675
+—
+—
+—
+hMETIS None
+0.540
+—
+0.379
+—
+Random
+Random
+0.548 ± 0.024
+0.791 ± 0.011
+18.3
+0.426 ± 0.021
+0.503 ± 0.020
+17.2
+BO
+0.743 ± 0.014
+37.2
+0.542 ± 0.008
+39.4
+LLM
+BO
+0.808 ± 0.003
+0.835 ± 0.002
+53.9 0.512 ± 0.007
+0.550 ± 0.007
+35.0
+LLM
+0.840 ± 0.001
+84.4
+0.556 ± 0.021
+43.9
+Init
+0
+20
+40
+60
+80
+100
+Search budget spent (%)
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Best-so-far Dual AUC score
+Random init + Random search
+Random init + Tanimoto BO
+LLM init + Tanimoto BO
+LLM init + LLM search
+Expert
+Random initial pool
+LLM initial pool
+(a) Validation set
+Init
+0
+20
+40
+60
+80
+100
+Search budget spent (%)
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Best-so-far Dual AUC score
+Random init + Random search
+Random init + Tanimoto BO
+LLM init + Tanimoto BO
+LLM init + LLM search
+hMETIS
+Random initial pool
+LLM initial pool
+(b) Held-out set
+Figure 4: Best-so-far Dual AUC during relaxation search. Curves show benchmark-averaged
+scores, shaded bands span replicate minima and maxima, and Init shows the three initial scores
+sorted within each run before averaging across benchmarks.
+4.2
+Relaxation Design: Initialization and Search
+To separate formulation-based initialization from iterative search, Phase 1 is evaluated indepen-
+dently on all six instances of each benchmark. Each run searches nonempty constraint-family
+masks with at most kmax = ⌊mmodel/2⌋+ 1 dualized families across R = 3 replicates and up
+to N = 2mmodel evaluations per instance. On T06–T10, which include benchmarks with larger
+search spaces, runs also stop early after five consecutive rounds with less than 1% relative Dual
+AUC gain. We evaluate four initialization–search policies sharing three-candidate initial pools:
+Random–Random, Random–BO, LLM–BO, and LLM–LLM. They are compared by Dual AUC
+against the expert relaxation and the hMETIS partition over k ∈{2, . . . , 8} blocks with the
+fewest linking rows, with BO detailed in Appendix B.1. Dual AUC excludes LLM calls and
+startup time, and its sensitivity to the time budget T is analyzed in Appendix D.
+As shown in Table 1 and Fig. 4, formulation-based initialization drives most of the relaxation
+gain before any computational feedback. Reading only the algebraic objective, indexed constraints,
+and row counts, the three-candidate LLM pool outperforms random pools on both suites and
+significantly exceeds the expert relaxation at the 5% level under two-sided Wilcoxon signed-rank
+11
+
+
+--- Page 12 ---
+tests over benchmark means. Its mean Dual AUC also exceeds hMETIS on both suites, and
+after Stage 2 search LLM–LLM surpasses hMETIS significantly on both suites at the 5% level.
+On most validation benchmarks, the initial pool recovers the published expert relaxation and
+also proposes alternatives better suited to the generic subproblem solver. Although validation
+scores may partly reflect exposure to published LR studies, the gains on the held-out set show
+that LLMs propose effective relaxations even without published LR designs. Moreover, the wide
+spread across the three initial proposals in Fig. 4 shows that even on the validation set, the LLM
+acts as a hypothesis generator that requires solver evaluation rather than a reliable lookup of
+known relaxations.
+Iterative search from a strong LLM pool adds consistency rather than large mean gains,
+matching combinatorial BO on average. In Table 1, LLM–LLM and LLM–BO raise mean Dual
+AUC by similar small amounts on both suites, and paired Wilcoxon tests do not separate the
+two search policies. Clearer differences appear in the Best (%) column of Table 1. Whereas the
+initial LLM pool contains the best observed relaxation in 21.7% of validation runs and 20.6%
+of held-out runs, Stage 2 search substantially increases this discovery rate. LLM–LLM reaches
+the best relaxation most consistently on both suites with the smallest replicate variation on
+validation, while its margin over LLM–BO narrows on held-out problems where occasional hard
+runs still stall at zero.
+Without LLM initialization, combinatorial BO is much less sample-efficient under the short
+evaluation budget. On the validation set, Random–BO finishes well below both LLM-initialized
+policies and even below Random–Random, with a significant paired difference from LLM–BO
+at p = 0.002. Because the Tanimoto kernel captures only mask overlap without family sizes or
+incidence structure, a weak or zero-scoring random pool can trap BO in local neighborhoods
+around poor initial masks under the short budget, whereas random search explores disjoint masks
+more broadly. On the held-out set, Random–BO closes most of its initial deficit by the end of the
+budget, though Fig. 4 shows that surrogate search spends most of its evaluations approaching
+where LLM pools begin.
+The difference in absolute Dual AUC between the two suites partly reflects benchmark
+composition. Whereas the validation benchmarks originate from published LR studies, the held-
+out benchmarks have no published LR designs and include formulations on which both AutoLR
+and hMETIS perform poorly under the current solver and time budget. In particular, T03, T08,
+and T09 have mean medium-instance Dual AUC below 0.1 for every evaluated relaxation from
+AutoLR and hMETIS, consistent with the structural obstacles examined in Section 5.1. As a
+post hoc descriptive analysis, excluding these three benchmarks raises the final LLM–LLM mean
+Dual AUC across medium and hard instances from 0.556 to approximately 0.753, compared
+with 0.840 on validation. This concentration of low scores suggests that the aggregate difference
+partly reflects the inclusion of formulations that are challenging for the evaluated LR designs.
+Beyond these aggregate results, benchmark-level relaxation structures, Phase 2 selections, and
+medium-to-hard transfer are analyzed in Section 5.1.
+12
+
+
+--- Page 13 ---
+Table 2: Effect of LLM choice and initial pool size, aggregated as in Table 1. Dual AUC
+reports the best candidate in a pool of k proposals, and Zero (%) is the percentage of individual
+candidates scoring zero across both suites. Bold marks the best model in each column.
+Validation
+Held-out
+Zero (%)
+Model
+k = 1
+k = 3
+k = 1
+k = 3
+k = 1
+k = 3
+Claude Opus 5.5
+0.701 ± 0.012
+0.808 ± 0.003
+0.381 ± 0.022
+0.512 ± 0.007
+16.7
+25.1
+GPT-5.6-sol
+0.679 ± 0.035
+0.775 ± 0.013
+0.362 ± 0.007
+0.509 ± 0.009
+18.3
+32.0
+Qwen3.8-27B
+0.552 ± 0.006
+0.694 ± 0.010
+0.426 ± 0.031
+0.498 ± 0.008
+23.3
+32.7
+4.3
+Effect of LLM Choice and Pool Size
+To test whether Stage 1 initialization depends on a specific model or pool size, Table 2 compares
+k = 1 and k = 3 pools across three models released between July and September 2026, namely
+Claude Opus 5.5 and GPT-5.6-sol at high reasoning effort, and the compact open-weight Qwen3.8-
+27B. We run Qwen3.8-27B with thinking disabled because thinking mode substantially increases
+inference latency. At k = 3, all three models outperform the random, expert, and hMETIS
+baselines in Table 1 on both suites. Notably, Qwen3.8-27B leads single-shot held-out proposals
+and closely approaches the frontier models at k = 3, showing that effective formulation-based
+initialization does not require a frontier reasoning model.
+Across all three models, however, individual proposals remain unreliable. Roughly one-
+sixth to one-third of candidates score zero due to unbounded or intractable subproblems, and
+about half of Claude Opus 5.5 three-proposal pools contain at least one zero-scoring candidate.
+Evaluating a small pool of three proposals rather than a single candidate absorbs these failures
+and substantially raises mean Dual AUC across every model and suite.
+4.4
+Primal Heuristic Generation
+We evaluate Phase 3 primal heuristic generation on unseen hard instances in Table 3, first com-
+paring generated solver-free programs against the two solver-assisted baselines in Appendix B.2,
+and then assessing the contribution of the LR state sI via an LR-blind ablation. Phase 3 runs
+three replicates on medium instances for both the LR-aware and LR-blind agents and evaluates
+each selected program without modification on unseen hard instances under a single-threaded
+30-second budget. Performance is measured by percentage gap to UI, excluding the preceding
+LR run and offline program generation, which takes about 40 minutes per replicate. The evalua-
+tion covers the nine validation and eight held-out benchmarks whose medium-selected AutoLR
+relaxation achieves a positive hard-instance Dual AUC, as analyzed in Section 5.1.
+As shown in Table 3, the LR-aware agent recovers a feasible solution on every call across all
+17 benchmarks, staying within 2% of UI on 14 of them. By contrast, both generic solver-assisted
+baselines frequently fail to restore feasibility within 30 seconds, and when they succeed, they
+remain competitive on a few validation benchmarks.
+Comparing the Init and Final columns of Table 3 highlights the distinct roles of initial recovery
+and anytime improvement. In practice, generated Rϕ functions span standard Lagrangian heuristic
+patterns, including iterate repair, multi-candidate selection, multiplier-guided construction, and
+occasionally brief local polishing. When initial gaps remain large, Qψ drives most of the gap
+13
+
+
+--- Page 14 ---
+Table 3: Primal solution quality on hard instances under a 30-second budget. Entries report
+mean percentage gaps over feasible calls to UI after the initial recovery stage (Init) and after
+improvement (Final); negative values beat UI, and bold marks the lowest Final gap.
+LLM-generated heuristics
+Generic heuristics
+LR-aware
+LR-blind
+FJ+x-RINS
+x-RINS/RENS
+Set
+Bench.
+Init
+Final
+Init
+Final
+Init
+Final
+Init
+Final
+Validation
+P01
+5.92
+−1.90
+1.53
+−1.48
+fail
+fail
+P02
+38.62
+0.85
+23.37
+2.06
+>100
+5.25
+fail
+P03
+15.66
+−0.54
+2.40
+−0.62
+33.47
+30.97
+fail
+P04
+27.79
+3.87
+>100
+10.02†
+fail
+0.40
+0.40
+P05
+36.22
+5.86
+16.12
+3.90
+>100
+0.65
+fail
+P06
+9.46
+1.76
+10.98
+1.17
+fail
+fail
+P07
+8.80
+1.09
+21.69
+1.23
+>100
+42.76
+fail
+P09
+2.06
+0.64
+1.32
+0.75
+54.13
+0.59
+0.71
+0.71
+P10
+1.14
+−0.20
+27.02
+2.09
+fail
+−0.52
+−0.52
+Mean
+1.27
+2.12
+—
+—
+Held-out
+T01
+>100
+27.34
+>100
+41.69
+>100
+>100
+fail
+T02
+>100
+1.64
+64.81
+0.93
+>100
+>100
+fail
+T04
+10.91
+−0.75
+4.62
+−0.75
+37.90
+37.90‡
+fail
+T05
+67.10
+0.27
+66.74
+0.12
+64.20
+35.96
+40.50
+40.50
+T07
+23.05
+1.16
+20.86
+0.59
+fail
+fail
+T08
+45.86
+1.21
+3.62
+2.72
+fail
+fail
+T09
+>100
+−0.24
+11.64
+−1.31
+>100
+>100
+fail
+T10
+0.86
+0.53
+0.29
+0.29
+>100
+>100
+fail
+Mean
+3.89
+5.54
+—
+—
+†8/9 feasible calls across 3 replicates × 3 instances.
+‡2/3 feasible instances.
+reduction. For example, on the graph-drawing benchmark T02, Rϕ recovers feasible layouts
+from LR iterates while Qψ refines coordinates with local moves and simulated annealing, cutting
+the LR-aware gap from above 100% to under 2%. On the GPU layer-placement benchmark
+T08, direct rounding of LR iterates can yield zero-flow feasible solutions, so Rϕ also constructs
+placements guided by sI while Qψ searches placements evaluated by maximum flow, reducing
+the mean gap from 45.9% to roughly 1%.
+The LR-blind ablation shows that formulation-aware code generation drives most of the
+performance, whereas Lagrangian dual states help selectively on a subset of benchmarks. Across
+Table 3, the two agents split final wins evenly with no statistically significant paired difference.
+Although the LR-blind agent often reports tighter Init values because it is not constrained to
+depend on sI and more frequently includes brief polishing inside Rϕ, both agents are compared
+under the same 30-second total budget in Final. Moreover, LR-blind programs can still synthesize
+internal Lagrangian pricing on their own. Thus, when only a primal solution is needed, standalone
+code synthesis suffices without running LR, whereas in a primal–dual LR workflow sI is available
+as a byproduct of dual optimization and yields clear gains on benchmarks such as P04, P10, and
+T01 through dual prices and LR-guided priorities.
+14
+
+
+--- Page 15 ---
+Table 4: Selected relaxations on the validation benchmarks: retained structure, LR and LP bound
+gaps on medium instances, and Dual AUC on medium and hard instances under a 120-second
+LR budget.
+Structure
+(medium)
+Bound gap (%)
+(medium)
+Dual AUC
+Bench.
+Total
+families
+Method
+Dualized
+rows (%)
+Blocks
+LR
+LP
+Medium
+Hard
+P01
+5
+Expert
+0.7
+75
+0.2
+61.3
+0.975
+0.951
+AutoLR
+0.7
+75
+0.2
+0.975
+0.951
+P02
+5
+Expert
+1.7
+1
+24.9
+26.5
+0.783
+0.697
+AutoLR
+1.7
+1
+24.9
+0.783
+0.697
+P03
+6
+Expert
+0.8
+1
+22.9
+11.4
+0.733
+0.143
+AutoLR
+90.2
+1
+11.4
+0.887
+0.889
+P04
+6
+Expert
+21.5
+15
+4.1
+39.5
+0.944
+0.939
+AutoLR
+22.1
+4.3
+3.9
+0.945
+0.922
+P05
+6
+Expert
+1.1
+1
+5.1
+12.8
+0.820
+0.778
+AutoLR
+33.9
+1
+5.1
+0.896
+0.871
+P06
+7
+Expert
+57.9
+4021
+14.8
+11.4
+0.820
+0.522
+AutoLR
+38.1
+20
+2.6
+0.942
+0.840
+P07
+9
+Expert
+19.0
+6
+23.2
+34.6
+0.634
+0.562
+AutoLR
+94.9
+6
+23.3
+0.705
+0.678
+P08
+9
+Expert
+21.7
+5
+70.7
+81.7
+0.245
+0.480
+AutoLR
+50.9
+1
+57.2
+0.346
+0.000
+P09
+9
+Expert
+0.4
+22
+1.3
+22.3
+0.961
+0.943
+AutoLR
+68.1
+22
+1.3
+0.965
+0.949
+P10
+10
+Expert
+0.5
+1
+26.0
+100.0
+0.564
+0.000
+AutoLR
+5.0
+8
+1.9
+0.961
+0.971
+Mean
+Expert
+0.748
+0.601
+AutoLR
+0.840
+0.777
+Entries average three instances per level. Dualized rows is the percentage of dualized constraint rows. Bound gaps are
+relative to the 120 s Gurobi incumbent. Bold marks higher Dual AUC or lower LR gap (including ties); >100 exceeds 100%;
+— denotes no finite bound.
+5
+Benchmark-Level Analysis
+Building on the suite-level results in Section 4, Section 5.1 examines what relaxation structures
+AutoLR selects relative to published expert designs, hMETIS partitions, and LP relaxations, and
+when medium-selected relaxations fail to scale to harder instances. Section 5.2 then traces how
+Stage 2 search refines relaxations from feedback, and Section 5.3 examines how primal recovery
+and dual bounds evolve together during an LR run.
+5.1
+Selected Relaxations and Scale Transfer
+Selected relaxations improve Dual AUC by balancing bound strength against subproblem cost,
+namely solution time, rather than by maximizing block counts, and their transfer to harder
+instances depends on how the solution time of the retained subproblems grows with instance size.
+Phase 2 of AutoLR, described in Section 3.1.2, consolidates the nine medium-instance LLM–LLM
+runs of each benchmark into one AutoLR relaxation by majority vote or highest mean Dual AUC,
+15
+
+
+--- Page 16 ---
+and reuses it unchanged on the hard instances. Tables 4 and 5 compare the selected AutoLR
+relaxations with the baselines, reporting medium-instance structure and bound gaps alongside
+Dual AUC at both difficulty levels. Appendices E and F summarize the dualized constraints and
+resulting subproblem structures for each benchmark.
+On the validation set in Table 4, AutoLR reproduces the expert relaxation on P01 and
+P02 and selects different constraint families on the remaining eight benchmarks. Seven of the
+eight differing selections still dualize at least one family from the expert relaxation. Across the
+ten benchmarks, AutoLR raises medium Dual AUC on seven, matches or practically ties the
+expert relaxation on the other three, and tightens or preserves the medium LR bound gap on
+nine. These gains over the expert relaxations, however, reflect finite-budget adaptation to a
+general-purpose LR engine rather than superiority over the source papers’ specialized solvers, as
+expert relaxations are often tailored to dedicated subproblem algorithms. Independently of this
+comparison, AutoLR improves upon the LP bound on nine of the ten benchmarks.
+The largest Dual AUC gains occur where the expert relaxation hits a computational bottleneck
+within the 120-second budget, either in costly subproblems or in bundle overhead. On P03
+and P10, the expert relaxation leaves a single coupled subproblem block, typically intended for
+specialized combinatorial or dynamic-programming algorithms, that stalls in the generic MILP
+solver. On P03, that block slows and times out after a few iterations, whereas AutoLR dualizes
+most rows to lower its cost and halves the medium bound gap. On P10, the expert block is
+costly from the first iteration, whereas AutoLR dualizes machine capacity to expose the per-job
+subproblems in Fig. 5a, cutting a 100% LP gap to under 2%. On P06, the opposite bottleneck
+occurs because fine splitting pushes most of the budget into bundle overhead and stalls the expert
+above the LP gap. AutoLR selects the coarser decomposition in Fig. 5b, shifting runtime back
+to subproblem evaluations and tightening the gap well below the LP gap.
+AutoLR also raises Dual AUC by lowering subproblem cost when dualizing additional families
+preserves both the block count and bound strength. On P05, P07, and P09, AutoLR dualizes a
+superset of the expert families, retains the same number of blocks, and reaches the same medium
+bound gap within 0.1 percentage points. By Observation 1, its optimal dual value cannot exceed
+the expert bound, so its higher Dual AUC comes from faster subproblem evaluations that advance
+the dual bound earlier within the budget. Because Dual AUC integrates the best-so-far bound
+over time without directly penalizing dualized rows, extra multipliers matter only through bundle
+overhead. Among candidates reaching the same bound, Dual AUC therefore favors the one with
+the lowest subproblem cost, even when it dualizes far more rows than the expert relaxation.
+Where the expert relaxation already solves cleanly in multiple blocks, AutoLR can tighten
+medium bounds by retaining larger blocks, as on P04 and P08. On P04, AutoLR dualizes a
+different set of families that leaves fewer and larger blocks, marginally tightening the medium
+bound and practically tying medium Dual AUC. On P08, it similarly leaves a single coupled
+block instead of five, substantially tightening the medium bound gap and raising medium Dual
+AUC.
+On the held-out set in Table 5, AutoLR outperforms hMETIS on most benchmarks because a
+purely structural partition ignores the algebraic role of the relaxed constraints. AutoLR achieves
+higher medium Dual AUC than hMETIS on seven of the ten benchmarks and trails on T01 and
+16
+
+
+--- Page 17 ---
+Table 5: Selected relaxations on the held-out benchmarks: retained structure, LR and LP bound
+gaps on medium instances, and Dual AUC on medium and hard instances under a 120-second
+LR budget.
+Structure
+(medium)
+Bound gap (%)
+(medium)
+Dual AUC
+Bench.
+Total
+families
+Method
+Dualized
+rows (%)
+Blocks
+LR
+LP
+Medium
+Hard
+T01
+7
+hMETIS
+0.3
+2.3
+21.1
+>100
+0.802
+0.841
+AutoLR
+68.2
+1
+43.1
+0.685
+0.733
+T02
+15
+hMETIS
+7.0
+2
+94.1
+15.8
+0.059
+0.056
+AutoLR
+38.5
+1
+14.0
+0.852
+0.827
+T03
+7
+hMETIS
+32.0
+13
+>100
+>100
+0.000
+0.000
+AutoLR
+—
+—
+—
+—
+—
+T04
+5
+hMETIS
+88.2
+11
+43.3
+43.3
+0.542
+0.594
+AutoLR
+29.4
+11
+32.1
+0.671
+0.735
+T05
+7
+hMETIS
+0.3
+49
+10.4
+10.4
+0.879
+0.908
+AutoLR
+16.3
+1
+5.3
+0.928
+0.740
+T06
+19
+hMETIS
+9.5
+2
+18.8
+100.0
+0.799
+0.000
+AutoLR
+38.6
+1
+1.6
+0.959
+0.000
+T07
+19
+hMETIS
+3.7
+74
+1.3
+42.7
+0.832
+0.000
+AutoLR
+30.7
+114.3
+36.4
+0.612
+0.463
+T08
+10
+hMETIS
+24.6
+2
+>100
+>100
+0.022
+0.031
+AutoLR
+37.5
+1
+>100
+0.046
+0.065
+T09
+22
+hMETIS
+11.2
+2
+—
+93.5
+0.000
+0.000
+AutoLR
+50.4
+1
+93.5
+0.064
+0.157
+T10
+10
+hMETIS
+40.1
+3
+57.0
+23.7
+0.423
+0.782
+AutoLR
+55.1
+4
+10.3
+0.885
+0.905
+Mean
+hMETIS
+0.436
+0.321
+AutoLR
+0.570
+0.463
+Definitions and formatting follow Table 4. hMETIS may dualize individual rows within a family, with structure reported
+regardless of bound finiteness. On T03, AutoLR selects no relaxation (—), counting as zero in Dual AUC means.
+17
+
+
+--- Page 18 ---
+T07. On T03, AutoLR selects no relaxation because every medium candidate scores zero, as
+does hMETIS. Moreover, AutoLR improves upon the LP bound on seven of the ten benchmarks
+without relying on published LR designs. Unlike hMETIS, which splits every benchmark into
+multiple blocks while minimizing dualized rows, AutoLR dualizes a larger share of rows on eight
+of its nine selected relaxations and retains a single block on six.
+Where hMETIS dualizes fewer rows and forms more blocks, AutoLR still achieves higher
+Dual AUC and tighter bounds with a single retained block, as on T02, T05, and T06. On T02,
+hMETIS relaxes a bounding constraint that soon leaves the subproblem unbounded, whereas
+the single-block AutoLR relaxation in Fig. 5c stays bounded and improves upon the LP bound.
+On T05, hMETIS relaxes the linking families to form many small blocks but collapses to the
+LP bound, whereas AutoLR keeps one coupled block that nearly halves the LP gap. On T06,
+splitting coupled decisions leaves hMETIS with a wide bound gap, whereas AutoLR retains a
+single block close to the original model that solves in seconds and nearly closes the LP gap.
+Even when AutoLR and hMETIS form a similar number of blocks, AutoLR obtains stronger
+bounds and lower subproblem cost by dualizing more suitable constraints. On T04, both methods
+retain 11 blocks, but hMETIS dualizes most rows across both linking families and falls back to
+the LP bound, whereas AutoLR relaxes only one linking family, preserving pairwise coupling
+within each block to improve upon the LP bound. On T10, AutoLR relaxes feasibility-only
+constraints so the subproblem retaining the objective terms solves within seconds and improves
+upon the LP bound. By contrast, hMETIS also relaxes rows coupled to the objective and leaves
+costly subproblems that hit the time limit on some instances, keeping its bound gap wider than
+the LP gap.
+Row-level partitioning lets hMETIS outperform AutoLR on medium instances of T01 and
+T07, outside the family-level design space. On T01, AutoLR identifies the strongest family-level
+relaxation by dualizing a single large constraint family into one retained block, whereas hMETIS
+dualizes less than 1% of the rows across subsets of three families, forms multiple blocks, and
+nearly halves the medium bound gap. On T07, hMETIS similarly leads by relaxing a few rows
+that cut the schedule into multi-day spans.
+Some formulations resist Lagrangian relaxation regardless of the selection method, leaving
+both AutoLR and hMETIS below 0.1 medium Dual AUC. On T03, big-M rows supply the only
+upper bounds on some variables, so relaxing them yields unbounded subproblems whereas keeping
+them leaves negative bounds that score zero in Dual AUC. On T08, strong bounds require an
+intact chain of constraint families, so any relaxation with low subproblem cost breaks that chain
+and caps the bound far below what Gurobi certifies within seconds. On T09, shared variables
+couple the blocks under every family-level mask, so making the benchmark amenable to LR
+requires a reformulation that splits those variables by block.
+Applied unchanged to the hard instances, the medium-selected relaxations keep most of their
+advantage, while a few retained structures fail to scale. On the validation set, AutoLR matches
+or exceeds the expert relaxation on hard instances of eight of the ten benchmarks and raises
+mean hard Dual AUC by 0.176, although the ten-benchmark paired difference does not reach the
+5% level. The gain concentrates on P03 and P10, where the single expert block stalls on the hard
+instances and keeps little or none of its medium score. On the held-out set, AutoLR raises mean
+18
+
+
+--- Page 19 ---
+hard Dual AUC over hMETIS by 0.142, winning on six benchmarks, trailing on T01 and T05,
+and tying at zero on T03 and T06. Most of these differences stem from whether a relaxation
+obtains a finite bound and how tightly it closes the gap.
+Transfer failures on hard instances trace to how the solution time of the retained subproblems
+grows with instance size. On P08 and T06, AutoLR’s single-block selections exceed 120 seconds
+on the first hard subproblem and drop to zero. On T05, AutoLR’s larger blocks still yield finite
+hard bounds, but slower iterations and delayed convergence pull AutoLR below the multi-block
+baseline. Even when recomputed on each hard instance, hMETIS suffers the same failure on
+T07, where its blocks exceed 120 seconds while AutoLR’s finer decomposition remains tractable.
+Selection on medium instances tends to favor larger blocks whenever they solve quickly at
+that scale, yet the search itself still surfaces scalable designs. Checking the top candidates at the
+target scale before fixing a single relaxation can therefore avoid some of these failures. Selecting
+relaxations directly from hard-instance runs restores strong hard performance on P08, T05, and
+T06 and finds positive-scoring masks on hard T03. Although those masks are selected on the
+same hard instances that score them, the scalable alternatives for P08 and T05 already appear
+during medium-instance search, trailing the medium winners only slightly.
+5.2
+Feedback-Driven Search Trajectories
+This subsection examines how Stage 2 search uses computational feedback to refine the initial
+pool. Fig. 5 compares decomposition structures and search curves across four medium instances,
+while Fig. 6 traces one hard-instance trajectory step by step with LLM rationales. Across the
+matched medium instances in Fig. 5, search confirms an already strong initial pool on P10 and
+T02 while achieving substantial search gains on P06 and T06. On hard P06 in Fig. 6, the first
+four iterations fail to improve upon the single-block initial relaxation. At iteration 5, adding the
+single-destination family E splits the subproblem into 25 per-store blocks and raises Dual AUC
+from below 0.50 to 0.85, which iteration 7 further refines to 0.86.
+5.3
+Joint Primal–Dual Trajectories
+To examine how primal recovery and dual bounds evolve together during an LR run rather than
+only at its terminal state, Fig. 7 evaluates the generated heuristics at intermediate checkpoints
+on unseen hard instances of P10 and T02. On P10, as the LR run progresses over its first few
+seconds, Rϕ outputs tighten directly onto the Gurobi incumbent while the rising LR dual bound
+surpasses the 120-second Gurobi bound and nearly closes the primal–dual gap. On T02, local
+improvement Qψ overcomes large Rϕ gaps to approach the Gurobi incumbent from the earliest
+checkpoint, yet the LR dual bound remains well below those feasible values. Together, these
+examples illustrate that the generated heuristics can be effective well before the full 120-second
+LR budget, either closing the primal–dual gap rapidly alongside a tight relaxation on P10 or
+delivering near-incumbent primal solutions early on T02 despite a loose dual bound.
+19
+
+
+--- Page 20 ---
+Expert
+AutoLR
+hMETIS
+Search
+0
+200
+400
+600
+800
+1000
+Variables
+0
+500
+1000
+1500
+2000
+2500
+Constraints
+16 rows, 1 block
+0
+200
+400
+600
+800
+1000
+Variables
+0
+500
+1000
+1500
+2000
+2500
+Constraints
+144 rows, 8 blocks
+0
+200
+400
+600
+800
+1000
+Variables
+0
+500
+1000
+1500
+2000
+2500
+Constraints
+Same as AutoLR
+Init1
+5
+10
+15
+Search evaluation
+0.00
+0.25
+0.50
+0.75
+1.00
+Best-so-far
+Dual AUC
+LLM–LLM
+LLM–BO
+Pool / final: 0.976 /
+0.976
+(a) P10: the selected relaxation is already in the initial pool.
+0
+2500
+5000
+7500 10000 12500 15000
+Variables
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Constraints
+11,600 rows, 4,021
+blocks
+0
+2500
+5000
+7500 10000 12500 15000
+Variables
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Constraints
+7,640 rows, 20 blocks
+0
+2500
+5000
+7500 10000 12500 15000
+Variables
+0
+2500
+5000
+7500
+10000
+12500
+15000
+17500
+20000
+Constraints
+440 rows, 20 blocks
+Init 1
+5
+10
+Search evaluation
+0.00
+0.25
+0.50
+0.75
+1.00
+Best-so-far
+Dual AUC
+LLM–LLM
+LLM–BO
+Pool / final: 0.898 /
+0.940
+(b) P06: search finds the selected relaxation at evaluation 5.
+No published relaxation
+0
+50
+100
+150
+Variables
+0
+100
+200
+300
+400
+500
+600
+Constraints
+248 rows, 1 block
+0
+50
+100
+150
+Variables
+0
+100
+200
+300
+400
+500
+600
+Constraints
+45 rows, 2 blocks
+Init1 5 10 15 20
+Search evaluation
+0.00
+0.25
+0.50
+0.75
+1.00
+Best-so-far
+Dual AUC
+LLM–LLM
+LLM–BO
+Pool / final: 0.852 /
+0.853
+(c) T02: search provides a small improvement over the initial pool.
+No published relaxation
+0
+200
+400
+600
+Variables
+0
+200
+400
+600
+800
+1000
+1200
+Constraints
+495 rows, 1 block
+0
+200
+400
+600
+Variables
+0
+200
+400
+600
+800
+1000
+1200
+Constraints
+122 rows, 2 blocks
+Init 1
+5
+10
+Search evaluation
+0.00
+0.25
+0.50
+0.75
+1.00
+Best-so-far
+Dual AUC
+LLM–LLM
+LLM–BO
+Pool / final: 0.824 /
+0.973
+(d) T06: search finds the selected relaxation at evaluation 8.
+Figure 5: Decomposition structures and search trajectories on matched medium instances, showing the
+first medium run for P10 and T02 and the largest search-gain run for P06 and T06. Blue rows mark
+dualized constraints and colored blocks mark retained subproblems. Circles and dots mark initial and
+Stage 2 evaluations, solid and dashed curves show best-found Dual AUC for LLM–LLM and LLM–BO,
+and stars identify the displayed AutoLR relaxations.
+20
+
+
+--- Page 21 ---
+…
+Border size
+Block
+Initial:
+# blocks: 1
+Border size: 0.2 %
+Dual AUC: 0.4963
+Status: OK
+“The bound should stay tight, 
+but the cross-source supply 
+coupling remains in the 
+subproblem…”
+Iter 1:
+# blocks: 5,025
+Border size: 36.5 %
+Dual AUC: 0.3355
+Status: OK
+“… relaxes the union of the
+two best measured sets …”
+Iter 4:
+# blocks: 5,001
+Border size: 18.3 %
+Dual AUC: 0.4499
+Status: OK
+“adds only C to the best
+measured set …”
+Iter 5:
+# blocks: 25
+Border size: 2.0 %
+Dual AUC: 0.8504
+Status: OK
+“… adding C to that pair … 
+and adding C, D … were
+associated with lower scores
+…”
+Iter 7:
+# blocks: 525
+Border size: 45.5 %
+Dual AUC: 0.8608
+Status: OK
+“… every high-scoring run so
+far includes E together with
+A …”
+A, B
+A, B, C, D
+A, B, C
+A, B, E
+A, E, F
+Figure 6: Feedback-driven search on a hard instance of P06 across the best initial relaxation
+and Stage 2 iterations 1, 4, 5, and 7, with LLM rationale excerpts. Letters A–F denote distinct
+relaxed constraint families, and the red frame highlights the best relaxation.
+0
+1
+2
+3
+4
+Stored LR time (s)
+0
+60
+120
+180
+240
+Objective value
+LR dual bound
+Best feasible
+Repair output
+Gurobi incumbent
+Gurobi bound
+(a) P10 (minimization)
+0.0
+0.6
+1.2
+1.8
+2.4
+Stored LR time (s)
+2
+3
+4
+5
+Objective value
+1e4
+1.8
+2.1
+2.4
+13500
+15000
+16500
+Primal / dual (zoom)
+LR dual bound
+Best feasible
+Repair output
+Gurobi incumbent
+Gurobi bound
+(b) T02 (minimization)
+Figure 7: Joint primal–dual trajectories on hard instances of P10 and T02 across three Phase 3
+replicates evaluated at intermediate LR checkpoints, excluding heuristic runtime on the horizontal
+axis.
+21
+
+
+--- Page 22 ---
+6
+Discussion and Conclusion
+This paper introduced AutoLR, an agentic workflow that automates constraint-family Lagrangian
+relaxation design and solver-free primal heuristic generation from algebraic MILP formulations.
+Across the evaluated benchmarks, LLMs add the greatest value where formulation understanding
+is essential. Paired with solver evaluation and feasibility checks, reading the algebraic model and
+synthesizing problem-specific code enable LLMs to propose strong initial relaxations and effective
+primal heuristics. Once a problem-specific design is initialized, classical search methods such as
+Bayesian optimization remain competitive with LLM-guided refinement, and Lagrangian dual
+information provides selective, problem-dependent gains in primal recovery. Broadly, these results
+suggest that LLMs can help reduce the manual engineering effort required to apply decomposition
+methods to new formulations.
+Evaluating agentic decomposition designs under finite computational budgets also requires
+metrics aligned with anytime solver progress. By integrating normalized dual-bound progress
+over time rather than scoring static structure or asymptotic bounds, Dual AUC naturally rewards
+relaxations that tighten bounds quickly within the budget and produces rankings that are less
+sensitive to the chosen time cutoff than endpoint bounds. However, because Dual AUC measures
+bound quality relative to a reference incumbent rather than improvement over the LP relaxation,
+a high score does not by itself establish that LR substantially strengthens the LP bound.
+From a deployment perspective, designing both the relaxation mask and the primal heuristic
+at the formulation level allows offline LLM costs to be amortized across unseen instances with zero
+online LLM calls. Most medium-selected relaxations and generated heuristics transfer effectively
+to harder instances, although subproblem solution times grow sharply with block size, so a few
+coupled blocks stall at larger scales. Even in those cases, relaxations that remain tractable on
+larger instances often appear among the top candidates found on medium instances. In practice,
+one can therefore run search on smaller instances at low cost and briefly test only the top few
+candidates on larger instances before fixing the final design.
+This study has two main limitations. First, AutoLR selects which constraint families to
+dualize within a fixed formulation rather than reformulating the model itself, such as splitting
+shared variables across blocks or strengthening variable bounds. Second, the workflow holds the
+generic subproblem and bundle solvers fixed and runs relaxation selection before primal recovery,
+without co-designing specialized subproblem algorithms or feeding primal and scaling outcomes
+back into relaxation selection.
+Looking ahead, even as LLMs become faster and less expensive, testing candidate relaxations
+and scaling subproblems to large instances will still be limited by solver runtime rather than LLM
+cost. Future work can extend AutoLR to automatic model reformulation, specialized subproblem
+algorithms, and feedback between primal recovery and relaxation selection, as well as related
+methods such as column generation and Benders decomposition.
+22
+
+
+--- Page 23 ---
+Acknowledgments
+This work was supported by the National Research Foundation of Korea (NRF) grant funded by
+the Korean government (MSIT) (RS-2023-00259550).
+References
+Ahmaditeshnizi, A., Gao, W., and Udell, M. (2024). OptiMUS: Scalable optimization modeling
+with (MI)LP solvers and large language models. In Proceedings of the 41st International
+Conference on Machine Learning, volume 235 of Proceedings of Machine Learning Research,
+pages 577–596. PMLR.
+Alaoui-Selsouli, M., Mohafid, A., and Najid, N. M. (2012). Lagrangian relaxation based heuristic
+for an integrated production and maintenance planning problem. International Journal of
+Production Research, 50(13):3630–3642.
+Baek, J. (2026). LLMs can design near-optimal OR algorithms. arXiv preprint arXiv:2608.27296.
+Baptista, R. and Poloczek, M. (2018). Bayesian optimization of combinatorial structures. In
+Proceedings of the 35th International Conference on Machine Learning, volume 80 of Proceedings
+of Machine Learning Research, pages 462–471. PMLR.
+Barahona, F. and Anbil, R. (2000). The volume algorithm: Producing primal solutions with a
+subgradient method. Mathematical Programming, 87:385–399.
+Basso, S. and Ceselli, A. (2023).
+A data driven Dantzig–Wolfe decomposition framework.
+Mathematical Programming Computation, 15:153–194.
+Bergner, M., Caprara, A., Ceselli, A., Furini, F., Lübbecke, M. E., Malaguti, E., and Traversi,
+E. (2015). Automatic Dantzig–Wolfe reformulation of mixed integer programs. Mathematical
+Programming, 149(1):391–424.
+Berthold, T. (2013). Measuring the impact of primal heuristics. Operations Research Letters,
+41(6):611–614.
+Berthold, T. (2014). RENS: the optimal rounding. Mathematical Programming Computation,
+6(1):33–54.
+Brandt, T., Klein, T. L., Reuter-Oppermann, M., Schäfer, F., Thielen, C., van de Vrugt, M.,
+and Viana, J. (2025). Integrated patient-to-room and nurse-to-patient assignment in hospital
+wards. OR Spectrum, 48(3):891–934.
+Castellucci, P. B., Costa, A. M., and Toledo, F. (2021). Network scheduling problem with
+cross-docking and loading constraints. Computers & Operations Research, 132:105271.
+Cheng, S., Ye, T., Deza, A., Qi, X., Li, M., Liu, L., and Guan, C. (2026). DecompGym: Bench-
+marking LLM agents on designing decomposition algorithms. arXiv preprint arXiv:2610.38175.
+23
+
+
+--- Page 24 ---
+Conforti, M., Cornuéjols, G., and Zambelli, G. (2014). Integer Programming, volume 271 of
+Graduate Texts in Mathematics. Springer.
+Danna, E., Rothberg, E., and Le Pape, C. (2005). Exploring relaxation induced neighborhoods
+to improve MIP solutions. Mathematical Programming, 102(1):71–90.
+Demir, D.-R., Le Bronnec, F., and Yokota, R. (2026). LLMs as acquisition policies for finite-pool
+materials optimization: A controlled study. arXiv preprint arXiv:2608.19790.
+Ding, X., Liu, C., Zhu, J., and Li, D. (2014). Lagrangian relaxation algorithms for hybrid
+flow-shop with earliness/tardiness scheduling problems. In Proceedings of the 11th World
+Congress on Intelligent Control and Automation, pages 1257–1260.
+Feltenmark, S. and Kiwiel, K. C. (2000). Dual applications of proximal bundle methods, including
+Lagrangian relaxation of nonconvex problems. SIAM Journal on Optimization, 10(3):697–721.
+Ferchtandiker, N. (2025). Generating efficient optimization formulations using large language
+models. Master’s thesis, University of Amsterdam.
+Fischetti, M., Glover, F., and Lodi, A. (2005). The feasibility pump. Mathematical Programming,
+104(1):91–104.
+Fisher, M. L. (1981).
+The Lagrangian relaxation method for solving integer programming
+problems. Management Science, 27(1):1–18.
+Frangioni, A. (2005). About Lagrangian methods in integer optimization. Annals of Operations
+Research, 139(1):163–193.
+Gao, Z., Li, D., Wang, D., and Yu, Z. (2024). Lagrange relaxation for the capacitated multi-item
+lot-sizing problem. Applied Sciences, 14(15):6517.
+Geoffrion, A. M. (1974). Lagrangean relaxation for integer programming. Mathematical Pro-
+gramming Study, 2:82–114.
+Griffiths, R.-R., Klarner, L., Moss, H. B., Ravuri, A., Truong, S., Du, Y., Stanton, S., Tom,
+G., Rankovic, B., Jamasb, A., Deshwal, A., Schwartz, J., Tripp, A., Kell, G., Frieder, S.,
+Bourached, A., Chan, A., Moss, J., Guo, C., Dürholt, J. P., Chaurasia, S., Park, J. W.,
+Strieth-Kalthoff, F., Lee, A., Cheng, B., Aspuru-Guzik, A., Schwaller, P., and Tang, J. (2023).
+GAUCHE: A library for Gaussian processes in chemistry. In Advances in Neural Information
+Processing Systems, volume 36, pages 76923–76946.
+Gu, H., Memar, J., and Zinder, Y. (2018). Scheduling batch processing in flexible flowshop
+with job dependent buffer requirements: Lagrangian relaxation approach. In WALCOM:
+Algorithms and Computation, volume 10755 of Lecture Notes in Computer Science, pages
+119–131. Springer.
+Gu, H., Memar, J., and Zinder, Y. (2019). Improved Lagrangian relaxation based optimization
+procedure for scheduling with storage. IFAC-PapersOnLine, 52(13):100–105.
+24
+
+
+--- Page 25 ---
+Gupta, R., Hartford, J., and Liu, B. (2025). LLMs for Bayesian optimization in scientific domains:
+Are we there yet? In Findings of the Association for Computational Linguistics: EMNLP
+2025, pages 15482–15510. Association for Computational Linguistics.
+Hou, Z., Li, X., Zhang, Y., Li, T., and You, K. (2026). LLM4Branch: Large language model
+for discovering efficient branching policies of integer programs. In Proceedings of the 43rd
+International Conference on Machine Learning, volume 306 of Proceedings of Machine Learning
+Research, pages 44132–44155. PMLR.
+Huang, C., Tang, Z., Hu, S., Jiang, R., Zheng, X., Ge, D., Wang, B., and Wang, Z. (2025). ORLM:
+A customizable framework in training large models for automated optimization modeling.
+Operations Research, 73(6):2986–3009.
+Kamran, M. A., Karimi, B., and Dellaert, N. (2020). A column-generation-heuristic-based
+Benders’ decomposition for solving adaptive allocation scheduling of patients in operating
+rooms. Computers & Industrial Engineering, 148:106698.
+Khaniyev, T., Elhedhli, S., and Erenay, F. S. (2018). Structure detection in mixed-integer
+programs. INFORMS Journal on Computing, 30(3):570–587.
+Kiwiel, K. C. (1990). Proximity control in bundle methods for convex nondifferentiable mini-
+mization. Mathematical Programming, 46(1–3):105–122.
+Kong, M., Jiang, C., Qu, A., Ouyang, W., Zeng, Z., Guo, X., Li, Z., Li, J., Fan, Y., Zheng,
+X., Jing, X., Zhang, Y., Liang, Z., Kim, S., Yang, R., Zhou, Z., Li, S., Zheng, H., Ying,
+W., Zheng, O., Wang, C., Zhao, J., Qin, H., Wu, C., Liang, P. P., Zhao, J., and Wang, H.
+(2026). FrontierOR: Benchmarking LLMs’ capacity for efficient algorithm design in large-scale
+optimization. arXiv preprint arXiv:2605.25246.
+Li, Z., Lu, H., Wei, T., Chen, Y., Liu, W., Lan, Y., Zhang, F., and Wen, Z. (2026). Constructing
+industrial-scale optimization modeling benchmark. In Proceedings of the 43rd International
+Conference on Machine Learning, volume 306 of Proceedings of Machine Learning Research,
+pages 68993–69036. PMLR.
+Liu, B., Zhu, Z., Gao, C., Pu, T., Zhao, Y., Qi, W., and Yin, Q. (2026). Learn to relax with
+large language models: Solving constraint optimization problems via bidirectional coevolution.
+In Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics
+(Volume 1: Long Papers), pages 1075–1094. Association for Computational Linguistics.
+Liu, T., Astorga, N., Seedat, N., and van der Schaar, M. (2024). Large language models to enhance
+Bayesian optimization. In The Twelfth International Conference on Learning Representations.
+Luteberget, B. and Sartor, G. (2023). Feasibility jump: an LP-free Lagrangian MIP heuristic.
+Mathematical Programming Computation, 15:365–388.
+Mei, Y., Zhuang, Y., Miao, X., Yang, J., Jia, Z., and Vinayak, R. (2025). Helix: Serving large
+language models over heterogeneous GPUs and network via max-flow. In Proceedings of the
+25
+
+
+--- Page 26 ---
+30th ACM International Conference on Architectural Support for Programming Languages and
+Operating Systems, volume 1, pages 586–602.
+Moosavi, E., Gholamnejad, J., Ataee-pour, M., and Khorram, E. (2014). Improvement of
+Lagrangian relaxation performance for open pit mines constrained long-term production
+scheduling problem. Journal of Central South University, 21:2848–2856.
+Naderi, S., Kilic, K., and Dasci, A. (2020). A deterministic model for the transshipment problem
+of a fast fashion retailer under capacity constraints. International Journal of Production
+Economics, 227:107687.
+Nguyen, D. V. A., Piplani, R., and Gunawan, A. (2026). A two-echelon covering tour vehicle
+routing problem with drones for post-disaster relief. arXiv preprint arXiv:2609.38227.
+Novikov, A., V˜u, N., Eisenberger, M., Dupont, E., Huang, P.-S., Wagner, A. Z., Shirobokov, S.,
+Kozlovskii, B., Ruiz, F. J. R., Mehrabian, A., Kumar, M. P., See, A., Chaudhuri, S., Holland,
+G., Davies, A., Nowozin, S., Kohli, P., and Balog, M. (2025). AlphaEvolve: A coding agent for
+scientific and algorithmic discovery. arXiv preprint arXiv:2506.13131.
+Roohani, Y., Lee, A., Huang, Q., Vora, J., Steinhart, Z., Huang, K., Marson, A., Liang, P.,
+and Leskovec, J. (2025). BioDiscoveryAgent: An AI agent for designing genetic perturbation
+experiments. In International Conference on Learning Representations.
+Sim, Y., Berto, F., Hua, C., Park, J., and Kwon, C. (2026a). LLM-driven algorithm design
+for quantum circuit synthesis based on binary decision diagrams. Transactions on Machine
+Learning Research.
+Sim, Y., Nam, J., Ahn, J., and Kwon, C. (2026b). An AI scientist for discovering decompositions
+in large-scale optimization. In AI4Sci Korea 2026: International Conference on AI for Science
+(non-archival), Seoul, Korea. Available at https://comet.kaist.ac.kr/papers/sim_2026_
+ai4sci.pdf.
+Sun, W., Feng, S., Li, S., and Yang, Y. (2026). CO-Bench: Benchmarking language model agents
+in algorithm search for combinatorial optimization. In Proceedings of the AAAI Conference on
+Artificial Intelligence, volume 40, pages 33126–33134.
+Tang, L., Wang, G., Liu, J., and Liu, J. (2011). A combination of Lagrangian relaxation and
+column generation for order batching in steelmaking and continuous-casting production. Naval
+Research Logistics, 58(4):370–388.
+Tolouei, K., Moosavi, E., Bangian Tabrizi, A. H., Afzal, P., and Aghajani Bazzazi, A. (2021).
+An optimisation approach for uncertainty-based long-term production scheduling in open-pit
+mines using meta-heuristic algorithms. International Journal of Mining, Reclamation and
+Environment, 35(2):115–140.
+Weiner, J., Ernst, A. T., Li, X., and Sun, Y. (2020). Automatic decomposition of mixed integer
+programs for Lagrangian relaxation using a multiobjective approach. In Proceedings of the 2020
+26
+
+
+--- Page 27 ---
+Genetic and Evolutionary Computation Conference, pages 263–270. Association for Computing
+Machinery.
+Weiner, J., Ernst, A. T., Li, X., and Sun, Y. (2023). Ranking constraint relaxations for mixed
+integer programs using a machine learning approach.
+EURO Journal on Computational
+Optimization, 11:100061.
+Wolsey, L. A. (1998). Integer programming, volume 42. Wiley.
+Wu, T., Xiao, F., Zhang, C., He, Y., and Liang, Z. (2018). The green capacitated multi-item lot
+sizing problem with parallel machines. Computers & Operations Research, 98:149–164.
+Ye, H., Wang, J., Cao, Z., Berto, F., Hua, C., Kim, H., Park, J., and Song, G. (2024). ReEvo:
+Large language models as hyper-heuristics with reflective evolution. In Advances in Neural
+Information Processing Systems, volume 37.
+Zheng, L., Chiang, W.-L., Sheng, Y., Zhuang, S., Wu, Z., Zhuang, Y., Lin, Z., Li, Z., Li, D.,
+Xing, E. P., Zhang, H., Gonzalez, J. E., and Stoica, I. (2023). Judging LLM-as-a-judge
+with MT-Bench and Chatbot Arena. In Advances in Neural Information Processing Systems,
+volume 36, pages 46595–46623.
+Zheng, Z., Wang, Z., and Shao, J. (2026). LLM-guided cutting-plane management for mixed-
+integer linear programming. In Proceedings of the Thirty-Fifth International Joint Conference
+on Artificial Intelligence, pages 6617–6625.
+27
+
+
+--- Page 28 ---
+A
+AutoLR Procedure
+Algorithm 1 AutoLR procedure for relaxation selection and primal heuristic generation. Dual
+AUC S, structural preview π, and mean primal–dual gap γ are defined in Sections 3.1.1, 3.1.2
+and 3.2.
+Require: formulation F, instances I, LR time budget T, evaluation cap N, replicates R
+Ensure: selected relaxation z∗and primal heuristic P ∗
+1: Phase 1: relaxation search on each instance in I
+2: for all I ∈I and r = 1, . . . , R do
+3:
+C ←ProposeInitial(F)
+▷three distinct masks fixed before evaluation
+4:
+H ←{(z, S(z; I, T), π(z; I)) : z ∈C}
+▷evaluated masks with scores and previews
+5:
+M ←FormulationMap(F)
+▷semantic map of objective and constraint families
+6:
+while |H| < N and the stopping rule is not met do
+7:
+C ←Propose(M, H)
+▷shortlist of unevaluated masks
+8:
+z ←Select({(c, π(c; I)) : c ∈C}, H)
+▷proposal rationales withheld
+9:
+H ←H ∪{(z, S(z; I, T), π(z; I))}
+10:
+end while
+11:
+zI,r ←arg max(z,s,π)∈H s
+12: end for
+13: Phase 2: relaxation selection for formulation F
+14: if maxI∈I, 1≤r≤R S(zI,r; I, T) = 0 then
+15:
+return (∅, ∅)
+▷no positive Dual AUC on I
+16: else if some mask z satisfies |{(I, r) : zI,r = z}| > |I|R/2 then
+17:
+z∗←z
+18: else
+19:
+Zret ←{zI,r : I ∈I, r = 1, . . . , R}
+20:
+z∗←arg maxz∈Zret
+1
+|I|
+P
+I∈I S(z; I, T)
+▷evaluate missing (z, I) pairs and reuse cached scores
+21: end if
+22: Phase 3: primal heuristic generation for z∗
+23: run LR with z∗under budget T on each I ∈I to record (sI, dI)
+24: (σ1, σ2, σ3) ←Plan(F, z∗, {sI}I∈I)
+▷three distinct heuristic strategies
+25: Pk ←Implement(F, z∗, {sI}I∈I, σk) for k = 1, 2, 3
+26: E ←∅, P ∗←∅
+▷checked programs and evaluation records
+27: for k = 1, 2, 3 do
+28:
+(P, e) ←Check(Pk, {sI, dI}I∈I), E ←E ∪{(P, e)}
+29:
+if e passes and (P ∗= ∅or γ(P) < γ(P ∗)) then
+30:
+P ∗←P
+31:
+end if
+32: end for
+33: if P ∗= ∅then
+34:
+return (z∗, ∅)
+▷no initial program passes
+35: end if
+36: for k = 1, 2, 3 do
+37:
+P ′ ←Revise(F, z∗, {sI}I∈I, P ∗, E)
+38:
+(P, e) ←Check(P ′, {sI, dI}I∈I), E ←E ∪{(P, e)}
+39:
+if e passes and γ(P) < γ(P ∗) then
+40:
+P ∗←P
+41:
+end if
+42: end for
+43: return (z∗, P ∗)
+28
+
+
+--- Page 29 ---
+B
+Baseline Implementations
+B.1
+Bayesian Optimization for Relaxation Search
+The BO baseline searches the set Z of nonempty masks with at most kmax dualized families using
+a zero-mean Gaussian-process (GP) surrogate of the Dual AUC S(z; I, T) with the Tanimoto
+kernel kT(z, z′) = z⊤z′/(z⊤z + z′⊤z′ −z⊤z′), as in GP optimization over molecular fingerprints
+(Griffiths et al., 2023). This kernel transfers information between overlapping masks without
+using family sizes or incidence structure. At round t, given nt evaluated pairs (z(i), S(z(i); I, T)),
+i = 1, . . . , nt, the GP uses covariance K = σ2
+fKT + σ2
+nInt with [KT]ij = kT(z(i), z(j)), where σ2
+f
+and σ2
+n maximize the log marginal likelihood. The next mask z(nt+1) is chosen by enumerating
+Z \ {z(i)}nt
+i=1 to maximize the upper confidence bound µt(z) + √β σt(z) with β = 2, where µt
+and σt are the GP posterior mean and standard deviation.
+B.2
+Solver-Assisted Primal Baselines
+Both solver-assisted baselines adapt RENS (Berthold, 2014) and RINS (Danna et al., 2005)
+using the bundle aggregate primal point xτ = P
+j∈Bτ νjxLR
+j
+in place of an LP solution, under the
+same LR state and 30-second budget. To prevent falling back to solving the unrestricted MILP,
+both enforce SCIP’s default fixing-rate thresholds under a 10−5 integrality tolerance. In initial
+recovery, x-RINS/RENS fixes integral discrete variables in xτ, bounds the rest to [⌊xτ,i⌋, ⌈xτ,i⌉],
+and runs RENS only if at least 50% are fixed, with one fallback attempt releasing coordinates
+where xτ and xLR
+τ
+disagree if infeasible, whereas FJ+x-RINS runs Feasibility Jump (Luteberget
+and Sartor, 2023) from xLR
+τ
+until its first feasible point. Both then run RINS improvement from
+a feasible bx only if xτ and bx agree on at least 30% of discrete variables, retaining bx otherwise.
+Each Gurobi sub-MIP enforces a 1% improvement cutoff on min{UB −LB, |UB|} within the
+remaining budget, and all outputs pass the verifier in Section 3.2.
+C
+LLM Call Structure, Token Usage, and Cost
+Table C.1: Mean LLM usage per run of both agents.
+Relaxation Design Agent
+Primal Heuristic Agent
+Validation
+Held-out
+Validation
+Held-out
+Stage 1
+Stage 2
+Stage 1
+Stage 2
+LR-aware
+LR-blind
+LR-aware
+LR-blind
+Input tokens (thousands)
+1.9
+88.4
+2.2
+86.4
+136.2
+121.6
+163.8
+146.4
+Output tokens (thousands)
+1.5
+20.8
+1.6
+17.8
+278.4
+262.7
+332.4
+327.2
+Cost (USD)
+$0.03
+$0.61
+$0.04
+$0.57
+$5.95
+$5.59
+$7.11
+$6.95
+Table C.1 averages per-run LLM usage over all LLM–LLM relaxation runs and all evaluated
+primal heuristic runs. Costs use Claude Opus 5.5 API rates of $4 and $20 per million input and
+output tokens, plus $5 and $0.20 per million cache writes and reads, which are counted under
+input tokens. For the Relaxation Design Agent, Stage 1 makes one call per initial pool and
+Stage 2 makes one formulation-summary call plus two calls per round, averaging 10.3 seconds per
+call. For the Primal Heuristic Agent, each run makes one strategy call, three implementation calls,
+29
+
+
+--- Page 30 ---
+three revision calls, and one correction call per error. Since the six code calls return complete
+Julia programs, output tokens account for 68% of all tokens, and the LR-aware and LR-blind
+variants differ in cost by under 7%.
+D
+Time-Budget Sensitivity of Dual AUC
+Table D.1: Time-budget sensitivity of relaxation selection comparing cutoffs h against T = 120
+seconds under the same metric. Match is the percentage of instances within 0.001 of the full-
+budget best score, and Regret is the mean score loss relative to the best relaxation at T.
+Validation
+Held-out
+Total
+Cutoff
+Score
+Match (%)
+Regret
+Match (%)
+Regret
+Match (%)
+Regret
+30 s
+Dual AUC
+85.0
+0.005
+73.3
+0.010
+79.2
+0.008
+Best Bound
+72.5
+0.022
+70.4
+0.022
+71.4
+0.022
+60 s
+Dual AUC
+95.0
+0.001
+96.7
+0.001
+95.8
+0.001
+Best Bound
+87.2
+0.015
+77.0
+0.009
+82.1
+0.012
+90 s
+Dual AUC
+95.0
+<0.001
+98.3
+<0.001
+96.7
+<0.001
+Best Bound
+90.4
+0.011
+83.5
+0.008
+87.0
+0.010
+Truncating all Phase 1 candidate trajectories at h ∈{30, 60, 90} seconds compares the time-
+budget sensitivity of Dual AUC against endpoint Best Bound qI(bz(h)). Across both suites
+in Table D.1, Dual AUC achieves higher Match and lower Regret at every cutoff, exceeding
+95% Match with Regret at most 0.001 from 60 seconds onward. Its smallest margin occurs at
+30 seconds on the held-out suite, where slow-starting relaxations accumulate little early area.
+Integrating over [0, T] in Equation (3) retains progress over [0, h] with weight h/T and dampens
+sensitivity to late bound jumps that can flip endpoint rankings, so Dual AUC rankings settle
+well before the 120-second budget.
+30
+
+
+--- Page 31 ---
+E
+Validation Set
+Table E.1: Validation benchmarks. Original MILP gap is the range of Gurobi MIP gaps after 120 seconds on all cores over the three instances of each
+level; 0.0 denotes proven optimality.
+Original MILP
+gap (%)
+Relaxation
+Problem
+Source
+Medium
+Hard Expert
+AutoLR
+P01: Capacitated
+multi-item lot sizing
+Gao et al. (2024)
+0.1–0.3
+1.5–3.1 Dualizes capacity: independent single-item
+lot-sizing subproblems.
+Reproduces the expert relaxation.
+P02: Constrained open-pit
+production scheduling
+Moosavi et al.
+(2014)
+0.0–3.8
+11.0–26.0 Dualizes grade and capacity limits: one block
+retaining precedence.
+Reproduces the expert relaxation.
+P03: Uncertainty-based
+open-pit production
+scheduling
+Tolouei et al.
+(2021)
+1.8–2.5
+4.7–8.2 Dualizes grade and capacity limits: one block
+retaining precedence.
+Dualizes grade limits and precedence: one
+precedence-free scheduling block retaining
+capacity limits.
+P04: Green capacitated
+multi-item lot sizing with
+parallel machines
+Wu et al. (2018)
+1.3–2.0
+4.4–4.8 Dualizes capacity, emission limits, and
+machine-purchase constraints: a
+machine-purchase subproblem and single-item
+lot-sizing subproblems.
+Dualizes capacity, emission limits, and
+one-machine-per-item constraints: joint
+lot-sizing and machine-purchase subproblems.
+P05: Order batching in
+steelmaking and continuous
+casting
+Tang et al. (2011)
+1.8–2.3
+3.7–4.0 Dualizes cross-lot order assignment: one block,
+separating by lot only when charge counts are
+fixed.
+Additionally dualizes minimum slab-weight
+bounds: same single-block structure.
+P06: Capacity-constrained
+fast-fashion transshipment
+Naderi et al.
+(2020)
+1.9–2.1
+8.2–10.9 Dualizes sales-availability and route-activation
+constraints: closed-form, knapsack, and
+generalized-assignment subproblems.
+Dualizes store outbound, destination, and
+route-activation constraints: independent
+per-product transshipment and sales
+subproblems.
+P07: Two-stage hybrid flow
+shop with limited storage
+Gu et al. (2019)
+0.0–14.6
+16.1–20.4 Dualizes machine and storage capacities:
+independent per-batch subproblems.
+Additionally dualizes batch-start indicator
+constraints: same per-batch structure, with
+isolated batch-start indicators.
+P08: Batch processing in a
+flexible flow shop
+Gu et al. (2018)
+0.0
+8.6–27.1 Dualizes machine and storage capacities:
+independent per-batch subproblems.
+Dualizes stage-2 machine capacity, storage
+capacity, and batch-scheduling constraints: one
+block with stage-1 machine capacity.
+P09: Integrated production
+and maintenance planning
+Alaoui-Selsouli
+et al. (2012)
+0.8–1.1
+4.0–5.2 Dualizes shared resource capacity: single-item
+lot-sizing subproblems with shortage costs and
+a maintenance-planning subproblem.
+Additionally dualizes maintenance-timing
+constraints: same lot-sizing subproblems and a
+simpler maintenance-planning subproblem.
+P10: Hybrid flow shop
+scheduling with earliness
+and tardiness
+Ding et al. (2014)
+0.0–5.0
+25.9–29.6 Dualizes stage precedence: stage-occupancy
+constraints still couple stages into one block.
+Dualizes machine capacity: independent
+per-job multi-stage scheduling subproblems.
+31
+
+
+--- Page 32 ---
+F
+Held-Out Set
+Table F.1: Held-out benchmarks. Original MILP gap follows Table E.1. †No majority among the nine medium runs; selected by highest mean Dual
+AUC as in Section 3.1.2.
+Original MILP
+gap (%)
+Relaxation
+Problem
+Source
+Medium
+Hard hMETIS
+AutoLR
+T01: Transportation
+planning with rules
+MIPLIB-NL
+0.0–2.7
+4.2–6.4 Dualizes share limits plus coverage and policy
+subsets: multiple blocks.
+Dualizes mutual-exclusion constraints: one
+block.
+T02†: Diagram entity
+placement with anchoring
+MIPLIB-NL
+0.0
+3.8–11.4 Dualizes anchor-deviation, relative-position,
+and Manhattan bounds: one row-axis and one
+column-axis block.
+Dualizes column gaps, column-order
+consistency, and Manhattan bounds: one block
+coupling both axes.
+T03: Robust linear
+regression with outlier
+exclusion
+MIPLIB-NL
+0.0
+4.4–7.7 Dualizes outlier budgets plus subsets of fitting
+and big-M rows: the subproblem becomes
+unbounded.
+No relaxation selected: big-M dualization is
+unbounded, while retention yields negative
+bounds via M.
+T04: Molecular redesign as
+state and interaction
+selection
+MIPLIB-NL
+0.0
+5.6–7.0 Dualizes pair-selection and both endpoint
+constraints: one block per site, with pairwise
+interactions unconstrained.
+Dualizes left-endpoint constraints: one block
+per site, with pairwise interactions attached to
+their right endpoint.
+T05: Residential tower
+design with sector and
+ownership quotas
+Ferchtandiker
+(2025)
+0.0–1.0
+2.5–4.7 Dualizes tower-wide quotas and the layout
+constraint for one floor: per-floor blocks, with
+that floor split into small blocks.
+Dualizes minimum sector-share quotas and
+owner–sector eligibility constraints: one
+tower-wide block.
+T06†: Two-echelon truck
+and drone routing for
+post-disaster relief
+Nguyen et al.
+(2026)
+0.0
+41.8–43.0 Dualizes truck capacity, cluster coverage, and
+timing subsets: separate assignment and
+routing blocks.
+Dualizes truck capacity and truck–drone load
+linearization constraints: one block.
+T07: Integrated
+patient-room and nurse
+assignment
+Brandt et al.
+(2025)
+0.0–3.7
+13.8–14.0 Dualizes subsets of cross-day continuity and
+fairness rows: multi-day blocks retaining
+room–nurse coupling.
+Dualizes room–nurse assignment constraints:
+one full-horizon nurse block, one room block,
+and per-shift walking blocks.
+T08: Language-model
+placement on heterogeneous
+GPUs
+Mei et al. (2025)
+0.0
+288.9–309.5 Dualizes flow conservation plus throughput and
+layer-covering subsets: two balanced blocks.
+Dualizes both layer-covering conditions: one
+block.
+T09: Adaptive rescheduling
+of patients in
+operating-room blocks
+Kamran et al.
+(2020)
+0.0–5.7
+24.9–83.3 Dualizes subsets of assignment and sequencing
+rows: two blocks retaining block sequencing.
+Dualizes within-block big-M sequencing
+constraints: one unordered assignment block.
+T10†: Cross-docking
+network scheduling and
+loading
+Castellucci et al.
+(2021)
+0.0–3.2
+5.1–10.7 Dualizes subsets of routing, timing, destination,
+and box-separation rows: multiple blocks
+retaining packing.
+Dualizes single-destination and box-separation
+constraints: one routing block and per-axis
+packing blocks.
+MIPLIB-NL (Li et al., 2026): T01 = bab1, T02 = graphdraw-mainerd, T03 = neos-3754480-nidda, T04 = proteindesign122trx11p8.
+LLMs-For-Optimization-Reformulations (Ferchtandiker, 2025): T05 = dutch_housing_problem.
+32

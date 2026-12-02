@@ -1,0 +1,1962 @@
+--- Page 1 ---
+ReasModel: An Asynchronous Multi-Agent System
+for End-to-End Mathematical Modeling
+Can Ren1,∗,
+Libin Zheng2,∗,
+Yuhao Jiang3,∗,
+Xinyu Chen1,
+Shumeng Xia4,
+Zhiyi Guo1,
+Luhong Guo5,
+Zhewei Zhang6,
+Jiang Hu7,†, and Zaiwen Wen8
+1 School of Mathematical Sciences, Peking University, Beijing, China.
+2 Center for Intelligent Computing, Great Bay University, Dongguan, China.
+3 School of Mathematics, Hunan University, Changsha, China.
+4 College of Engineering, Peking University, Beijing, China.
+5 Beijing-Dublin International College, Beijing University of Technology, Beijing,
+China.
+6 College of Mathematics and Systems Science, Shandong University of Science and
+Technology, Qingdao, China.
+7 Yau Mathematical Sciences Center, Tsinghua University, Beijing, China.
+8 Beijing International Center for Mathematical Research, Peking University, Beijing,
+China.
+Abstract. Mathematical modeling requires the integration of domain knowledge, math-
+ematical reasoning, data analysis, executable computation, and scientific communi-
+cation into a coherent solution. We present ReasModel, an end-to-end agent that
+coordinates specialized modeler, coder, and writer roles through asynchronous multi-
+type scheduling. Its 3-layer communication and grounding mechanism combines
+coordinator-mediated information forwarding, indexed per-agent workspaces, and
+artifact metadata to preserve modeling decisions and computational evidence through-
+out the workflow. We further introduce MathModeling-Bench, a Chinese-language,
+report-native benchmark comprising 46 authentic CUMCM problems, their original
+statements and contest-provided data and supporting files, where supplied, and 282
+weighted problem-specific requirements. The benchmark evaluates complete reports
+in terms of problem-specific fulfillment, general modeling quality, and visual quality.
+ReasModel outperforms the evaluated base-model and existing-agent baselines on both
+our newly constructed MathModeling-Bench and the public MM-Bench, gaining 18.25
+points over the strongest baseline on MathModeling-Bench. On MM-Bench, it also
+reduces output-token consumption by 23.7% and runtime by 32.6% compared with the
+existing LLM-MM-Agent under the same backbone.
+AMS subject classifications: Primary 68T42; Secondary 68T20, 68T50.
+Key words: Automated mathematical modeling, asynchronous multi-agent systems, three-layer
+communication, benchmark evaluation.
+∗Equal contribution.
+†Corresponding author: Jiang Hu.
+http://www.global-sci.com/
+Global Science Preprint
+arXiv:2611.35569v1  [cs.MA]  26 Nov 2026
+
+
+--- Page 2 ---
+2
+1
+Introduction
+Mathematical modeling translates underspecified real-world situations into mathematical
+representations that can be analyzed, computed, and acted upon. It is important across
+scientific research and industrial practice in part because most decision problems do not
+arrive pre-formalized: variables, assumptions, objectives, and constraints must themselves
+be identified and justified before any computation can begin. The modeler must determine
+which information is relevant, introduce defensible assumptions, select an appropriate
+model family, connect heterogeneous documents and data to a coherent formulation,
+implement and solve the resulting problem, interpret outputs in context, and revise
+the model when validation reveals a mismatch. This makes modeling fundamentally
+iterative—a cycle of formulation, computation, interpretation, and revision—rather than a
+one-shot derivation [4].
+The ubiquity of modeling makes its automation a problem of both practical value
+and scientific interest: it tests whether AI systems can act competently on open-ended,
+real-world situations rather than well-posed exercises. Recent advances in large language
+models (LLMs) have spurred progress along this front, from translating natural-language
+descriptions into executable mathematical formulations [9,20] to producing end-to-end
+solutions for competition-style modeling problems [10, 13, 19]. Despite this progress,
+existing systems do not necessarily enforce consistency among assumptions, formulations,
+executable code, numerical outputs, and the final narrative. As a result, an early modeling
+or implementation error can persist undetected into a fluent final report.
+Tool use provides a mechanism for reducing this disconnect by exposing intermediate
+computations, generated artifacts, and execution feedback to later stages. In the ReAct
+pattern, an agent interleaves reasoning with tool invocations, observes the results, and
+uses those observations to guide subsequent steps [28]. This interaction turns external
+tools from passive utilities into sources of evidence: a parser can reveal the actual struc-
+ture of an attachment, a data-analysis program can expose missing values or unexpected
+distributions, and a solver can return infeasibility certificates, numerical diagnostics, or
+candidate solutions that challenge the agent’s initial assumptions. Applied to mathemati-
+cal modeling, tool use therefore supports not only task execution—including inspecting
+attachments, processing data, solving optimization or simulation models, generating
+figures, and compiling reports—but also iterative verification and correction. Intermedi-
+ate outputs can be checked against the formulation, reused by downstream stages, and
+traced back when the final results appear inconsistent. By grounding later decisions in
+inspectable artifacts rather than solely in the model’s textual reasoning, a tool-augmented
+workflow can make the connection between assumptions, code, numerical evidence, and
+reported conclusions more explicit and auditable.
+However, a complete modeling workflow couples activities with different durations
+and dependencies: model design, computation, visualization, and writing can sometimes
+proceed concurrently where dependencies permit but must also exchange intermedi-
+ate decisions and artifacts. A strictly serial pipeline prevents independent stages from
+
+
+--- Page 3 ---
+3
+overlapping; forwarding full interaction histories, on the other hand, consumes context
+and risks mixing discarded alternatives with final decisions. Existing agent-based sys-
+tems have demonstrated that tool-augmented pipelines can produce complete modeling
+reports [13,19], yet their computational cost, measured in token consumption, tool invo-
+cations, or wall-clock time, can be substantial relative to the quality gains they deliver,
+motivating architectures that achieve comparable output quality with leaner resource
+budgets. The challenge is therefore not merely one of tool access but of coordination:
+how can specialized roles proceed concurrently where dependencies permit and hand
+off compact, inspectable artifacts while preserving the information needed for a coherent
+final report?
+Building an agent capable of executing such a workflow is only half the problem;
+evaluating its output poses a second, equally demanding challenge. Open-ended modeling
+admits multiple defensible formulations, so exact-answer matching is too restrictive. At
+the same time, a fluent report may omit a requested subproblem, constraint, or analysis; it
+may nominally cover the task while remaining weak in problem understanding, modeling
+correctness, validation, or sensitivity analysis; and it may communicate results poorly
+through its figures, tables, or document organization. A single holistic score conceals
+these distinct failure modes. Moreover, requirement-based scoring can inadvertently
+encourage over-generation when additional coverage carries little downside. Excessive
+content often manifests in the rendered report as dense prose, repetitive presentation, weak
+information hierarchy, and poor page composition. No single metric fully captures these
+effects. The visual dimension captures some practical consequences of over-generation,
+although it is not intended as a direct measure of conciseness. The challenge is therefore
+not merely one of scoring but of evaluation design: how can such reports be evaluated
+along complementary dimensions without collapsing distinct failure modes into a single
+score or inadvertently rewarding over-generation?
+We address the systems and evaluation challenges jointly. REASMODEL is an asyn-
+chronous multi-agent framework in which a coordinator schedules specialized modeler,
+coder, and writer agents over a shared workspace. It combines asynchronous multi-type
+scheduling with a 3-layer communication and grounding contract—coordinator-mediated
+forwarding, per-agent subworkspaces with README indices, and sidecar .metadata files—
+to coordinate model construction, executable computation, visualization, and report
+writing. We pair the system with MATHMODELING-BENCH, a report-native benchmark
+of 46 authentic China Undergraduate Mathematical Contest in Modeling (CUMCM)
+problems from 2011–2025. The benchmark retains the original problem statements and
+all contest-provided data and supporting files, including spreadsheets, CSV files, docu-
+ments, images, and video where supplied, and contains 282 weighted, separately scorable
+problem-specific requirements. Its evaluation protocol combines Problem-Specific Rubric
+Fulfillment (PSRF), computed from these requirements, with general rubrics for Modeling
+Solution Quality (MSQ) and Report Visual Quality (RVQ), applied to complete rendered
+reports.
+To examine practical use beyond controlled benchmark evaluation, we deploy the
+
+
+--- Page 4 ---
+4
+system through ReasLab,1 where users can work with original problem files, persistent
+artifacts, and compiled reports, and release an open ReasLab ReasModel Codex Bundle2
+for local inspection and reuse. We additionally report an 8-month production deployment
+involving 381 users and 763 projects; these statistics measure operational uptake rather
+than task success and are presented separately from benchmark quality in Section 3.4. 2
+industry-inspired case studies further examine sparse MIMO array design and open-world
+encrypted-traffic recognition. Their synthetic proxy experiments illustrate how physical
+approximation, finite-sample uncertainty, and implementation fidelity affect modeling
+decisions.
+Our contributions are threefold:
+• We present REASMODEL, an end-to-end mathematical modeling system that combines
+asynchronous multi-type scheduling with a 3-layer communication and grounding
+contract (coordinator-mediated forwarding, per-agent subworkspaces with README
+indices, and sidecar .metadata files) for coordinating model construction, executable
+computation, visualization, and report writing.
+• We introduce MATHMODELING-BENCH, a report-native benchmark comprising 46
+authentic CUMCM problems with their original statements and contest-provided data
+and supporting files, where supplied, 282 problem-specific requirements, and a multidi-
+mensional PSRF/MSQ/RVQ evaluation protocol. Across MathModeling-Bench and the
+public MM-Bench, REASMODEL consistently outperforms the evaluated base-model
+and existing-agent baselines in overall evaluation scores. It also generates complete
+reports with fewer output tokens and shorter runtime than LLM-MM-Agent under
+matched backbones.
+• We study practical applicability beyond benchmark scores through 2 industry-inspired
+modeling cases—sparse MIMO array design and open-world encrypted-traffic
+recognition—that expose the roles of physical approximation, finite-sample uncertainty,
+and implementation fidelity in end-to-end modeling. We complement these scoped
+synthetic proxy studies with an 8-month production deployment on ReasLab and
+release a public Codex bundle for inspection and reuse. The deployment records
+operational adoption rather than task success, and the case studies are not presented as
+full industrial validation.
+2
+Related Work
+2.1
+From Mathematical Reasoning to Mathematical Formalization
+Mathematical reasoning concerns solving problems whose mathematical structure is al-
+ready largely specified. Chain-of-Thought prompting shows that explicit intermediate rea-
+1ReasLab can be accessed at https://reaslab.io.
+2The ReasLab ReasModel Codex Bundle can be accessed at https://github.com/reaslab/MathModelingAgent-CodexBundle.
+
+
+--- Page 5 ---
+5
+soning can substantially improve multi-step problem solving [25]. Minerva demonstrates
+the value of continued pretraining on technical corpora [12], while MetaMath improves
+open-source models through large-scale synthetic mathematical instruction data [29].
+More recently, DeepSeekMath combines mathematical pretraining with reinforcement-
+learning post-training to further strengthen mathematical reasoning [22].
+Mathematical formalization addresses a different problem: constructing a mathemati-
+cal representation from natural-language descriptions. NL4Opt studies natural-language-
+to-optimization formulation [20], ORLM trains specialized models for optimization model-
+ing [8], and Mamo extends evaluation to multiple formalisms such as differential equations,
+linear programs, and mixed-integer programs [9]. These works typically assume that
+the target modeling paradigm is largely known in advance, whereas our work considers
+broader mathematical modeling that additionally requires method selection, computation,
+analysis, visualization, and report generation.
+2.2
+Agentic Workflows for Long-Horizon Tasks
+Long-horizon agentic workflows address tasks that cannot be completed through a sin-
+gle model response and instead require multiple rounds of planning, external actions,
+observation, and revision. Such systems typically decompose a complex objective into
+intermediate steps and use tools or persistent outputs to ground subsequent decisions.
+ReAct and Plan-and-Solve demonstrate the value of task decomposition and iterative
+reasoning [24,28], while Toolformer and Reflexion show how external tools and feedback
+can be incorporated into this process [21,23]. SWE-agent further illustrates this paradigm
+in software engineering, where repository navigation, file editing, code execution, and
+testing form an iterative action–feedback loop [27].
+Recent systems extend these ideas to data analysis and scientific research. Data In-
+terpreter addresses complex data science workflows through graph-structured planning
+and progressive execution [7]. The AI Scientist integrates idea generation, code imple-
+mentation, experimentation, visualization, and paper writing into an automated research
+process [15]. ReasFlow further targets reasoning-centric scientific discovery in applied
+mathematics, combining literature synthesis, algorithm design, theorem proving, nu-
+merical experiments, and manuscript preparation through specialized agents [6]. These
+systems demonstrate how agents can coordinate extended workflows over code, results,
+figures, and documents. Our work builds on this long-horizon perspective, but focuses
+specifically on coordinating the heterogeneous and mutually dependent artifacts produced
+during mathematical modeling.
+2.3
+Agents for Mathematical Modeling
+Mathematical modeling agents aim to automate not only mathematical reasoning, but
+the broader process of translating an underspecified real-world problem into a defensible
+model and computational solution. Existing systems can be roughly divided into formalism-
+
+
+--- Page 6 ---
+6
+constrained agents, where the target mathematical representation is largely known in
+advance, and open-ended agents, which must also determine the modeling approach itself.
+OptiMUS and OR-LLM-Agent belong primarily to the former category. They combine
+mathematical formulation, solver-code generation, execution, and iterative debugging for
+operations-research problems under predefined optimization formalisms [1, 30]. More
+recent work targets open-ended competition-style modeling. MM-Agent decomposes the
+process into problem analysis, mathematical modeling, computational solving, and report
+generation [13]. ModelingAgent coordinates specialized roles and iterative refinement for
+interdisciplinary modeling problems [19], while Sci-Mind introduces experience-based re-
+trieval and adversarial verification to improve mathematical coherence and computational
+feasibility [10].
+Unlike prior systems that organize modeling primarily as a fixed sequence of stages,
+ReasModel uses asynchronous, dependency-aware coordination over shared artifacts.
+This design allows formulations, code, results, figures, and report sections to be produced
+and revised as their dependencies become available.
+2.4
+Agent Benchmarks and Evaluation
+The move from solver-verifiable optimization outputs to full competition-style reports
+also changes what agent benchmarks must measure. Recent benchmarks for LLM agents
+increasingly emphasize authentic task contexts, persistent environments, and outcome-
+grounded evaluation [2,11,14]. In software and machine learning engineering, benchmarks
+such as SWE-bench and MLE-bench evaluate whether agents can resolve real issues or
+complete repository-centered workflows under realistic constraints [2,11]. Their use in
+evaluating frontier systems such as DeepSeek-V4 and GPT-6 Astra further suggests that
+SWE-bench and MLE-bench have become widely recognized tools for assessing agent
+capabilities [3, 17]. Interactive web and computer-use benchmarks, by contrast, stress
+planning, tool use, and error recovery in open-ended environments [26, 31]. Together,
+these benchmarks show that realistic agent evaluation should preserve task structure and
+assess success through inspectable artifacts and externally meaningful outcomes.
+Open-ended mathematical modeling makes these demands even sharper, as reflected
+in mathematical modeling benchmarks such as MM-Bench [13]. MM-Bench evaluates
+agents on authentic mathematical modeling contest problems. Sci-Mind further uses
+EngiBench alongside MM-Bench to assess whether its framework can generalize beyond
+mathematical modeling to broader open-ended modeling tasks, highlighting EngiBench’s
+role as a benchmark for broader engineering problem solving [10,32]. Such tasks allow
+multiple defensible formulations, yet still require problem-specific assumptions, data use,
+computations, and final reporting. Accordingly, exact-match evaluation is too restrictive
+for open-ended modeling, while unconstrained holistic judgment can obscure whether
+a report actually satisfies requested subproblems, constraints, analyses, and validation
+requirements. Requirement-oriented scoring is also insufficient on its own, since it can
+reward over-coverage without showing whether the system truly understands the problem
+
+
+--- Page 7 ---
+7
+or produces a strong model and report. Unlike benchmarks centered on structured outputs,
+our benchmark evaluates complete rendered reports using complementary measures of
+task fulfillment, modeling quality, and visual communication.
+3
+The ReasModel System
+ReasModel is organized around a shared workspace rather than a fixed pipeline. This
+section explains how that organization lets modeling, computation, and writing proceed
+concurrently, and how the resulting artifacts are handed off so that every claim in the
+report can be traced to a computation.
+3.1
+System Overview
+ReasModel is a multi-agent framework for the end-to-end pipeline of mathematical
+modeling competitions (such as MCM/ICM and CUMCM): reading the problem, formu-
+lating models, implementing and running solvers, generating figures, and producing a
+competition-style report. The framework comprises 4 specialized ReAct agents—a Coordi-
+nator, a Modeler, a Coder, and a Writer—and a shared on-disk workspace. The Coordinator
+occupies the center: it asynchronously dispatches tasks to the 3 workers, which cooperate
+indirectly through the workspace rather than by conversing with one another.3 Figure 1
+shows the architecture.
+Given a competition prompt, the Coordinator first writes Problem.md and decomposes
+the problem into subproblems Q1,...,Qn. For each subproblem, the Modeler is dispatched
+to produce a modeling plan; the Coder is then dispatched to implement, run, and vi-
+sualize, producing data files, figures, and metadata sidecars. The Writer is dispatched
+incrementally and adds report sections as results become available; §4.4 gives the order.
+By coupling asynchronous role scheduling with artifact-grounded handoffs, the system
+allows modeling, computation, and writing to advance concurrently.
+3.2
+Asynchronous Multi-Type Scheduling
+The Coordinator schedules specialized workers rather than executing stages itself. Each
+role allows at most one running task and reuses its subagent instance across dispatches,
+so that role state and conversation history persist and a role’s context is not interleaved
+with a second task of the same role. Figure-generation tasks are the exception: their calls
+are stateless, so they run in unbounded parallelism. 2 primitives implement the policy.
+dispatch_task enqueues a task for a given role and returns its identifier immediately;
+wait suspends the Coordinator’s loop until any in-flight task completes and returns that
+task’s summary.
+3We use artifact to denote any persistent output that one stage produces and another consumes.
+
+
+--- Page 8 ---
+8
+Figure 1: Architecture of ReasModel: a Coordinator orchestrates 3 specialized ReAct
+workers (Modeler, Coder, Writer) over a shared workspace partitioned into per-agent
+subdirectories with README.md indices and artifact / .metadata sidecar pairs.
+A task is dispatched once its upstream artifacts are available. For example, the Writer
+can draft the Q1 section after the Coder produces Q1’s data and metadata, while the
+Modeler works ahead on Q3, as illustrated in Figure 2. Different subproblems can there-
+fore progress through different stages concurrently, and the report grows alongside the
+computation rather than after it. Section 4.4 details the writing passes.
+All workers share a uniform tool interface for method retrieval, sandboxed
+execution, figure generation, and LATEX compilation.
+Each capability is exposed
+as a ReAct tool, whether implemented by local code, an external library such as
+HMML [13] (search_modeling_method), or a delegated pipeline such as PaperBanana [33]
+(dispatch_figure).
+Stable tool signatures allow backends to be replaced without
+changing agent prompts, keeping the scheduling layer independent of backend
+implementations.
+3.3
+Artifact-Grounded Communication
+A naive design forwards each agent’s full ReAct trace to the next agent. The accumulated
+context can then exceed the available capacity, because a Modeler comparing 2 formu-
+lations can emit tens of thousands of tokens. Worse, intermediate reasoning is misread
+as final decisions: a trace mixes deliberation with conclusions and is often truncated,
+
+
+--- Page 9 ---
+9
+Figure 2: Asynchronous scheduling across roles and subproblems. The Modeler, Coder,
+and Writer rows allow one running task per role, with subagent instances reused across dis-
+patches; the Figure row is unbounded, with multiple dispatch_figure tasks concurrent.
+Time flows left to right, showing how tasks of different roles overlap across subproblems.
+so the Writer may report that “we adopted formulation A” when A and B were still
+under comparison and B was ultimately selected. Both failures follow from sharing raw
+conversation rather than curated handoffs.
+ReasModel replaces shared conversation histories with a 3-layer communication mech-
+anism. Each layer provides a distinct type of information needed by the downstream
+agent. The first is a structured digest, which tells the next worker what has already been
+decided. The Coordinator distills each completed task into the decisions, constraints, and
+rejected alternatives that the worker needs, and injects only that digest into the worker’s
+prompt; the full trace is not forwarded. Conversational state therefore remains isolated
+per role, and the report inherits decisions without inheriting the debate.
+The second handoff is the README index, which tells the worker where the artifacts
+are and which to read. Each worker maintains a README.md in its subworkspace that
+indexes its outputs and explains what each file means and what to read next. Because
+the producer writes the index, the downstream agent locates and understands upstream
+artifacts through that account rather than through a global directory listing, and the report
+can be assembled from the right files.
+The third handoff is the metadata sidecar, which tells the Writer which computed
+field supports a claim. For each data or figure artifact, the Coder’s execution template
+
+
+--- Page 10 ---
+10
+Figure 3: End-to-end inter-agent information flow for one subproblem. The Workspace
+lane records all file I/O; README indices and .metadata sidecars let each downstream agent
+locate and ground its work.
+generates a .metadata file (§4.3); unlike the artifact itself, the sidecar is not written by the
+LLM that produced the source. It records what the artifact is, which program produced it,
+which inputs it consumes, and, for figures, insights read back from the rendered image.
+The Writer quotes those fields when reporting a numerical result, so the sentence and the
+computation behind it stay paired.
+Figure 3 illustrates the end-to-end handoff process for a single subproblem, while
+Figure 4 provides a detailed example of the Coder-to-Writer handoff. The Coordinator
+dispatches the Modeler, which writes a plan and updates modeler/README.md; the Coder
+reads that plan, implements and runs solve_q2.py, and emits seir_curve.csv together
+with seir_curve.csv.metadata. The sidecar records peak_day=47, the producing pro-
+gram, and the input files; coder/README.md tells the Writer to read that field. The Writer’s
+sentence “infections peaked on day 47” therefore has a traceable chain: report sentence
+→peak_day=47 →seir_curve.csv →solve_q2.py and its inputs. The Coordinator’s
+audit (§4.1) returns any statement that does not match its sidecar excerpt to the Writer for
+revision. Table 3 isolates metadata grounding and independent dispatch; together with
+this example, it shows that the 3 handoffs are complementary rather than redundant.
+
+
+--- Page 11 ---
+11
+coder/README.md (excerpt)
+# Coder outputs for Q2 (SEIR)
+## Files
+- solve_q2.py
+– SEIR with time-varying R0
+- data/seir_curve.csv
+- figure/seir_plot.png
+## For Writer
+- See seir_curve.csv.metadata
+for peak_day / peak_I (Insights)
+- See seir_plot.png.metadata
+for R0-sensitivity description.
+seir_curve.csv.metadata
+### Metadata for seir_curve.csv
+- Description:
+daily SEIR
+compartment counts over a
+180-day outbreak horizon
+(piecewise R0 schedule).
+- Program:
+solve_q2.py
+- Headers:
+day, S, E, I, R
+- Predecessors:
+– data/population.json
+– data/contact_matrix.csv
+- Insights:
+peak_day:
+47
+peak_I: 18420
+final_R_pct:
+0.487
+Figure 4: An instance of the 3-layer contract from a ReasModel run on a SEIR subproblem.
+Left: the upstream coder/README.md, which indexes the Coder’s artifacts and tells the
+Writer which metadata fields to read. Right: the .metadata sidecar it indexes, generated
+by code from the corresponding .csv.
+3.4
+Availability and Deployment
+ReasModel is available through 2 complementary paths. The hosted deployment at
+ReasLab4 provides a persistent project workspace where users can upload problem mate-
+rials, interact with the agent, inspect intermediate artifacts, and retrieve compiled reports
+without installing the full execution stack. For local use, inspection, and reuse, we release
+the ReasLab ReasModel Codex Bundle,5 which packages the modeling workflow for the
+Codex environment.
+We report a production snapshot as evidence of real-world adoption. From 14 January
+to 24 August 2026 (UTC), excluding administrator accounts, 381 users invoked the agent
+in 763 projects and produced 129 delivered report PDFs across 123 projects.6 These figures
+come from a single production cluster and reflect artifacts present at snapshot time. They
+measure adoption and retention, not task success, and are reported separately from the
+benchmark scores in Section 6.
+4ReasLab can be accessed at https://reaslab.io.
+5The
+ReasLab
+ReasModel
+Codex
+Bundle
+can
+be
+accessed
+at
+https://github.com/reaslab/
+MathModelingAgent-CodexBundle.
+6A user turn is a chat record with role=USER and agentId=math-modeling; the window contains 8,836 turns.
+The storage scan deduplicated repeated deliveries of the same report, and 116 of the 129 reports were linked
+to non-administrator activity.
+
+
+--- Page 12 ---
+12
+4
+Agent Design
+Section 3 described how the roles coordinate. This section describes what each contributes
+to the chain from a modeling decision to an executable computation, from computation
+to evidence, and from evidence to a complete report. The Coordinator keeps the chain
+moving; the Modeler, Coder, and Writer own its 3 links. The 4 workflow figures give the
+operating order for each role.
+4.1
+Coordinator
+The Coordinator drives asynchronous progress through 3 main activities: problem de-
+composition, structured handoffs, and report auditing; the concurrency policy itself is
+described in Section 3.2. It holds the dispatch primitives and decides when the report is
+ready to leave the loop. It receives completed work, distills each result into a digest for
+the next worker, and audits the Writer’s claims against the artifacts.
+Figure 5: Workflow of the Coordinator. The Coordinator is the only agent in ReasModel
+that holds the dispatch primitives; it iterates through decomposition, dispatch, intake, au-
+dit, and re-dispatch stages until the report is grounded against every artifact’s .metadata.
+First, the Coordinator fixes the unit of work through problem decomposition. It reads
+the competition prompt and any attachments, writes Problem.md, and splits the problem
+into subproblems Q1,...,Qn. Each dispatch is then tied to one of these units, so a completed
+
+
+--- Page 13 ---
+13
+task can be attributed to a subproblem and handed to the next role without renegotiating
+scope.
+Second, the Coordinator uses a digest for each conversational handoff. When a worker
+returns, it distills the result into the decisions, constraints, and rejected alternatives that
+the next worker needs, and injects only that digest into the next prompt. The next worker
+starts from settled decisions rather than from the previous worker’s full trace; this is what
+keeps contexts bounded while preserving the decisions that matter.
+Third, report auditing closes the loop. Before the report leaves the system, the Coor-
+dinator checks its quantitative claims against the corresponding .metadata sidecars; a
+mismatch is returned to the Writer with the offending excerpt and the metadata block,
+and the Writer revises. A report is finished only when its numbers survive this check.
+4.2
+Modeler
+The Modeler turns an underspecified subproblem into a mathematical specification that
+the Coder can implement: a justified method choice, decision variables, an objective,
+constraints, and a plan.
+Figure 6: Workflow of the Modeler. The Modeler invokes the HMML library exposed as
+a single ReAct tool, evaluates retrieved candidates with citation-grounded justifications,
+and emits a formal modeling plan into the workspace.
+To select candidate methods, the Modeler queries search_modeling_method with a
+query derived from the subproblem. The query is built from the subproblem statement
+and the Coordinator’s digest, so retrieval is conditioned on decisions already made. The
+
+
+--- Page 14 ---
+14
+tool returns the top-k HMML nodes with their hierarchy paths and <modeling_method>
+/ <core_idea> / <application> schema. The Modeler does not simply take the top hit:
+it accepts or rejects each candidate. Each rejection quotes the candidate’s <application>
+field—the condition under which the method applies—and explains its mismatch with
+the current subproblem. Method selection is therefore tied to the method’s stated scope,
+and the resulting decision trail is auditable.
+Once a method is chosen, the Modeler writes q_plan.md. The plan records the chosen
+method and its hierarchy path, a quoted fragment of its schema, the formal model (decision
+variables, objective, constraints), and a ledger of rejected candidates with their citations.
+The plan is more than a method name: the variables and constraints are the interface
+between modeling and code, and the rejection ledger records why alternatives were not
+used. This is the object the Coder implements; it is also the description of assumptions
+and model structure that the Writer later reports.
+HMML itself originates from LLM-MM-Agent [13]; ReasModel’s contribution is the
+calling contract around it—a fixed tool signature, at least one retrieval per subproblem,
+and a citation obligation on rejection—rather than the method catalog. The chosen method
+family also determines which solver class the Coder will use. The Modeler’s output is a
+specification the Coder can implement without re-deriving the model.
+4.3
+Coder
+The Coder turns the plan into a running program and a traceable record of what that
+program produced. It is where a mathematical specification becomes a computation that
+the report can cite.
+To couple evidence generation with execution, each Coder task starts from a skill-
+specific template.py with 3 blocks: a configuration block, a business-logic block, and
+an immutable main block. The Coder writes only the business logic. The skill prompt
+declares the main block immutable, and the block itself appends a <artifact>.metadata
+sidecar after the program runs. Metadata generation is thus embedded in the execution
+template and runs alongside artifact production.
+The Coder selects the data_engine or visualizer skill according to the task, writes
+the program, and executes it in the py_mcp sandbox. A data artifact leaves with a sidecar
+recording a description, the producing program, column headers, and predecessor inputs.
+For a table, the sidecar records the column headers in the order in which they appear; for a
+figure, a separate vision-LLM pass re-reads the rendered PNG and writes an Insights block
+reporting the few statistics that support what the picture shows. The resulting insights are
+generated from the actual rendered image. The Coder then appends a per-artifact entry to
+coder/README.md, naming the fields the Writer should quote.
+For specialist solving, ReasModel does not add a dedicated ReAct tool. The sand-
+box image provides bindings for Gurobi, cvxpy, scipy.optimize, and OR-Tools, and
+the data_engine skill declares the solver inventory together with an invocation pattern
+for each family. The Modeler’s method choice thus maps to a concrete solver without
+
+
+--- Page 15 ---
+15
+Figure 7: Workflow of the Coder. Each artifact (.csv, .png, .txt, .json) is produced
+together with a paired .metadata sidecar—written by code, not by the LLM—to enforce
+the anti-hallucination contract of §3.3.
+capability discovery inside the Coder’s loop. Because the inventory lives in the skill, the
+method-to-solver mapping can be updated without changing the agent-facing tool list.
+Licenses and environment configuration stay in the sandbox and never enter the LLM
+context.
+The Coder’s output is therefore paired: an artifact and a sidecar that says what it
+is, which program produced it, and which inputs it depends on. The Writer can cite
+the sidecar; the Coordinator can check it. This pairing is what lets the Writer produce a
+quantitative sentence without reading the code, and lets the Coordinator audit it without
+rerunning the experiment. It is the producer side of the grounding contract in §3.3.
+4.4
+Writer
+The Writer turns artifacts into a report whose claims remain tied to the computation. It is
+the system’s primary metadata consumer, and the role where the report-native objective is
+realized.
+Writing proceeds in passes to integrate evidence progressively. The Writer first drafts
+the framework chapters—problem restatement and assumptions, plus a literature review
+for English contests—which do not depend on results. As each Coder task completes,
+it adds the corresponding per-subproblem section, reading coder/README.md to locate
+
+
+--- Page 16 ---
+16
+Figure 8: Workflow of the Writer. Framework chapters, per-subproblem sections, and
+closing chapters are dispatched in that order, each followed by a compile_latex gate.
+the artifacts and the indexed .metadata files to ground each statement. It closes with the
+abstract, the evaluation section, and the appendix. This ordering lets writing start before
+results exist and finish as the last result arrives.
+To enforce metadata grounding, the Writer’s prompt forbids describing an artifact
+whose .metadata has not been read in the current ReAct trace, and quantitative claims
+must quote the corresponding fields. This is how the grounding contract becomes prose:
+a sentence about a peak or a bound is written from a field, not from memory. When a
+required field is missing, the Writer must either locate another artifact or leave the claim
+out.
+2 further choices protect the final document. The appendix \input-includes the actual
+solve_q*.py files, so the program shown in the report corresponds to the program that
+ran. compile_latex runs after each dispatch; a per-section failure is caught before later
+sections depend on it, and the final build must have zero errors and zero warnings.
+Contest-specific skills (cumcm_writing for Chinese CUMCM, mcm_writing for English
+MCM/ICM) set the chapter order and voice. Once the report is complete, the Writer
+returns it to the Coordinator for audit. The report is finished only when its quantitative
+statements survive that check and still point to the artifacts behind them.
+5
+MathModeling-Bench
+Standard mathematical-reasoning benchmarks primarily evaluate short-form answers
+or derivations [5,16]. In contrast, mathematical modeling requires a system to interpret
+an underspecified real-world problem, process heterogeneous attachments, formulate
+and solve a model, validate its conclusions, and communicate the resulting evidence in a
+
+
+--- Page 17 ---
+17
+coherent report. These outputs are long-form and non-unique, which makes exact-match
+evaluation inappropriate. We therefore construct MATHMODELING-BENCH, a benchmark
+of 46 authentic contest problems for evaluating end-to-end mathematical modeling. The
+benchmark preserves original competition artifacts to retain authentic task complexity
+and uses problem-specific rubrics to evaluate open-ended modeling reports.
+5.1
+Task Formulation
+We represent benchmark instance i as
+Bi =(Pi,Ai,Ri),
+(5.1)
+where Pi is the original problem statement, Ai denotes the data and supporting files
+distributed with that contest problem (empty if none are supplied), and Ri is an evaluator-
+only, problem-specific rubric. The evaluated system observes (Pi,Ai) and produces a
+complete modeling report Yi; it never observes Ri. A successful report is expected to state
+assumptions, formulate the mathematical model, describe the solution procedure, report
+and interpret results, and provide validation or sensitivity analysis when required by the
+task. This separation preserves the natural task interface while allowing the evaluator
+to distinguish a genuinely task-complete solution from a plausible but generic modeling
+narrative.
+5.2
+Benchmark Construction
+The current benchmark contains 46 problems from the China Undergraduate Mathematical
+Contest in Modeling (CUMCM), spanning 2011–2025.7 We retain the original problem
+statements rather than converting them into a text-only surrogate: 27 are distributed as
+DOCX files and 19 as PDF files. 34 problems include standalone attachments, yielding
+96 top-level attachment items in total. These artifacts include spreadsheets, CSV files,
+documents, raster images, and video, and thus require systems to reason over both
+narrative specifications and external data.
+Each benchmark task contains the original statement and an attachment directory; the
+corresponding rubric is stored separately for evaluation. We validate the active paths for
+all statements, attachment directories, and rubric files before evaluation. Review materials
+and derived rubrics are excluded from the solver-visible package. This access boundary
+is essential because the rubric may disclose expected analyses, constraints, or numerical
+checks that are not stated explicitly in the problem.
+5.3
+Problem-Specific Rubrics
+Open-ended modeling problems admit multiple defensible formulations, yet each prob-
+lem also contains task-specific obligations that a report must address. A single generic
+7CUMCM official website: https://www.mcm.edu.cn.
+
+
+--- Page 18 ---
+18
+report-level rubric cannot reliably detect omissions such as ignoring a supplied dataset,
+dropping a physical constraint, failing to provide a requested decision, or answering only
+a simplified surrogate problem. We therefore associate each problem with a structured set
+of requirements
+Ri ={rij}ni
+j=1,
+rij =(idij,gij,tij,wij),
+(5.2)
+where gij identifies a subproblem or criterion group, tij is a self-contained requirement,
+and wij >0 is its percentage weight. For every problem, ∑jwij =100.
+For the current benchmark collection, rubric construction begins from publicly avail-
+able official problem-specific evaluation criteria.8 A source-grounded language model first
+produces a structured draft containing source quotations, line spans, criterion groups, and
+raw weights. The draft is then manually reviewed and revised to correct extraction errors,
+merge overly fragmented criteria, preserve valid alternative solution paths, and ensure
+that each requirement can be judged independently. Finally, a deterministic formalizer
+removes drafting metadata, normalizes the reviewed weights to 100, and validates the
+result against a fixed JSON schema. The resulting 46 rubrics contain 282 requirements.
+Importantly, alternative methods are encoded conditionally: a report is not penalized for
+omitting an unchosen alternative when it implements another accepted path correctly.
+The formal schema is independent of rubric provenance; problems without official review
+material can consequently be incorporated through generated drafts followed by expert
+review under the same representation.
+5.4
+Multi-Dimensional Evaluation
+We evaluate each report along 3 complementary dimensions: Problem-Specific Require-
+ment Fulfillment (PSRF), Modeling Solution Quality (MSQ), and Report Visual Quality
+(RVQ). The first measures problem-conditioned fulfillment, while the latter 2 capture
+cross-problem scientific and communication quality.
+To compute PSRF, for each applicable requirement rij, an evidence-grounded judge
+assigns a normalized fulfillment score sij ∈[0,1] and records supporting evidence from the
+report. Let Ji denote the set of requirements applicable to report Yi. The corresponding
+weights are normalized over the applicable requirements such that ∑j∈Ji wij =1. The PSRF
+score is
+SPSRF
+i
+=100 ∑
+j∈Ji
+wijsij.
+(5.3)
+The judge receives the original problem statement, the hidden rubric, and the generated
+report. Full credit requires substantive support from the model, results, and reasoning; a
+vague mention does not suffice. Missing judgments are assigned zero deterministically.
+For data- or computation-dependent claims, an exact-looking value or a statement that
+code was executed is not itself accepted as evidence: the report must provide a traceable
+8CUMCM official website: https://www.mcm.edu.cn.
+
+
+--- Page 19 ---
+19
+connection from inputs and assumptions to outputs. Unsupported upstream results also
+reduce credit for dependent forecasts, decisions, or sensitivity analyses.
+Whereas PSRF measures problem-specific fulfillment, MSQ evaluates task-agnostic
+modeling rigor using 6 dimensions: problem understanding, solution correctness, valida-
+tion and sensitivity, novelty and contribution, structure and logic, and academic writing.
+Their weights are (0.20,0.25,0.20,0.10,0.15,0.10), respectively. If mik ∈[0,100] is the score
+for dimension k, then
+SMSQ
+i
+=
+6
+∑
+k=1
+αkmik.
+(5.4)
+The MSQ judge observes the report and a compact evidence summary from PSRF. It
+recomputes the weighted total from the 6 dimension scores, rather than accepting an
+unconstrained holistic score. Purely visual defects are excluded here unless they obstruct
+mathematical interpretation.
+Finally, RVQ measures whether the rendered report communicates the modeling ar-
+gument effectively. The evaluator considers figure and table relevance, labels and units,
+formula readability, captions and cross-references, result presentation, and document orga-
+nization; decorative graphics receive no credit. For PDF reports, the evaluator renders up
+to 15 representative pages, prioritizing pages with figures and tables while also including
+some pages with formulas, and performs page-grounded multimodal review. If page
+rendering is unavailable, it falls back to source text and document metadata and records
+the lower-confidence review mode. The resulting score is denoted SRVQ
+i
+∈[0,100].
+We use a weighted additive aggregation to reflect the priorities of end-to-end mathe-
+matical modeling. PSRF receives the largest weight (0.50) because fulfilling the problem-
+specific requirements is the primary criterion: a report that omits a required analysis,
+constraint, or decision should not receive a high overall score solely because it is well
+written. MSQ receives a weight of 0.35 to capture modeling correctness, rigor, validation,
+and scientific communication across different problems. RVQ receives a weight of 0.15
+because clear visual presentation is important for communicating results, but should
+not compensate for missing or incorrect substantive work. The 3 component scores are
+reported together with the aggregate so that systems with different strengths are not
+reduced to a single number.
+Si =0.50SPSRF
+i
++0.35SMSQ
+i
++0.15SRVQ
+i
+.
+(5.5)
+These weights are fixed protocol choices that encode the benchmark’s evaluation priorities,
+rather than claims of a uniquely optimal utility function.
+5.5
+Benchmark Statistics
+Figure 9 summarizes the collection. Each problem contains between 2 and 12 rubric
+requirements. The task taxonomy is multi-label: optimization is prominent, but the
+benchmark also includes mechanistic modeling, statistical inference, evaluation and
+
+
+--- Page 20 ---
+20
+Dataset Overview
+46
+Problems
+2011–2025
+Years covered
+CUMCM
+Data source
+282
+Rubrics
+6.13
+Mean rubrics / problem
+Problem Families (multi-label)
+Application Domains (multi-label)
+Optimization
+Mechanistic modeling
+Statistical inference
+Evaluation and decision
+Geometric modeling
+Forecasting
+26
+8
+7
+7
+6
+6
+0
+5
+10
+15
+20
+25
+30
+Number of problems
+Physical engineering
+General modeling
+Transportation and logistics
+Finance and economics
+Energy and environment
+20
+9
+6
+6
+5
+0
+5
+10
+15
+20
+25
+Number of problems
+Figure 9: Dataset overview of 46 problems from the China Undergraduate Mathematical
+Contest in Modeling (CUMCM), spanning 2011–2025. The figure summarizes the data
+source, rubric statistics, and the distributions of problem families and application domains.
+The dataset contains 282 rubrics, with a mean of 6.13 rubrics per problem. Categories are
+multi-label; counts do not sum to 46.
+decision, geometric modeling, and forecasting. Application domains similarly span
+physical engineering, transportation and logistics, finance and economics, and energy and
+environment. These distributions provide diverse rather than balanced coverage; category
+counts therefore should not be interpreted as a stratified sampling design.
+6
+Experiments
+We evaluate ReasModel on MathModeling-Bench and MM-Bench, and ablate metadata
+grounding and independent worker dispatch. We compare against vanilla GPT-5.6-
+Sol [18] and DeepSeek V4.1 Flash [3], as well as the sequential modeling agent LLM-MM-
+Agent [13] using the same backbones.
+6.1
+Performance Evaluation on Our Benchmark
+We begin with MathModeling-Bench, our benchmark designed specifically for native
+end-to-end mathematical modeling reports. This benchmark matches the target setting
+of ReasModel: the system receives the original competition statement and attachments,
+
+
+--- Page 21 ---
+21
+and is evaluated on the quality of the final paper rather than on a converted intermediate
+representation. Using the PSRF, MSQ, and RVQ framework introduced in Section 5, we
+compare multiple frontier models and agent systems, with the aggregate results reported
+in Table 1.
+Table 1: Overall Benchmark Results
+Method
+Backbone
+PSRF
+MSQ
+RVQ
+Final Score
+Vanilla LLM
+DeepSeek V4.1 Flash
+49.77
+51.68
+35.46
+48.29
+GPT-5.6-Sol
+55.48
+53.17
+72.87
+57.26
+LLM-MM-Agent
+DeepSeek V4.1 Flash
+45.89
+47.17
+53.22
+47.44
+GPT-5.6-Sol
+56.11
+54.84
+54.90
+55.48
+ReasModel
+DeepSeek V4.1 Flash
+72.57
+64.33
+80.46
+70.87
+GPT-5.6-Sol
+75.29
+73.67
+80.56
+75.51
+Table 1 shows that ReasModel achieves the strongest overall performance in the report-
+native setting, reaching a final score of 75.51. Compared with LLM-MM-Agent, ReasModel
+attains the best scores across all dimensions.
+Figure 10: Radar-chart comparison of modeling quality across 6 systems and 6 evaluation
+dimensions. Scores are reported on a 0–100 scale.
+Figure 10 presents the 6 subdimensions of Modeling Solution Quality (MSQ), as defined
+
+
+--- Page 22 ---
+22
+in Section 5: problem understanding, solution correctness, validation and sensitivity,
+novelty and contribution, structure and logic, and academic writing. Their weights in
+the aggregate MSQ score are (0.20,0.25,0.20,0.10,0.15,0.10), respectively; the radar chart
+displays the mean subdimension scores on a 0–100 scale before weighting. ReasModel
+with GPT-5.6-Sol achieves the highest reported mean on all 6 subdimensions.
+6.2
+Performance Evaluation on MM-Bench
+We next evaluate ReasModel on MM-Bench, an MCM/ICM-derived benchmark for end-
+to-end mathematical modeling that scores a structured solution.json solution rather
+than the final report. We compare with a Vanilla LLM and LLM-MM-Agent, and use an
+adapter prompt to convert ReasModel’s native outputs into the required JSON format.
+Table 2: MM-Bench Evaluation Results
+Method
+Backbone
+AE
+MR
+PS
+RBA
+Overall
+Vanilla LLM
+DeepSeek V4.1 Flash
+7.26
+6.10
+6.21
+5.37
+6.24
+GPT-5.6-Sol
+8.28
+7.51
+7.31
+7.42
+7.63
+LLM-MM-Agent
+DeepSeek V4.1 Flash
+7.94
+6.76
+6.02
+7.78
+7.12
+GPT-5.6-Sol
+8.50
+7.91
+6.56
+7.75
+7.68
+ReasModel
+DeepSeek V4.1 Flash
+8.62
+7.41
+7.06
+8.30
+7.85
+GPT-5.6-Sol
+8.95
+8.00
+7.53
+8.31
+8.19
+AE: Problem Analysis and Understanding; MR: Modeling Rigorousness; PS: Practicality and
+Scientificity; RBA: Result and Bias Analysis.
+
+
+--- Page 23 ---
+23
+Figure 11: Generation cost of complete reports on the 32 MM-Bench problems: output
+tokens (left) and end-to-end runtime (right), under matched backbones. Under GPT-5.6-
+Sol, ReasModel uses 23.7% fewer output tokens and 32.6% less runtime than LLM-MM-
+Agent.
+Figure 12: Evaluation of the complete reports on the same 32 problems, rescored with the
+PSRF, MSQ, RVQ, and Final Score of MathModeling-Bench (0–100 scale). Under GPT-5.6-
+Sol, ReasModel outperforms LLM-MM-Agent on all 4 metrics, with the largest gain in
+RVQ.
+As shown in Table 2, ReasModel attains the highest overall score (8.19) and leads on
+every dimension. However, MM-Bench scores a converted JSON representation rather
+than the final report, which limits its view of overall report quality; the conversion may
+also discard information available in the native outputs.
+We therefore let both systems generate complete reports for the same 32 problems
+and examine them separately from the MM-Bench scores. Figure 11 reports the cost
+of generating these reports under matched backbones; ReasModel uses fewer output
+tokens and less runtime than LLM-MM-Agent. We then rescore the complete reports
+
+
+--- Page 24 ---
+24
+with the PSRF, MSQ, and RVQ criteria of MathModeling-Bench, using the same 0–100
+scale as in Section 6.1. As shown in Figure 12, ReasModel with GPT-5.6-Sol outperforms
+LLM-MM-Agent on all 3 metrics and the final score, with the largest gain in RVQ.
+6.3
+Ablation Experiments
+The ablation study uses the same 46 benchmark instances as Section 6.1. All configurations
+use DeepSeek V4.1 Flash. Starting from the full system, we remove metadata grounding,
+independent worker dispatch, or both, leaving the remaining workflow unchanged.
+In the configuration without metadata, we disable the production and consumption of
+the .metadata sidecars specified in Appendix C but retain role dispatch, subworkspaces,
+and README.md indices. The Coder therefore produces primary artifacts only, and the
+Writer’s numerical and visual descriptions are no longer gated by sidecar reads; they
+must instead be derived from the remaining plans, code, results, and figures. This setting
+isolates artifact-level grounding (Section 3.3) from file organization: producer-authored
+indices do not substitute for independently computed sidecar fields.
+In the configuration without dispatch, we replace independent worker dispatch with
+sequential execution of the Modeler, Coder, and Writer in the Coordinator’s session.
+Role subworkspaces, stage order, quality checks, and README.md-based handoffs remain
+unchanged, but task queues, asynchronous overlap, isolated histories, and Coordinator-
+mediated forwarding are removed. This setting therefore evaluates dispatch as the combi-
+nation of delegation, context isolation, and asynchronous scheduling rather than paral-
+lelism alone.
+In the configuration without both metadata and dispatch, we apply both interventions
+simultaneously: all stages run sequentially in the Coordinator’s context, and the Writer re-
+ceives no sidecar evidence. Role subworkspaces and README.md indices are retained. This
+setting tests whether metadata grounding and dispatch are complementary, or whether
+shared context partially compensates for the missing sidecars.
+Table 3: Ablation results on MathModeling-Bench. All configurations use DeepSeek V4.1
+Flash.
+System
+PSRF
+MSQ
+RVQ
+Final Score
+Full system
+72.57
+64.33
+80.46
+70.87
+w/o metadata
+67.03
+61.16
+64.89
+64.65
+w/o dispatch
+62.73
+56.87
+62.88
+60.70
+w/o metadata and dispatch
+58.76
+55.65
+61.74
+58.12
+
+
+--- Page 25 ---
+25
+6.4
+Industry-Inspired Modeling Cases
+We examine 2 industry-inspired tasks to make the demands of end-to-end modeling
+concrete: sparse MIMO array design and open-world recognition of encrypted traffic.
+Both use synthetic proxy experiments. The cases focus on how mathematical choices affect
+computational checks and conclusions; Appendix B gives the formulations, experiment
+conditions, and additional results.
+In sparse-array modeling, the MIMO study combines reduced-order response models
+with coupling-aware array optimization. A representative design obtained while ignoring
+coupling has a predicted sidelobe level (SLL) of −12.281 dB, apparently satisfying a
+−9 dB limit, but its synthetic-reference value is −6.513 dB. A different coupling-aware
+design remains below the limit: −11.650 dB predicted and −11.332 dB under reference
+reevaluation (Figure 13a). In the broader search, 45 of 785 predicted Pareto candidates
+are classified as false-feasible. Thus the modeling decision concerns both computational
+approximation and the validity of the design constraints.
+For encrypted-traffic recognition, on 118 synthetic validation groups over 5 seeds, a
+statistical random forest (RF) has macro-F1 0.9139±0.0007, compared with 0.9017±0.0173
+for the dual-view DS-TCN. Combining RF labels with DS-TCN rejection scores improves
+correct classification at the selected operating point but worsens overall open-set ranking
+and near-unknown false acceptance, so the study retains RF. Sample size also limits the
+claim that can be made: at a fixed threshold, zero false acceptances in 128 independent
+unknown groups would still imply a one-sided 95% upper bound of 2.31%, above the
+study’s 2% target (Figure 13b).
+These cases highlight a common requirement for MMA: assumptions and acceptance
+criteria must remain explicit when model outputs pass into optimization, selection, and
+reporting. They illustrate modeling dependencies and do not provide an isolated test of
+the scheduler or a production deployment evaluation.
+7
+Conclusion
+We presented ReasModel, an asynchronous multi-agent system that coordinates special-
+ized modeling, coding, and writing roles through explicit artifact and metadata handoffs.
+We also introduced MathModeling-Bench, a new Chinese-language, report-native bench-
+mark that evaluates complete mathematical modeling reports through problem-specific re-
+quirement fulfillment, general modeling quality, and visual communication. Experiments
+on MathModeling-Bench and MM-Bench demonstrate the effectiveness and efficiency
+of the proposed workflow, while 2 industry-inspired cases illustrate the importance of
+preserving the physical, statistical, and implementation context of computational results.
+
+
+--- Page 26 ---
+26
+Figure 13: Decisions that depend on the scope of computational evidence. (a) Predicted and
+synthetic-reference SLL for 2 different designs; each arrow pairs evaluations of the same
+design. (b) Analytical zero-error upper bound at a fixed threshold under independent
+Bernoulli groups. The right panel is a sample-size calculation, not a report of an observed
+zero-error test.
+Acknowledgements
+We thank Bingyan Song of Xiangtan University for assistance with the preparation of the
+case studies.
+A
+Case Study
+This appendix presents 2 end-to-end case studies on CUMCM problems to illustrate how
+ReasModel coordinates formulation, implementation, validation, and report generation.
+We highlight the key modeling decisions, failure-aware revisions, evidence-gated results,
+and comparisons with strong contest solutions.
+A.1
+Detailed Case Study: Solving the 2025 CUMCM Problem C
+We conduct an end-to-end execution experiment targeting Problem C of the 2025 China
+Undergraduate Mathematical Contest in Modeling (CUMCM).
+A.1.1
+Parallel formulation and execution
+The coordinator asynchronously dispatches the modeler, coder, and writer agents. The
+modeler translates the problem framework into executable specifications: Q1 constructs
+a dual-track model of continuous concentration trajectory-pass-probability trajectory;
+Q2 adopts a constrained one-dimensional optimal piecewise algorithm; Q3 builds an
+individualized risk surface; Q4 establishes a 2-stage multi-label screening framework
+
+
+--- Page 27 ---
+27
+Figure 14: Reconstructed evidence-gated workflow for CUMCM 2025 Problem C
+of “initial screening and subdivided determination”. Meanwhile, the coder sets up data
+schemas and metadata sidecar interfaces, and the writer completes the CUMCM report
+framework without filling pending computational results. Instead of forwarding full
+reasoning traces, the coordinator transmits structured digests containing adopted methods,
+required outputs, validation thresholds, and conclusion boundaries.
+The overall execution logic of this parallel agent workflow is visualized in Figure 14.
+A.1.2
+Failure-aware execution
+The first-round fitting for Q1 yields convergence warnings. The coder persists these
+cases into an anomaly log, without discarding observation samples or silently modifying
+decision rules. The log records 2 categories of issues: time-consistency conflicts for subjects
+A055 and A151; duplicate detections with identical keys for 19 male-fetus groups and 15
+female-fetus groups. The coordinator pauses downstream invocations over this feature
+and feeds fault summaries back to the modeler. The modeler adds 3 fallback strategies: the
+original linear mixed-effects model, a sensitivity-analysis path with anomalous samples
+excluded, and robust standard-error estimation based on pregnant-subject clustering.
+After re-execution, 2 records follow the original rule, 2 pregnant subjects enter sensitivity-
+based exclusion, and the remaining 263 subjects adopt cluster-based robust correction.
+
+
+--- Page 28 ---
+28
+Only validated results are dispatched to downstream tasks. The writer documents this
+process as outcomes derived via algorithmic identification and sensitivity validation,
+rather than human-annotated ground truth.
+A.1.3
+Evidence-gated results
+In Q1, the marginal effect of BMI is statistically significant under full-sample testing: for
+each 1-unit increase in BMI, the log-transformed value of Y concentration decreases by
+0.0025 on average (p<0.01). Nevertheless, excluding samples A055 and A151 causes an
+effect-size shift exceeding 15%. Accordingly, the conclusion is downgraded to statistically
+significant yet cautiously interpreted, and is not treated as a stable causal factor. In
+Q2, optimal time-points for 3 subgroups all fall near week 12.0 under 3 risk interfaces:
+continuous, generalized estimating equations (GEE), and consensus. 4 out of 5 weighting
+scenarios recommend week 12.0; one shifts to week 12.5 with no clinically significant inter-
+group difference. This conclusion passes robustness checks and is adopted as the primary
+result. In Q3, the optimal testing time-point for the high-risk subgroup of advanced-age,
+high-BMI subjects receiving in-vitro fertilization is postponed to week 13.5. Constrained
+by merely 9 samples within this subgroup, the report attaches a caveat: conclusions for this
+subgroup have limited evidence and require further clinical validation. Q4 subsequently
+employs tree-based models for 5-fold cross-validation across subgroups. The F2-score
+for screening all abnormal samples reaches 0.623, whereas the F2-score for compound
+chromosomal-abnormality samples drops to 0.41, failing to meet the preset performance
+threshold of 0.60. Hence compound-abnormality results are only presented as exploratory
+content in the appendix, and all model outputs are appended with manual-review flags.
+A.1.4
+System-level implication
+This run is not a one-shot sequential pipeline across the modeler, coder, and writer agents.
+Where dependency constraints permit, modeling, code implementation, and report com-
+position can advance in parallel; validation failures trigger targeted re-dispatch. The digest
+mechanism of the coordinator restricts inter-agent communication to confirmed conclu-
+sions. Role-specific artifacts are indexed via README files, and .metadata sidecars bind
+quantitative claims to generation scripts and upstream source files. Final auditing confirms:
+Q1 fully documents sensitivity fluctuation ranges for effect sizes; Q2’s recommended time-
+points undergo multi-scenario robustness validation; Q3 adds limited-evidence warnings
+for small-sample-subgroup outcomes; Q4 retains manual-review constraints and explicitly
+clarifies model capability boundaries. This case therefore demonstrates that asynchronous
+role specialization combined with file-level provenance-tracking mechanisms enables end-
+to-end generation of complete, auditable modeling reports from heterogeneous contest
+inputs.
+A.1.5
+Benchmarking against outstanding contest papers
+Compared with official national first-prize contest papers, the proposed ReasLab frame-
+work exhibits superior performance in core modeling dimensions, including longitudinal
+
+
+--- Page 29 ---
+29
+repeated data processing, dual-interface robustness verification, risk-sample feasibility
+tradeoff, population-individual heterogeneity differentiation, and standardized screening
+conclusion output.
+The framework has 3 key methodological advantages. First, the dual-track model
+adopted in Question 1 offers dual validation channels and sufficient modeling basis for
+subsequent analysis, which greatly alleviates single-model bias. Second, constrained by
+practical sample conditions, the results of Questions 2 and 3 eliminate invalid theoretical
+optimal solutions and avoid over-interpretation of feature effects, ensuring rigorous and
+credible conclusions. Third, the 2-stage multi-label screening framework with manual
+review mechanisms reasonably defines model application boundaries. It objectively re-
+flects model performance and restricts the model to screening and early warning scenarios
+without overstating its diagnostic capacity.
+Meanwhile, this method still has inherent limitations. Outstanding official papers show
+distinct strengths in global joint optimization, deep temporal censoring modeling, and
+ensemble model prediction performance. The detailed methodological and quantitative
+comparisons are presented in Table 4.
+
+
+--- Page 30 ---
+30
+Table 4: Method and data comparison with official examples
+Problem
+Official Example
+ReasLab
+Remarks
+Q1
+Model: Mixed-effects model
+(random intercept + slope);
+Data result: ICC ranges from
+0.74 to 0.81; gestational age has
+a positive effect and BMI has a
+negative effect on
+Y-chromosome concentration.
+Model: B-spline linear
+mixed-GEE-Logit dual-track
+model;
+Data result: ICC = 0.7226;
+Y-chromosome concentration
+increases with gestational age
+and decreases with rising BMI.
+Both use mixed-effects models
+for longitudinal repeated
+measures, with consistent
+qualitative conclusions. Minor
+ICC differences from
+preprocessing are not directly
+comparable.
+Q2
+Model: Risk optimization
+using genetic algorithms or
+dynamic programming;
+Data result: Optimal
+gestational age of 11–12 weeks
+under lenient accuracy criteria.
+Model: Construction of a
+comprehensive risk function;
+Data result: Population
+optimal timing at 12 weeks.
+Both balance detection timing
+risks to solve optimal
+gestational age, with
+consistent qualitative results.
+Quantitative differences from
+risk functions and algorithms
+make outputs incomparable.
+Q3
+Model: Individualized
+correction implemented by
+introducing deep survival or
+extended mixed-effects models;
+Data result: BMI dominates
+between-group differences; age
+and weight only alter
+individual optimal timing.
+Model: Only within-group
+multi-factor individual
+correction under the original
+BMI grouping;
+Data result: Group-level
+recommendations remain at 12
+weeks, mainly reflecting
+within-group individual
+differences.
+Both fix BMI grouping and
+correct within-group
+heterogeneity, with fully
+consistent group-level
+qualitative conclusions.
+Differences stem from
+individualized modeling
+implementations.
+Q4
+Model: Ensemble or corrected
+multi-label models with a
+review mechanism;
+Data result: Positioned as a
+screening tool; T21 is more
+difficult to identify than T18.
+Model: 2-stage multi-label
+screening model with a manual
+review mechanism;
+Data result: Model is only
+suitable for screening and
+review; T21 identification
+performance is weaker than
+T18.
+Both build multi-label
+screening models for
+imbalanced samples, with
+consistent chromosomal
+identification difficulty
+pattern. Performance metrics
+are incomparable due to
+different architectures.
+A.2
+End-to-End Case Study: Solving the 2024 CUMCM Problem B
+We examine an end-to-end run on Problem B of the 2024 China Undergraduate Mathemati-
+cal Contest in Modeling, which asks a manufacturer to couple incoming-lot sampling with
+component inspection, product inspection, replacement, disassembly, and reuse decisions.
+Q1 designs an anytime-valid test for a nominal defect rate of p0 = 0.10; Q2 optimizes
+inspection and disassembly for a 2-component product; Q3 lifts the same accounting logic
+to an 8-component, 3-subassembly production tree; and Q4 propagates uncertainty in
+all stated defect rates through the Q2 and Q3 policy spaces. The Coordinator fixed 3
+boundaries before numerical execution: missing lot sizes were represented only through
+declared scenarios, inspection was treated as perfect because no error rates were supplied,
+
+
+--- Page 31 ---
+31
+and optimality claims were restricted to the explicitly enumerated policy class.
+A.2.1
+Formulation, workflow, and failure correction
+The run separated mathematical formulation, executable verification, and report con-
+struction. The Modeler produced an anytime-valid Bernoulli evidence process for Q1
+and a subtree state (C,q,σ,D) for Q2–Q3, where C is expected replacement cost, q is pass
+probability, σ records prior certification, and D is the continuation credit available after
+disassembly. The Coder turned the accepted equations into fixed schemas, enumeration
+routines, invariance tests, posterior simulations, and paired metadata records. The Writer
+prepared the Chinese CUMCM report tree while quantitative prose remained gated on
+verified outputs.
+The consequential failure occurred before the final enumeration: a one-level salvage
+formula valued recovered leaf components correctly in Q2 but omitted the descendants
+of an uncertified subassembly in Q3, whose own components may still be disassembled
+and reused after a failed reinspection. The derivation audit therefore replaced the shallow
+credit with a recursive continuation term; a constructed check valued the shallow and
+recursive credits at 5.0 and 19.4, showing that the omitted branch could materially alter
+policy values. Numerical execution stayed blocked until the revised recursion satisfied
+value bounds and 20,000 randomized invariant checks, after which the implementation
+passed all 19 entry-gate tests.
+A.2.2
+Verified results and uncertainty bounds
+For Q1, the rejection and acceptance evidence thresholds were 20 and 10. Under a 500-
+item administrative cap, the acceptance, rejection, and unresolved probabilities were
+0.9732 at a true defect rate of 0.05, 0.9986 at 0.20, and 0.8988 at the boundary p0 = 0.10,
+so the rule was described as anytime-valid at boundary crossing rather than globally
+optimal in average sample size. For Q2, exhaustive evaluation of 16 policies in each of
+6 settings selected a single optimal action code per setting, with expected profits per
+qualified delivery ranging from 12.000 to 21.679. For Q3, all 27,648 declared combinations
+were evaluated: the unique nominal optimum inspects all 8 components, inspects and
+disassembles defective outputs at all 3 subassemblies, skips final pre-market inspection,
+and disassembles returned defective final products, for an expected fulfillment cost of
+139.778 and an expected profit of 60.222.
+Q4 did not treat the tabled defect rates as known population parameters. Under the
+primary N =100 Jeffreys-prior scenario, the Bayes actions for all 6 Q2 settings matched
+their plug-in actions and the Q3 Bayes action remained the nominal policy, although its
+posterior probability of being pointwise optimal was only about 0.424 (expected value
+of perfect information 0.359; fifth-percentile profit 54.336). The final prose therefore
+distinguished “best posterior mean action” from “most often optimal action,” and treated
+effective sample size as a scenario rather than a recovered fact about the manufacturer.
+
+
+--- Page 32 ---
+32
+A.2.3
+Audit trail and report outcome
+The retained artifacts show why the run was not a one-pass model–code–write chain: the
+derivation failure changed the state definition before computation, and later sensitivity and
+corner-stress results constrained how the Writer could describe stability. The numerical
+pipeline produced one data artifact and one metadata sidecar per analysis, then passed 13
+claim-integrity checks and a second-wave audit that downgraded 5 overstrong claims. The
+resulting 44-page Chinese report passed independent review with no unresolved critical,
+major, or minor finding, showing how role specialization, failure redispatch, and file-level
+provenance turn a compact contest statement into an auditable chain from assumptions to
+executable decisions and final prose.
+A.2.4
+Comparison with the Official Commentary and Displayed Solutions
+The official commentary provides the numerical benchmark, while the 3 displayed papers
+are treated as alternative accepted formulations. These sources were consulted only after
+the present run was completed. The comparison is summarized in Table 5.910
+9Official problem commentary, “Production-Process Decision Problems,” China College Students On-
+line, https://dxs.moe.gov.cn/zx/a/hd_sxjm_sxjmstjp_2024sxjmstjp/241127/1980968.shtml, accessed
+September 1, 2026.
+10Official 2024 Problem B paper gallery, China College Students Online, https://dxs.moe.gov.cn/zx/hd/
+sxjm/sxjmlw/2024qgdxssxjmjslwzs/2024btlw/, accessed September 1, 2026.
+
+
+--- Page 33 ---
+33
+Table 5: Question-by-question comparison with the official example and the relative
+advantages provided by ReasLab.
+Question
+Official example
+ReasLab
+Relative advantage provided by
+ReasLab
+Q1
+Model: binomial test
+and SPRT.
+Data: fixed plan
+(109,16); untruncated
+ASN 54.
+Model: mixture-likelihood
+e-process.
+Data: thresholds 20/10;
+cap 500.
+ReasLab provides anytime-valid
+evidence under composite
+alternatives and an explicit unresolved
+outcome, rather than forcing a binary
+decision at a fixed endpoint.
+Q2
+Model: enumeration of
+inspection and
+disassembly decisions.
+Data: 6 benchmark
+profits.
+Model: recursive-renewal
+enumeration of 16 policies
+per setting.
+Data: profits match exactly
+in 3 of 6 settings.
+ReasLab provides renewal accounting
+that credits recovered components
+through the complete path to one
+qualified delivery, including their
+return to production.
+Q3
+Model: multistage
+inspection, disassembly,
+and return decisions.
+Data: cost/profit
+139.78/60.22.
+Model: recursive
+assembly-tree optimization
+over 27,648 policies.
+Data: cost/profit
+139.778/60.222.
+ReasLab provides the same selected
+policy and cost/profit after rounding,
+while certifying optimality by
+exhaustive enumeration rather than
+heuristic search.
+Q4
+Model: one-sided
+worst-case substitution.
+Data: 90% confidence
+bound.
+Model: Jeffreys-prior Beta
+posterior decision analysis.
+Data: N =50,100,200,500;
+Q3 action probability 0.424.
+ReasLab provides posterior-mean
+decisions, pointwise-optimality
+probabilities, lower-tail profit, and
+EVPI, giving a richer view of policy
+stability than a single worst-case
+bound.
+Advantages and limitations.
+Relative to the official example and the displayed papers,
+ReasLab provides a more auditable end-to-end solution: recursive accounting preserves
+downstream recovery value, exhaustive enumeration verifies the stated policy classes,
+and posterior sensitivity quantifies how conclusions change under uncertainty. The
+main trade-offs are that the Q1 e-process is less familiar and requires explanation, the
+Bayesian Q4 analysis depends on declared sample-size and prior scenarios, and exhaustive
+Q2–Q3 enumeration becomes harder to scale for larger production networks. Within
+the dimensions evaluated here—recursive accounting, policy verification, uncertainty
+quantification, and reproducible evidence—the ReasLab solution is therefore relatively
+stronger, although the displayed papers remain more conventional and sometimes closer
+to the official accounting presentation.11
+B
+Industry-Inspired Modeling Case Studies
+This appendix provides detailed formulations and synthetic proxy experiments for the
+sparse MIMO array and encrypted-traffic case studies. It examines how modeling assump-
+11Displayed papers B159, B195, and B196 are available from the official gallery cited above.
+
+
+--- Page 34 ---
+34
+tions, computational validation, and implementation fidelity shape the conclusions that
+can be supported in each application.
+B.1
+Case Scope and Modeling Dependencies
+The 2 studies address different sources of difficulty in applied modeling. Sparse-array
+design links approximation of a physical response to constrained optimization; encrypted-
+traffic recognition links representation learning to unknown-class rejection, finite-sample
+inference, and implementation requirements. Figure 15 summarizes these dependen-
+cies. The diagram is reconstructed from the modeling studies and does not represent a
+timestamped sequence of agent calls.
+All numerical results in this appendix come from synthetic proxy experiments reported
+for the 2 projects. The MIMO study distinguishes a reduced-model experiment (E1-A)
+from an array-optimization experiment (E1-B); their state, port, and design counts should
+not be conflated. The ECH study distinguishes validation, rejection calibration, and export-
+fidelity checks. These experiments do not establish full-device electromagnetic accuracy,
+performance on operational encrypted traffic, or successful deployment on a target device.
+Figure 15: Task dependencies in the 2 industrial cases. The columns connect the task
+specification to formulation, checks, and conclusions. Arrows show logical dependencies;
+they do not encode execution time or individual role calls.
+B.2
+Sparse MIMO Arrays: Connecting Reduced Models to Feasible Designs
+The mathematical interface is defined as follows. For a parameter configuration ξ, the
+response model uses
+A(ξ)X = B,
+S(ξ)=CSX+DS,
+E(ξ)=CFX.
+(B.1)
+Here X contains the multiport state responses, S is the complex scattering response,
+and E is the complex far field under the chosen excitation and polarization conventions.
+Port order, phase, normalization, and the angular domain must be preserved when the
+
+
+--- Page 35 ---
+35
+Table 6: Experimental settings relevant to the selected case evidence.
+Study
+Experimental unit and scope
+Main comparison
+MIMO E1-A
+Synthetic reduced-model study; re-
+ported small-scale setting has 96 states
+and 6 ports.
+Reduced response accuracy, valid-
+ity checks, and fallback conditions.
+MIMO E1-B
+42 candidate sites; 4 transmit and 4
+receive elements; 360 unique design
+evaluations per run.
+4 scenarios, 3
+search methods, 5 seeds: 60 runs.
+Random search, NSGA-II ignor-
+ing coupling, and coupling-aware
+NSGA-II.
+ECH selection
+118 synthetic validation groups and 5
+fixed seeds.
+Statistical RF, statistical MLP, DS-
+TCN with statistics, and a conven-
+tional CNN.
+ECH rejection
+2 identity-disjoint evaluation folds
+with 60 and 68 unknown groups; 5
+seeds.
+RF labels with RF scores (R), versus
+RF labels with DS-TCN scores (H).
+ECH export
+Candidate implementations compared
+with their designated same-seed refer-
+ence.
+Numerical and discrete decision fi-
+delity before release criteria.
+reduced response is used in array synthesis. The normalized power pattern is a nonlinear
+postprocessing step,
+Gn(θ,ϕ, f )=
+G(θ,ϕ, f )
+max(θ,ϕ)∈ΩG(θ,ϕ, f ),
+GdB
+n =10log10max(Gn,gfloor).
+(B.2)
+Composing magnitudes in place of complex fields can therefore alter interference and the
+apparent satisfaction of beam constraints.
+For model reduction, the study combines domain-decomposed characteristic basis
+functions, a weighted POD construction, and overlapping local frequency models. Its
+weighted inner product includes energy, port, and far-field contributions:
+Q= wEMe
+E2
+ref
++wS eCH
+S WS eCS+wF eCH
+F WΩeCF,
+wE+wS+wF =1.
+(B.3)
+The retained state space requires Q≻0; the output operators in this expression are nondi-
+mensionalized. For a fixed candidate matrix Y, the eigenproblem YHQYui =λiui yields
+vi = Yui/√λi for retained positive eigenvalues. This construction targets the specified
+training inner product; it does not guarantee a uniform bound on unseen far-field errors in
+dB. Local models are checked using parameter-domain coverage, residuals, conditioning,
+and applicable physical properties such as reciprocity and passivity. Queries outside the
+supported conditions require a reference calculation or model enrichment.
+For array optimization, E1-B uses binary site selections and complex excitation weights.
+In the reported configuration, the transmit and receive cardinalities are both 4. The frozen
+predicted constraints require SLL below −9 dB, half-power beamwidth at most 10◦, and
+
+
+--- Page 36 ---
+36
+pointing error at most 5◦. Candidate designs are subsequently reevaluated with the
+synthetic reference. The SLL pairs in Figure 13a refer to 2 distinct representative designs;
+they are not a before-and-after correction of one design.
+Table 7 reports scenario-level summaries across 5 seeds. The coupling-aware search
+has lower reported front migration and false-feasible percentages in the nonzero-coupling
+scenarios. In the strong-coupling scenario, the reported median false-feasible percentage
+changes from 75.0% to 0.0%. A zero median does not mean that every run or every
+candidate is failure-free. The edge-perturbation scenario retains a 28.6% median for the
+coupling-aware method, as visualized in Figure 16a.
+Table 7: E1-B reference-reevaluation summaries reported across 5 seeds. Hypervolume is
+reported in dB · degree. Front-migration values follow the study’s normalization. These
+are scenario summaries, not paired measurements of a single candidate.
+Scenario
+Method
+Reference
+hypervolume
+Median
+migration
+Median
+false-feasible
+Weak coupling
+Ignoring coupling
+1154.094
+0.1054
+16.7%
+Weak coupling
+Coupling-aware
+1184.872
+0.0172
+0.0%
+Strong coupling
+Ignoring coupling
+966.853
+0.3810
+75.0%
+Strong coupling
+Coupling-aware
+1228.947
+0.0358
+0.0%
+Edge perturbation Ignoring coupling
+1011.863
+0.2603
+66.7%
+Edge perturbation Coupling-aware
+1117.267
+0.0764
+28.6%
+Across all E1-B runs, the report retains 785 predicted Pareto candidates, 175 reference-
+feasible candidates, and 45 false-feasible candidates. The 125 anomaly records include
+overlapping categories: 45 false-feasible, 79 large migrations, 15 reference multi-peak
+patterns, and 9 pointing violations. One edge-perturbation run of the method ignoring
+coupling finds no reference-feasible design; its 19 candidates remain in the record. This
+evidence makes reference checking part of the modeling result and places the favorable
+examples within the broader distribution of outcomes.
+B.3
+Encrypted Traffic: Representation, Rejection, and Export
+For its observable inputs, the ECH/VPN study uses packet direction, length, and inter-
+arrival sequences together with 31 prefix-level statistics. Features are computed from
+packets available at the decision time. Availability indicators distinguish a missing mea-
+surement from a true zero, and derived statistics must be recomputed after a permitted
+prefix perturbation. The study separates groups during data splitting and unknown
+identities during rejection cross-fitting; overlapping prefixes should not be treated as
+independent evidence about unknown-class risk.
+Closed-set model selection compares 4 candidates. Table 8 shows the reported mean
+and seed standard deviation for 4 candidates. The selection rule requires DS-TCN to
+outperform the strongest baseline on macro-F1 in at least 4 of 5 seeds, have a positive
+
+
+--- Page 37 ---
+37
+mean difference, preserve worst-class recall within the specified tolerance, and satisfy
+the stated paired comparison condition. DS-TCN wins on macro-F1 in only one seed. Its
+better NLL and calibration therefore motivate a separate rejection experiment rather than
+a change of the primary classifier.
+Table 8: Closed-set results on 118 synthetic validation groups. Entries are mean ± stan-
+dard deviation across 5 seeds, not confidence intervals. Higher macro-F1 and recall are
+preferable; lower NLL and ECE are preferable.
+Model
+Macro-F1
+Worst-class recall
+NLL
+ECE15
+Statistical RF
+0.9139±0.0007
+0.7500±0.0000
+0.4634±0.0340
+0.2330±0.0221
+Statistical MLP
+0.9020±0.0136
+0.6125±0.0685
+0.6930±0.0750
+0.3726±0.0512
+DS-TCN + statistics 0.9017±0.0173
+0.6875±0.0442
+0.2937±0.0307
+0.0674±0.0176
+Conventional CNN
+0.6062±0.0472
+0.2625±0.1355
+1.1379±0.0791
+0.2216±0.0262
+The open-world decision rule adds a rejection threshold to the RF predictions. Let byRF
+g
+be the RF label for group g and rg its known-class score. For a threshold η, the accepted
+label is
+hη(g)=
+(
+byRF
+g ,
+rg ≥η,
+⊥,
+rg <η.
+(B.4)
+For known groups K and unknown groups U, the study uses
+[
+CCR(η)= 1
+|K| ∑
+g∈K
+1{rg ≥η,byRF
+g =yg},
+(B.5)
+d
+FBR(η)= 1
+|U| ∑
+g∈U
+1{rg ≥η}.
+(B.6)
+Thus rejecting a known target counts against CCR, while accepting an unknown group
+contributes to FBR. OSCR is the area under the curve relating correctly accepted known
+groups to unknown acceptance across thresholds.
+Both rejection arms retain RF labels: R uses RF-derived scores and H uses DS-TCN-
+derived scores. Across 5 seeds, H improves mean CCR by 0.0374 but reduces mean
+OSCR by 0.0332. Figure 16b shows the 5 paired differences: only one seed improves both
+quantities. Near-unknown FBR also increases from 12.16% to 15.14%. The reported joint
+selection criteria retain the RF-only backend.
+Finite-sample support for the risk target is assessed as follows. At a fixed threshold,
+with independent Bernoulli unknown groups and zero false acceptances, the one-sided
+95% exact upper bound follows from (1−pU)n =0.05:
+pU =1−0.051/n.
+(B.7)
+For n=60,68,128, the bounds are 4.8703%, 4.3099%, and 2.3132%, respectively. An upper
+bound strictly below 2% requires at least 149 independent zero-error groups. These are
+
+
+--- Page 38 ---
+38
+Figure 16: Evidence beyond the representative examples. (a) Reported median false-
+feasible percentages across 5 runs in each MIMO scenario. Zero denotes a median, not
+the absence of all failures. (b) ECH hybrid-minus-RF differences for 5 fixed seeds. Im-
+provement in one metric does not imply improvement in both. The axes and points show
+reported differences, not newly estimated confidence intervals.
+conditional sample-size calculations, not observed zero-error results. Threshold selection
+on the same data and pooled cross-fitted decisions require their own justification; the
+pointwise formula alone does not certify an adaptively selected threshold.
+Finally, the export checks test whether a compact implementation preserves the chosen
+reference model. Table 9 separates exact reproduction, lossy compression failures, and
+an unrun candidate. Relative to sklearn, the lossless RF’s maximum probability error is
+5.551115×10−17 with no label flips. The zero errors in the first table row instead refer to
+the designated lossless compact baseline. These reference choices should not be conflated.
+Table 9: Worst export differences reported across 5 seeds, relative to the same-seed lossless
+compact baseline. Flip rates are fractions. Q8 was not run after the upstream Q16 criterion
+failed.
+Candidate
+Max probability
+error
+Label
+flips
+Rejection
+flips
+Path
+flips
+Outcome
+Lossless RF
+0
+0
+0
+0
+Pass
+Tree prefix 250
+0.230783
+0.040186
+0.023184
+0
+Fail
+Tree prefix 125
+0.310874
+0.095827
+0.040186
+0
+Fail
+Q16
+0.0279444 0.00309119
+0.00154560
+0.00275889
+Fail
+Q8
+–
+–
+–
+–
+Not run
+Functional equivalence does not establish recognition quality or device readiness.
+The overall study does not meet its release requirements, despite the lossless export’s
+successful numerical check.
+
+
+--- Page 39 ---
+39
+B.4
+What These Cases Establish
+The MIMO case connects the fidelity of a mathematical approximation to the feasibility of
+a proposed design. The ECH case connects feature construction, model selection, rejection
+risk, and implementation fidelity. Both make the assumptions behind a computational
+conclusion explicit. They support application-level analysis of modeling decisions within
+the reported synthetic settings. Attribution of individual decisions to specific agent actions
+requires matching task inputs, generated files, human interventions, and execution records;
+an isolated claim about scheduling additionally requires a suitable system comparison.
+C
+The .metadata Schema
+Every artifact produced by the Coder—a data file or a figure—has a sidecar that follows
+one of the 2 templates below.
+### Metadata for <output_filename>
+- **Description**: <description>
+- **Program**: `<program_name>`
+- **Headers**: `<column_1>, <column_2>, ...`
+- **Predecessors**: <input_file_1>
+-- <input_file_2>
+### Visual Metadata for <figure_filename>
+- **Description**: <description>
+- **Program**: `<program_name>`
+- **Predecessors**: <input_file_1>
+-- <input_file_2>
+- **Autonomous Insights**:
+- <metric_1>: <value_1>
+- <metric_2>: <value_2>
+The sidecar records what an artifact represents, how it was produced, which inputs
+it used, and the information needed to interpret it. It is generated together with the
+corresponding data or figure rather than written afterwards as a separate report. Its name
+is the full artifact name with .metadata appended, and the 2 files are intended to be stored
+and read together. The figure variant additionally contains an Autonomous Insights block.
+The metadata-generation procedure combines task-level descriptions with information
+extracted or computed from the produced artifact and its underlying data. In particular,
+table headers are taken from the generated data, while figure statistics are computed from
+the data used to produce the figure. The writer reads the sidecar before referring to the
+corresponding artifact, and the coordinator checks reported quantitative claims against it
+(§3.3).
+
+
+--- Page 40 ---
+40
+C.1
+Field-by-Field Specification
+The schema uses 5 fields to describe artifact content, provenance, dependencies, and visual
+evidence.
+The Description field states what the artifact shows and its scope. For a table it gives
+the meaning of one record, the reported indicators with their units, and the time or region
+covered. For a figure it gives the objects being compared and the basis of the comparison.
+A label such as “prediction results” is too vague to be useful; it should let a reader who
+has not seen the analysis interpret the file.
+The Program field names the script that produced the artifact. It is recorded automat-
+ically so that the result can be traced and regenerated, and there is no need to inspect
+it.
+For a table, the Headers field lists the columns in the order in which they appear. The
+headers say which indicators are present, and the Description says what they mean.
+The Predecessors field records the inputs that the artifact actually used: the raw data
+behind a processed table, the data behind a model result, or the result tables behind a
+figure. Each entry has a sidecar of its own, so the chain can be followed further upstream.
+Material that was considered but not used is left out.
+For a figure, the Autonomous Insights field reports the few statistics that support what
+the picture shows: how far 2 schemes differ, when a curve peaks, how large and how
+variable a sample is, or whether an optimization result is feasible and optimal. The
+values come from the underlying data but are read back from the rendered image, so
+they describe the figure as drawn. Each value is given with its units and its comparison
+baseline.
+
+
+--- Page 41 ---
+41
+References
+[1] A. AhmadiTeshnizi, W. Gao, and M. Udell. OptiMUS: Scalable optimization modeling with
+(MI)LP solvers and large language models. In Proceedings of the 41st International Conference
+on Machine Learning, volume 235 of Proceedings of Machine Learning Research, pages 685–703.
+PMLR, 2024.
+[2] J. S. Chan, N. Chowdhury, O. Jaffe, J. Aung, D. Sherburn, E. Mays, G. Starace, K. Liu,
+L. Maksin, T. Patwardhan, L. Weng, and A. M ˛adry. MLE-bench: Evaluating machine learning
+agents on machine learning engineering. In The Thirteenth International Conference on Learning
+Representations, 2025.
+[3] DeepSeek-AI. DeepSeek-V4: Towards highly efficient million-token context intelligence.
+arXiv preprint arXiv:2606.19348, 2026.
+[4] S. Garfunkel and M. Montgomery. GAIMME: Guidelines for Assessment and Instruction in
+Mathematical Modeling Education. COMAP and SIAM, second edition, 2019.
+[5] C. He, R. Luo, Y. Bai, S. Hu, Z. Thai, J. Shen, J. Hu, X. Han, Y. Huang, Y. Zhang, J. Liu, L. Qi,
+Z. Liu, and M. Sun. OlympiadBench: A challenging benchmark for promoting AGI with
+olympiad-level bilingual multimodal scientific problems. In Proceedings of the 62nd Annual
+Meeting of the Association for Computational Linguistics (Volume 1: Long Papers), pages 3828–3850,
+Bangkok, Thailand, 2024. Association for Computational Linguistics.
+[6] Y. He, D. Li, G. Li, J. Geng, Z. Huang, C. Ren, Z. Zhang, Y. Liu, S. Zhu, H. Zhang, B. Kong,
+M. Sun, S. Li, C. Li, J. Hu, K. Yuan, Z. Wen, and P. Zhang. ReasFlow: Assisting reasoning-
+centric scientific discovery in applied mathematics via a knowledge-based multi-agent system.
+arXiv preprint arXiv:2607.14178, 2026.
+[7] S. Hong, Y. Lin, B. Liu, B. Liu, B. Wu, C. Zhang, D. Li, J. Chen, J. Zhang, J. Wang, L. Zhang,
+L. Zhang, M. Yang, M. Zhuge, T. Guo, T. Zhou, W. Tao, R. Tang, X. Lu, X. Zheng, X. Liang,
+Y. Fei, Y. Cheng, Y. Ni, Z. Gou, Z. Xu, Y. Luo, and C. Wu. Data Interpreter: An LLM agent
+for data science. In Findings of the Association for Computational Linguistics: ACL 2025, pages
+19796–19821, Vienna, Austria, 2025. Association for Computational Linguistics.
+[8] C. Huang, Z. Tang, S. Hu, R. Jiang, X. Zheng, D. Ge, B. Wang, and Z. Wang. ORLM: A
+customizable framework in training large models for automated optimization modeling.
+Oper. Res., 73(6):2986–3009, 2025.
+[9] X. Huang, Q. Shen, Y. Hu, A. Gao, and B. Wang. LLMs for mathematical modeling: Towards
+bridging the gap between natural and mathematical languages. In Findings of the Association
+for Computational Linguistics: NAACL 2025, pages 2678–2710. Association for Computational
+Linguistics, 2025.
+[10] J. Jia, H. Chen, R. Sun, Y. Song, H. Wang, J. Bu, and L. Wu. Sci-Mind: Cognitively-inspired
+adversarial debate for autonomous mathematical modeling. arXiv preprint arXiv:2603.27584,
+2026.
+[11] C. E. Jimenez, J. Yang, A. Wettig, S. Yao, K. Pei, O. Press, and K. R. Narasimhan. SWE-bench:
+Can language models resolve real-world GitHub issues? In The Twelfth International Conference
+on Learning Representations, 2024.
+[12] A. Lewkowycz, A. Andreassen, D. Dohan, E. Dyer, H. Michalewski, V. Ramasesh, A. Slone,
+C. Anil, I. Schlag, T. Gutman-Solo, Y. Wu, B. Neyshabur, G. Gur-Ari, and V. Misra. Solving
+quantitative reasoning problems with language models. In Advances in Neural Information
+Processing Systems, volume 35, pages 3843–3857, 2022.
+[13] F. Liu, Z. Yang, C. Liu, T. Song, X. Gao, and H. Liu. MM-Agent: LLM as agents for real-
+world mathematical modeling problem. In Advances in Neural Information Processing Systems,
+
+
+--- Page 42 ---
+42
+volume 38, pages 23677–23730, 2025.
+[14] X. Liu, H. Yu, H. Zhang, Y. Xu, X. Lei, H. Lai, Y. Gu, H. Ding, K. Men, K. Yang, S. Zhang,
+X. Deng, A. Zeng, Z. Du, C. Zhang, S. Shen, T. Zhang, Y. Su, H. Sun, M. Huang, Y. Dong, and
+J. Tang. AgentBench: Evaluating LLMs as agents. In The Twelfth International Conference on
+Learning Representations, 2024.
+[15] C. Lu, C. Lu, R. T. Lange, J. Foerster, J. Clune, and D. Ha. The AI scientist: Towards fully
+automated open-ended scientific discovery. arXiv preprint arXiv:2408.06292, 2024.
+[16] P. Lu, H. Bansal, T. Xia, J. Liu, C. Li, H. Hajishirzi, H. Cheng, K.-W. Chang, M. Galley,
+and J. Gao. MathVista: Evaluating mathematical reasoning of foundation models in visual
+contexts. In The Twelfth International Conference on Learning Representations, 2024.
+[17] OpenAI. GPT-6 Astra system card. System card, 2026.
+[18] OpenAI. Introducing GPT-5.6 and GPT-5.6 Instant. Technical announcement, 2026. https:
+//openai.com/index/introducing-gpt-5-6/.
+[19] C. Qian, H. Du, H. Wang, X. Chen, Y. Zhang, A. Sil, C. Zhai, K. McKeown, and H. Ji.
+ModelingAgent: Bridging LLMs and mathematical modeling for real-world challenges.
+In Findings of the Association for Computational Linguistics: EMNLP 2025, pages 1599–1633.
+Association for Computational Linguistics, 2025.
+[20] R. Ramamonjison, T. T. Yu, R. Li, H. Li, G. Carenini, B. Ghaddar, S. He, M. Mostajabdaveh,
+A. Banitalebi-Dehkordi, Z. Zhou, and Y. Zhang. NL4Opt competition: Formulating optimiza-
+tion problems based on their natural language descriptions. In Proceedings of the NeurIPS
+2022 Competitions Track, volume 220 of Proceedings of Machine Learning Research, pages 189–203.
+PMLR, 2023.
+[21] T. Schick, J. Dwivedi-Yu, R. Dessì, R. Raileanu, M. Lomeli, E. Hambro, L. Zettlemoyer,
+N. Cancedda, and T. Scialom. Toolformer: Language models can teach themselves to use
+tools. In Advances in Neural Information Processing Systems, volume 36, pages 68539–68551,
+2023.
+[22] Z. Shao, P. Wang, Q. Zhu, R. Xu, J. Song, X. Bi, H. Zhang, M. Zhang, Y. K. Li, Y. Wu, and
+D. Guo. DeepSeekMath: Pushing the limits of mathematical reasoning in open language
+models. arXiv preprint arXiv:2402.03300, 2024.
+[23] N. Shinn, F. Cassano, A. Gopinath, K. Narasimhan, and S. Yao. Reflexion: Language agents
+with verbal reinforcement learning. In Advances in Neural Information Processing Systems,
+volume 36, pages 8634–8652, 2023.
+[24] L. Wang, W. Xu, Y. Lan, Z. Hu, Y. Lan, R. K.-W. Lee, and E.-P. Lim. Plan-and-solve prompting:
+Improving zero-shot chain-of-thought reasoning by large language models. In Proceedings of
+the 61st Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers),
+pages 2609–2634. Association for Computational Linguistics, 2023.
+[25] J. Wei, X. Wang, D. Schuurmans, M. Bosma, B. Ichter, F. Xia, E. H. Chi, Q. V. Le, and D. Zhou.
+Chain-of-thought prompting elicits reasoning in large language models. In Advances in Neural
+Information Processing Systems, volume 35, pages 24824–24837, 2022.
+[26] T. Xie, D. Zhang, J. Chen, X. Li, S. Zhao, R. Cao, T. J. Hua, Z. Cheng, D. Shin, F. Lei, Y. Liu, Y. Xu,
+S. Zhou, S. Savarese, C. Xiong, V. Zhong, and T. Yu. OSWorld: Benchmarking multimodal
+agents for open-ended tasks in real computer environments. In Advances in Neural Information
+Processing Systems, volume 37, pages 52040–52094, 2024.
+[27] J. Yang, C. E. Jimenez, A. Wettig, K. Lieret, S. Yao, K. R. Narasimhan, and O. Press. SWE-agent:
+Agent-computer interfaces enable automated software engineering. In Advances in Neural
+Information Processing Systems, volume 37, pages 50528–50652, 2024.
+[28] S. Yao, J. Zhao, D. Yu, N. Du, I. Shafran, K. R. Narasimhan, and Y. Cao. ReAct: Synergizing
+
+
+--- Page 43 ---
+43
+reasoning and acting in language models. In The Eleventh International Conference on Learning
+Representations, 2023.
+[29] L. Yu, W. Jiang, H. Shi, J. Yu, Z. Liu, Y. Zhang, J. T. Kwok, Z. Li, A. Weller, and W. Liu.
+MetaMath: Bootstrap your own mathematical questions for large language models. In The
+Twelfth International Conference on Learning Representations, 2024.
+[30] B. Zhang, P. Luo, G. Yang, B.-H. Soong, and C. Yuen. OR-LLM-Agent: Automating modeling
+and solving of operations research optimization problems with reasoning LLM. arXiv preprint
+arXiv:2503.10009, 2025.
+[31] S. Zhou, F. F. Xu, H. Zhu, X. Zhou, R. Lo, A. Sridhar, X. Cheng, Y. Bisk, D. Fried, U. Alon, and
+G. Neubig. WebArena: A realistic web environment for building autonomous agents. In The
+Twelfth International Conference on Learning Representations, 2024.
+[32] X. Zhou, X. Wang, Y. He, R. Zou, Y. Wu, Y. Cheng, Y. Xie, W. Liu, H. Zhao, Y. Xu, J. Gu, and
+J. Zhao. EngiBench: A benchmark for evaluating large language models on engineering
+problem solving. In Findings of the Association for Computational Linguistics: ACL 2026, pages
+36308–36334. Association for Computational Linguistics, 2026.
+[33] D. Zhu, R. Meng, Y. Song, X. Wei, S. Li, T. Pfister, and J. Yoon. PaperBanana: Automating
+academic illustration for AI scientists. arXiv preprint arXiv:2601.23265, 2026.
