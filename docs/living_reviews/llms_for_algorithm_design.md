@@ -1,10 +1,61 @@
 # Living Review: LLMs for Algorithm Design
 
-**Last Updated:** 2026-12-02
+**Last Updated:** 2026-12-04
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-04 (6 papers)
+
+### [Is Evolution Worth Its Tokens? A Token-Fair Study of LLM Program Search](https://arxiv.org/abs/2611.40326)
+
+**2026-11-30** | Rutgers University, UC San Diego, Carnegie Mellon University, Independent Researcher | M=7 P=8 I=7 **MUST-READ** *discuss*
+
+*Method:* FlashEvolve: short restartable refinement attempts (<=2 programs per prompt, no archive) with rule-based patience stopping, restarts with different algorithm, and periodic LLM-written notes, all under a single per-problem token ledger | *LLM role:* heuristic_generator
+
+> The paper introduces FlashEvolve, a lightweight refinement-only LLM program search that keeps prompts to at most two programs and charges every model call to a single per-problem token ledger; it compares against best-of-N and archive-based ShinkaEvolve/OpenEvolve ports on ALE-Bench, CO-Bench, and held-out AtCoder contests. Pre-registered runs with Claude Sonnet 4.6 show FlashEvolve and independent refinement outscore the ShinkaEvolve port by roughly 140-158 points and best-of-N by roughly 116-133 on ALE-Bench at 600k tokens, with caveats about baseline porting and statistical separation. The key takeaway is that archive prompts raise the token price per tested program and gain less per program; under a fixed budget, short restartable refinement on public feedback dominates elaborate evolutionary memory. This matters for LLM evolutionary search because token-fair accounting should become standard when evaluating sample-efficient search algorithms.
+
+### [BRAPO: Alternating Belief Refinement and Program Optimization for Sample-Efficient LLM-Guided Program Search](https://arxiv.org/abs/2611.39790)
+
+**2026-11-29** | South China University of Technology, University of Science and Technology of China, Squirrel AI | M=8 P=8 I=8 **MUST-READ** *discuss*
+
+*Method:* Alternating belief refinement and program optimization: LLM researcher agents state competing predictive hypotheses (plus a reserve for unstated hypotheses), freeze forecasts, run cheap pilot experiments selected by informativeness/utility/coverage, reweight hypotheses via Bayes' rule, revise hypotheses, then write candidates and formally evaluate the one maximizing expected improvement (Eq. 4) | *LLM role:* heuristic_generator
+
+> BRAPO frames budget-constrained LLM program search as alternating between refining predictive hypotheses about why programs perform well and optimizing programs. Each round, LLM agents state competing hypotheses and freeze forecasts, cheap pilot experiments selected by informativeness/utility/coverage reweight hypotheses via Bayes' rule, and the refined beliefs then choose one candidate for expensive formal evaluation. Across ALE routing, MaxSAT, MuJoCo, and enwik8, BRAPO reports higher best scores within 10 formal evaluations than ShinkaEvolve, AdaEvolve, and a no-refinement ablation, with a +0.65 bit log-score forecast improvement. The evidence is limited, but the core idea—treating LLM search's untested beliefs as falsifiable forecasts and using cheap pilots to refine them—is a concrete, transferable mechanism for sample-efficient LLM evolutionary search.
+
+### [Tree Sampling for Reinforcement Learning in Automated Algorithm Design with LLMs](https://arxiv.org/abs/2611.39893)
+
+**2026-11-29** | City University of Hong Kong, Hong Kong Yuwin Technology, Contemporary Amperex Technology | M=7 P=8 I=7 *discuss*
+
+*Method:* Algorithm Tree Policy Optimization (ATPO): tree-structured rollout (NI ideas x NC codes) with two-level GRPO advantage estimation (idea-level via top-K softmax aggregation, code-level) and PPO-clipped policy update with LoRA | *LLM role:* heuristic_generator
+
+> Zhang et al. introduce Algorithm Tree Policy Optimization (ATPO), which integrates tree-structured rollout sampling into LLM-based automated algorithm design by sampling multiple ideas per prompt and multiple implementations per idea, then using two-level GRPO advantages for idea and code segments. Results on ASP, OBP, and TSP show improved search performance in most settings, e.g., TSP gap drops from 11.31 to 7.90 for FunSearch with Qwen2.5-7B, though wins over GRPO are not uniform and significance tests are absent. The key transferable idea is to estimate idea-level potential via top-K softmax aggregation over multiple code implementations, enabling more stable intermediate credit assignment than outcome-only supervision. This is relevant to RL-infused evolutionary search because it provides a concrete mechanism for better training signal at the idea/plan level, an area central to improving sample efficiency and policy-guided evolution.
+
+### [Self-Modification Without Self-Improvement? Self-Applying Improvers under Matched Budgets in LLM-Driven Algorithm Design](https://arxiv.org/abs/2612.04773)
+
+**2026-12-03** | Independent Researcher | M=7 P=7 I=6 *discuss*
+
+*Method:* Paired-block comparison of self-applying improver (R: I_{g+1}=I_g.improve(I_g)) vs stateful fixed driver (F: I_{g+1}=I_0.improve(I_g)) under identical host-enforced nested resource caps, with sealed-instance endpoint evaluation and two one-sided equivalence tests (delta=0.05) | *LLM role:* code_writer
+
+> Zhao and Ou compare self-applying improvers against a stateful fixed driver under identical nested resource caps on six IOHprofiler PBO problems, finding equivalence (R−F within ±0.05) and, with a weaker seed, a disadvantage for self-application. Results are backed by 30–36 paired blocks, pre-specified equivalence margins, sealed endpoints, and independent recomputation. The key insight is that self-modification changed code and request patterns without increasing completed evaluations or endpoint utility, and exploratory selection-noise analyses suggest apparent gains are largely noise. This matters for LLM evolutionary search because it provides a rigorous matched-budget protocol and cautions that recursive self-improvement claims need fixed-driver controls.
+
+### [SpikeRSI: Recursive Self-Improvement for Spiking Neural Network Design](https://arxiv.org/abs/2612.05516)
+
+**2026-12-03** | National University of Singapore | M=7 P=4 I=7 *discuss*
+
+*Method:* LLM agent (Codex CLI) performing sighted search over complete SNN model programs with spike-level reasoning, Pareto-front parent selection, falsifiable hypotheses, screening runs, and recursive self-improvement of the search procedure | *LLM role:* research_agent
+
+> SpikeRSI uses an LLM agent to recursively improve both complete spiking neural network programs and the search procedure that generates them, with spike-level diagnostics, falsifiable hypotheses, screening runs, and Pareto selection. It reports strong results: under hard SynOps constraints it improves initial SNN accuracy by 6.5–19.7 points across four datasets and under soft constraints reduces SynOps to 6–13% of the initial model, outperforming EoH, FunSearch, and OpenArchEvo. The key transferable insight is treating the search procedure itself as a mutable artifact that is refined when screening runs misrank candidates or design rules fail, which could be adapted to LLM evolutionary search for algorithm design. Although the domain is spiking neural networks, the procedure-level recursive self-improvement and budget allocation offer concrete ideas for sample-efficient search. Code is not released, but the empirical evidence is solid.
+
+### [Discovering Practical Algorithms for Least Squares using Language Models](https://arxiv.org/abs/2611.40024)
+
+**2026-11-29** | Sakana AI, Yale University | M=6 P=6 I=6 *discuss*
+
+*Method:* LLM-guided evolutionary program search (ShinkaEvolve) over Python least-squares solver code, scored by log geometric-mean runtime speedup relative to seed with soft feasibility penalty | *LLM role:* evolutionary_search
+
+> This paper applies LLM-guided evolutionary code search to discover task-specific least-squares solvers, reporting 1.4–2× runtime reductions versus tuned randomized preconditioning baselines on synthetic ill-conditioned problems and up to 2× on SUSY kernel regression with 1M rows. The results are backed by co-timed median measurements and multiple independent runs. The key transferable insight is the evaluation objective: score candidates by log-geometric-mean runtime ratio against a co-timed seed solver, with a soft feasibility penalty instead of hard rejection. This makes noisy runtime optimization more robust and could be adopted in other LLM-driven algorithm search domains. The work matters primarily as an application benchmark, not as a fundamental advance in evolutionary search.
+
 
 #### 2026-12-02 (5 papers)
 

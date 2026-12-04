@@ -1,10 +1,29 @@
 # Living Review: OR for Generative AI
 
-**Last Updated:** 2026-12-02
+**Last Updated:** 2026-12-04
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-04 (2 papers)
+
+### [Trading Delay for Discounts: Joint Contract and Energy Management for AI Data Centers](https://arxiv.org/abs/2612.02729)
+
+**2026-12-01** | University of Houston, Pennsylvania State University, Prairie View A&M University, China University of Petroleum (East China) | M=6 P=7 I=5 
+
+*Method:* Contract-theory menu design (IR/IC/monotonicity) with analytical discount elimination, cumulative scheduling reformulation, compact MILP solved via Benders decomposition (master: discrete deferral menu; subproblem: LP scheduling with dual-derived cuts) | *LLM role:* none
+
+> Zhan et al. jointly optimize deferral-discount contracts and energy-aware LLM workload scheduling as a MILP, solved with Benders decomposition after analytical discount elimination and cumulative scheduling reformulation. Experiments using BurstGPT and CAISO data report 4.49–28.63% hourly profit gains over flat 50%/24h batch discounts and 0.245 s solution time for the largest instance, though gains shrink on low-burst and long-horizon settings. The key transferable idea is the cumulative formulation that reduces scheduling variables from O(IS^2) to O(IS) while preserving constructive schedule recovery and enabling exact decomposition. This is solid incremental work in OR for AI infrastructure, relevant to LLM inference scheduling but limited by deterministic forecasts and no latency/queueing model.
+
+### [Checkpoint-Aware Coordination of LLM Training Loads for Power Grid Flexibility](https://arxiv.org/abs/2611.36850)
+
+**2026-11-27** | Arizona State University | M=7 P=6 I=5 
+
+*Method:* Dantzig-Wolfe column generation with exact shortest-path pricing over acyclic checkpoint-aware job trajectory graphs, plus dive-and-price integer recovery and restricted MILP | *LLM role:* none
+
+> This paper develops a column-generation method that jointly schedules LLM training checkpoint writes, GPU release/recovery, and power grid dispatch under DCOPF constraints. On 73-bus and 118-bus systems it finds feasible schedules where fixed-cadence baselines fail redispatch, retains over 90% of optimal savings with a simplified first-write rule across 40 realized cases, and scales to 300 jobs with <0.15% gaps while an arc-flow MILP hits memory limits. Results are supported by valid dual bounds and extensive comparisons. The key transferable idea is the acyclic job-trajectory graph separating executed from saved progress, enabling exact shortest-path pricing and valid lower bounds for preemptive scheduling with costly recovery. This is relevant to OR-for-AI infrastructure scheduling and column-generation practice, but it is domain-specific and not a priority for LLM evolutionary search.
+
 
 #### 2026-12-02 (2 papers)
 
