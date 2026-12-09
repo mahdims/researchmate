@@ -1,0 +1,1479 @@
+--- Page 1 ---
+Throughput optimal batching of tokens for LLM Inference
+Moonmoon Mohanty*1, Arpan Mukhopadhyay2, UmaMaheswari Devi3, Pratibha Moogi3,
+Preetam Patil1, and Parimal Parag1
+1Department of Electrical and Communication Engineering„ Indian Institute of Science, Bengaluru, India
+2University of Warwick, United Kingdom
+3IBM Research, Bengaluru, India
+Abstract
+Efficient large language model (LLM) inference is crucial to meeting the growing demand for
+generative AI applications. LLM inference typically consists of two types of computations: prefill,
+which is compute-intensive, and decode, which is memory-intensive. The schedulers typically batch
+decodes from several prompts to improve GPU utilization. Earlier, they interleaved prefill and decode
+phases, which introduced decode stalls and switching-delay overheads. Recent works have proposed
+simultaneous prefill and decode, which eliminate decode stalls and switching overheads, thereby
+improving system throughput. However, determining the appropriate batch composition remains
+challenging since a GPU batch’s execution time depends on the prefill-decode split. Existing LLM
+inference engines heuristically compute the prefill-decode split subject to resource constraints. In
+this article, we propose a measurement-driven analytical framework that predicts the optimal prefill-
+decode split, thereby maximizing system throughput while minimizing resource waste. We formulate
+a linear program whose solution guides the construction of our batch-composition-aware scheduling
+policy. In experiments, we observe up to a 50% gain in throughput over the baseline scheduling
+policy.
+Keywords: Optimization, scheduling algorithm, LLM inference
+1
+Introduction
+Transformer-based Large language models (LLMs) have demonstrated remarkable capabilities across di-
+verse tasks, such as question answering, code generation, summarization, and logical inference. However,
+the efficiency of their inference pipeline remains a critical bottleneck, particularly in latency-sensitive
+and large-scale deployment settings. A typical inference process in LLMs can be decomposed into two
+distinct stages: prefill and decode [1]. The prefill stage involves processing the input context, while
+the decode stage iteratively generates tokens conditioned on prior tokens. During prefill, the incoming
+prompt is tokenized. Tokenized prompts undergo sequential block computations, where each block
+computation consists of attention through the generation of key-value pairs followed by multi-layer
+perceptron. Key-value (KV) pairs of input tokens are cached in the GPU memory for efficiency. Prefill
+phase is highly parallelizable, resulting in high GPU utilization even with a single prompt. On the other
+hand, during the decode phase, tokens are generated sequentially, one per iteration. Each generated
+token is appended to the previously generated tokens, to subsequently generate the next token until an
+end-of-sequence notification.
+Since the decode phase processes a single token per prompt, the GPU utilization can be very low.
+However, multiple input prompts can be batched and decoded concurrently. Across inference servers
+*Corresponding author: moonmoonm@iisc.ac.in
+1
+arXiv:2612.08824v1  [cs.LG]  5 Dec 2026
+
+
+--- Page 2 ---
+such as TGIS [2], vLLM [3], and ORCA [4], dynamic continuous batching or iteration-level batching is
+commonly used to improve responsiveness and GPU utilization. In this batching technique, new requests
+are continually admitted at decode iteration boundaries, without waiting for all requests in the ongoing
+decode batch to complete. To facilitate accommodating higher number of requests, techniques such
+as PagedAttention [3] incrementally allocate KV blocks for memory space efficiency and flexibility.
+Subsequent works such as vAttention [5] explore alternative virtual-memory-based approaches.
+One drawback of such a continuous batching approach, though, is that decoding must be stalled to
+prefill requests admitted midway, which can adversely affect inter-token latency and the end-to-end
+response time of ongoing requests. Such generational stalls, which delay token generation, can occur
+whenever a request leaves a batch, leading to frequent latency spikes, especially with longer prompts.
+Many service techniques have been proposed and implemented to reshape the interaction between
+these phases to improve utilization, latency, and throughput. Examples include chunked-prefill with
+decode-maximal batching (SARATHI) [6]; disaggregation of prefill and decode onto separate resources
+(Splitwise) [7] and DistServe [8]; QoS-aware dynamic chunking and scheduling (QoServe) [9]; and
+a vertical re-partitioning of scheduling from tokens to transformer layer groups (layered prefill) [10].
+Each of these systems demonstrates concrete and distinct operational capabilities: SARATHI uses
+chunked prefills and decode-maximal batching to enable prefills to “piggyback” on decode, demonstrating
+significant improvements in decode throughput across a variety of models and eliminating generational
+stalls. QoServe enables scheduling heterogeneous workloads with varying latency requirements on shared
+infrastructure. It achieves the goal through dynamic chunking and hybrid prioritization.
+DistServe and Splitwise propose an orthogonal approach to improving time-to-first-token (TTFT)
+and time-per-output-token (TPOT) metrics by disaggregating prefill and decode computations across
+different accelerators. More recently, the layered-prefill paradigm reframes stall-free scheduling along the
+layer dimension rather than the token dimension, specifically for use with MoE models [11]. Within the
+broad categories of inference pipelining and computation strategies described above, further differences
+are possible along the dimensions of memory management, request scheduling, kernel optimization
+(specifically, attention kernels), and model parallelization [12].
+The systems described above have significantly improved resource utilization and performance in LLM
+inference deployments, but the theoretical modeling and analyses needed to operate close to optimality are
+not yet mature. Some recent work is directed towards closing this gap. [13] derives a detailed GPU-aware
+execution model using microarchitectural characteristics, including GeMM/GeMV behavior and tiling
+efficiency, to design a throughput-optimal scheduler. [14] establishes throughput-optimality results for a
+broad class of work-conserving inference schedulers. Other recent work studies stability under memory
+and admission-control constraints. Ao et al. [15] formulate inference as a multi-stage online scheduling
+problem with endogenous memory growth, linear iteration times, and KV-cache constraints. They develop
+a fluid approximation characterizing both the fluid stability region and the memory requirement. The
+authors of [16] develop a queueing theory based framework, incorporating computation and memory
+constraints, to explicitly derive stability conditions. Lin et al. [17] develop a model that captures the
+contention between prefill and decode. They formulate scheduling as a stochastic control problem, derive
+fluid approximations, and establish asymptotic optimality for large heterogeneous GPU clusters.
+In this work, our focus is on determining a throughput-optimal scheduling policy for chunked prefilling
+on servers with colocated prefill and decode. We do this by first characterizing the maximum arrival rate
+that can be supported while maintaining system stability. We model the inference serving system and
+use it to devise a scheduling policy and show that it achieves the specified maximum arrival rate, thereby
+establishing its optimality.
+The key difference between our work and the closest related work lies in the batch execution-time
+model. [13] requires detailed knowledge of the GPU microarchitecture, whereas [14] models the execution
+time as a function of the total token count, independent of the split between profile and decode. Unlike [14],
+our policy does not impose a restriction on fully utilizing the available capacity or be work-conserving.
+Thus, our results and those of Dai et al. are for different regimes. Under their prefill-decode-split
+2
+
+
+--- Page 3 ---
+agnostic model, filling up to the capacity is throughput optimal, whereas under our split-aware model, in
+which a hybrid batch is more expensive than a pure-prefill or pure-decode batch, optimality is contingent
+on how the batch is split between prefill and decode, and the assignment need not be work-conserving.
+1.1
+Contributions
+This article frames the resource allocation problem as a linear program. The main contributions are as
+follows.
+(a) We develop a system model for LLM inference serving on a single GPU, with support for chunked
+prefill, as described in Section 2. The time to process each batch depends on its composition.
+(b) Using our model, we formulate a linear program (LP) whose optimal value provides an upper bound
+on the maximum supportable prompt arrival rate. Using the optimal LP solution, we construct a
+stationary randomized scheduling policy which selects batch compositions according to a probability
+distribution derived from the optimal action frequencies.
+(c) We analytically establish that the proposed policy stabilizes the system for all arrival rates within the
+characterized stability region.
+(d) We obtain the required parameters for our analytical model through systematic benchmarking.
+(e) Finally, we implement our proposed scheduling policy and run experiments on the vLLM inference
+server using an NVIDIA A100 GPU. We observe a gain of up to 50% over the baseline scheduler
+across the workloads and models we evaluated.
+2
+System model
+In this section, we describe the inference system that we model in this article. Figure 1 depicts the block
+diagram of a vLLM inference engine core. An incoming request or input prompt is tokenized, appended to
+the waiting queue, and processed on a first-come, first-served basis when sufficient resources are available.
+The running queue holds the prompts that have completed prefill and are either waiting for or undergoing
+decode. The KV cache manager allocates GPU memory to store key-value pairs, organized into cache
+pages (PagedAttention). The model executor launches kernels on the GPU for various computations,
+such as multi-layer perceptron and attention.
+For inference engines that support mixing prefill and decode tokens in a batch (e.g., vLLM V1), the
+scheduler constructs a hybrid batch comprising prefill and decode tokens. The maximum number of
+tokens per batch is limited by the token budget. We track the following parameters of the inference
+system: the computation time of a hybrid batch comprising a specified number of prefill and decode
+tokens; the workload characteristics, such as mean input and output token lengths; and the waiting and
+running queue lengths.
+Input
+prompt
+Tokenization
+VLLM engine core
+De-tokenization
+Output
+prompt
+Model executor
+Scheduler
+Waiting Queue
+Running Queue
+KV Cache Manager
+Figure 1: LLM inference engine
+We define a GPU iteration as the time required to process a batch comprising prefill and decode. The
+default scheduler in the vLLM inference engine prioritizes decode tokens and allocates the remaining
+capacity to prefill. In contrast, our proposed scheduler explicitly selects the prefill and decode token
+allocation for each GPU iteration by observing the workload characteristics and the execution time
+3
+
+
+--- Page 4 ---
+associated with the selected batch composition.
+Notation: We denote the set of first N positive integers as [N], the set of non negative integers as Z+,
+the set of positive integers as N, the set of reals as R, the minimum of two numbers a, b ∈R as a ∧b. For
+two vectors x, y ∈Rd, if xi ⩽yi for each coordinate i ∈[d], then we write x ⩽y.
+3
+Mathematical model
+In this section, we mathematically model the system described in the previous section. We assume a
+time-slotted system, where one time slot corresponds to a single batch compute time, which we refer to
+as one GPU iteration time.
+3.1
+Prompts
+We consider a Poisson arrival of prompts to the inference server with homogeneous rate λ. Let ξk ∈Z+
+be the number of prompts that arrive in each GPU iteration k ∈N of duration Tk, and hence E[ξk | Tk] =
+λTk. Since each GPU iteration may be of variable length, the mean number of arrivals in each GPU
+iteration depends on its duration.
+Further, each prompt arrives with a different number of input tokens. The number of output tokens
+required per prompt is also variable and a priori unknown. We denote the number of input and output
+tokens for each prompt n by In and Jn, respectively. We model the sequences I ≜(In : n ∈N)
+and J ≜(Jn : n ∈N) to be independent and i.i.d. random sequences with means 1/αI and 1/αJ,
+respectively.
+3.2
+Prefill and decode
+Each arriving prompt waits in a queue for its input tokens to be processed, a process referred to as prefill.
+We refer to the queue of unprocessed prompts as the waiting queue. Once the input tokens are processed,
+they are placed in the KV cache, and these prompts are said to be prefilled. All the prefilled prompts are
+queued in the running queue. The prompts that complete prefill are removed from the waiting queue and
+moved to the running queue, where they wait until decode completion. Please see Figure 2 that illustrates
+the waiting and running queue.
+Each prefilled prompt is processed sequentially to generate an output token, which is subsequently
+appended to the previous tokens corresponding to this prompt in the KV cache. This processing is called
+decode, and a batch of tokens corresponding to multiple prefilled prompts is decoded in parallel to utilize
+the available compute. A prefilled prompt leaves the running queue after generating the required number
+of output tokens. We refer to this event as decode completion.
+We sample the time at the end of each GPU iteration k. At this time, we denote the set of prompts
+in the system by Uk. Further, the number of remaining unprocessed input tokens and the number
+of remaining output tokens for each prompt n ∈Uk at iteration k are denoted by Wk,n and Rk,n,
+respectively. We denote the state of the system at the end of each GPU iteration k by the tuple (Wk, Rk),
+where Wk ≜(Wk,n : n ∈Uk) and Rk ≜(Rk,n : n ∈Uk). The prompts in the waiting queue are
+waiting for prefill completion and have unprocessed input tokens, and this set of prompts is denoted
+by Xk ≜{n ∈Uk : Wk,n > 0}. Since decode can not start for prompts without prefill completion, the
+remaining output tokens are Rk,n = Jn for each prompt n ∈Xk in the waiting queue. The prompts in
+the running queue are waiting for decode and have prefilled tokens, and this set of prompts is denoted by
+Yk ≜{n ∈Uk : Wk,n = 0}. We note that Xk and Yk partition the set of all prompts Uk in the system,
+and we denote the number of prompts in the running and the waiting queue by Xk ≜|Xk| and Yk ≜|Yk|,
+respectively. We note that the number of input tokens In is observable when a prompt n arrives; however,
+the number of output tokens Jn needed for this prompt is known only at the time of its decode completion.
+4
+
+
+--- Page 5 ---
+Thus, we note that the sequence Rk is not observable a priori since the number of output tokens is not
+known until decode completion. However, we do know the number of output tokens that have been
+generated so far and whether the decode is completed or not, for any prompt n ∈Uk,
+Unprocessed
+prompts Xk
+Prefill
+∥Pk∥1
+Prefilled
+prompts Yk
+Decode
+Dk
+Arrival ξk
+Zk
+Figure 2: System model
+3.3
+Memory constraints
+TThe GPU stores the key-value pairs extracted during processing of the prompt’s input tokens and, for
+each subsequent output token generated during decode, stores them in the KV cache. We assume that
+each prompt is allocated memory equal to the maximum context length, which constrains the total number
+of prefilled prompts that can be stored in the KV cache at each GPU iteration k, denoted by M. In the real
+system, M corresponds to the maximum number of concurrent prefilled prompts it can support. Since Yk
+is the number of prefilled prompts in iteration k, we have Yk ⩽M at all iterations k.
+3.4
+Computation constraints
+There are finitely many cores in each GPU, and each core can allow only a certain amount of hyper-
+threading. This constraint limits the maximum number of tokens that can be computed in parallel in one
+GPU iteration, and hence the total number of output and prefill tokens that can be generated in each GPU
+iteration k. We denote this computation limit by C, which corresponds to the token budget in a real LLM
+inference serving system. We assume C ⩽M, and apply this constraint in our work.
+3.5
+Decision variables and iteration time
+At the beginning of each GPU iteration, one needs to decide how to utilize the available compute
+budget of C. In particular, the scheduler needs to decide at each iteration k, the number of input tokens
+Pk,n ⩽Wk−1,n to prefill from each unprocessed prompt n ∈Xk−1 in the waiting queue, and the
+decode batch Dk ⊆Yk−1 at the running queue from which one output token is generated for each
+prompt. Defining the number of scheduled prefill tokens ∥Pk∥1 ≜P
+n∈Xk−1 Pk,n and the number of
+scheduled decode tokens Dk ≜|Dk|, where the total number of tokens scheduled to be computed is
+∥Pk∥1 + Dk ⩽C in each iteration k. In addition, we observe that we cannot do any more prefill if the
+running queue is full, i.e., ∥Pk∥1 = 0 if Yk−1 = M. A prompt n ∈Xk−1 is said to complete prefill
+in an iteration k, when all its residual input tokens Wk−1,n have been scheduled and processed, i.e.
+Pk,n = Wk−1,n. Similarly, a prompt n ∈Yk−1 is said to complete decode in an iteration k, when it has a
+unit residual output token Rk−1,n = 1 and it is included in the decode batch Dk. In each GPU iteration k,
+one can send a batch of ∥Pk∥1 prefill and Dk decode tokens for compute. The duration of the k-th GPU
+iteration is modeled as
+Tk = T(∥Pk∥1 , Dk).
+(1)
+The specific form of T(∥Pk∥1 , Dk) which we obtain from profiling will be discussed in Section 6.
+Definition 1. We denote the set of feasible actions for each state (w, r) as B(w, r) which is a collection
+of tuple (u, v), where u is a sequence of non-negative numbers and v is a subset of {n : wn = 0}, such
+that
+u ⩽w,
+v ⊆{n : wn = 0} ,
+∥u∥1 + |v| ⩽C.
+There is an additional constraint on (u, v) that ∥u∥1 = 0 if sequence w has M zero terms.
+5
+
+
+--- Page 6 ---
+Definition 2. A stationary scheduling policy π is a map (w, r) 7→B(w, r) that maps the system state
+(w, r) to a feasible action.
+3.6
+Process history
+In a fixed iteration k, we define the number of prefill completions and the number of decode completions
+as ζk and Zk respectively. From the definition of random variables ξk, ζk, Zk, we can write the number
+of arrivals to the waiting queue, the number of arrivals to the running queue, and the number of decode
+completions, all cumulative until end of iteration k, as
+Nξ
+k =
+k
+X
+i=1
+ξi,
+Nζ
+k =
+k
+X
+i=1
+ζi,
+NZ
+k =
+k
+X
+i=1
+Zi.
+The number of input and output tokens arriving to the system until the end of iteration k, are respectively
+denoted as
+NI
+k ≜
+Nξ
+k
+X
+n=1
+In,
+NJ
+k ≜
+Nξ
+k
+X
+n=1
+Jn.
+(2)
+Definition 3. We define the history of the process until iteration k, in terms of the arrival sequence ξ,
+input and output token lengths for each arriving prompt, and the stationary scheduling policy π, as
+Fπ
+k ≜σ(W0, R0, (ξi : i ∈[k]), (In, Jn : n ∈[Nξ
+k])).
+(3)
+We define a filtration Fπ
+• ≜(Fπ
+k : k ∈Z+).
+3.7
+Problem formulation
+We consider the evolution of the system under a stationary scheduling policy π. Recall that the total
+number of prompts in the system at the end of time slot k is the sum of the number of prompts in the
+waiting and the running queues, and is given by Xk + Yk. The long-term time average of the number of
+prompts in the system is defined as
+ρ(λ, π) ≜lim sup
+K→∞
+PK
+k=1(Xk−1 + Yk−1)Tk
+PK
+k=1 Tk
+.
+(4)
+We define the stability region to be the maximum supportable arrival rate region such that the long-term
+time average of the number of prompts in the system is finite, i.e.
+λ∗(π) ≜sup {λ > 0 : ρ(λ, π) < ∞} .
+Problem 1. We are interested in finding the optimal stationary scheduling policy that maximizes the
+stability region of the inference system. Let Π be the collection of all stationary scheduling policies; then
+we wish to find at least one policy
+π∗∈arg sup {λ∗(π) : π ∈Π} .
+4
+Analysis
+We can write the set of prompts in the waiting and running queues at the end of iteration k, as
+Xk = [Nξ
+k] \ [Nζ
+k],
+Yk = [Nζ
+k] \ [NZ
+k ].
+(5)
+6
+
+
+--- Page 7 ---
+4.1
+Waiting queue evolution
+We write the evolution of remaining unprocessed input tokens at the waiting queue in terms of prefill
+allocation Pk ≜(Pk,n : n ∈Xk−1) and the number of arrivals ξk, as
+Wk,n ≜
+(
+In,
+n ∈[Nξ
+k] \ [Nξ
+k−1],
+Wk−1,n −Pk,n,
+n ∈Xk−1.
+(6)
+The number of prompts completing prefill in iteration k is
+ζk ≜
+X
+n∈Xk−1
+1{Wk−1,n=Pk,n}.
+(7)
+4.2
+Running queue evolution
+We write the evolution of remaining output tokens for all prompts in the system in terms of decode batch
+Dk and the number of prefill completions ζk, as
+Rk,n ≜
+
+
+
+
+
+Jn,
+n ∈[Nξ
+k] \ [Nξ
+k−1],
+Rk−1,n,
+n ∈Xk−1,
+Rk−1,n −1{n∈Dk},
+n ∈Yk−1.
+(8)
+The number of prompts completing decodes in iteration k is
+Zk ≜
+X
+n∈Dk
+1{Rk−1,n=1}.
+(9)
+4.3
+Markov state evolution
+Lemma 4. Consider filtration Fπ
+• under a stationary scheduling policy π. The random sequences
+(ζk : k ∈N) and (Zk : k ∈N) are adapted to Fπ
+• and (Tk : k ∈N) is predictable for Fπ
+• . Further, the
+evolution of states (Wk, Rk) is Markov.
+Proof. Please see Appendix 9.1.
+4.4
+Scheduling decomposition
+Let (w, r) denote an instance of the system state (Wk, Rk), where w = (wn : n ∈U) and r = (rn : n ∈
+U)
+Definition 5. For each state (w, r), we define the set of coarse actions C(w, r), as
+n
+z ∈R2
++ :z1 ⩽∥w∥1 , z2 ⩽
+X
+n
+1{wn=0,rn>0}, z1 + z2 ⩽C,
+¬(
+X
+n
+1{wn=0} = M) ∨(z1 = 0)
+o
+.
+We call a map (w, r) 7→C(w, r) to be coarse scheduling.
+Definition 6. For each state (w, r), a map C(w, r) 7→B(w, r) is called token assignment policy. A token
+assignment policy τ is said to be work conserving if
+∥τ1(z)∥1 = z1,
+|τ2(z))| = z2.
+7
+
+
+--- Page 8 ---
+Example 1 (FCFS token assignment). Consider a coarse action (∥Pk∥1 , Dk) and a state (Wk−1, Rk−1)
+at kth GPU iteration. An FCFS token assignment selects the first Dk ∧Yk−1 prompts in the running
+queue for the decode batch. If ∥Pk∥1 > 0, then FCFS token assignment τ FCFS selects the first ℓprompts
+Pk,ℓ⊆Xk−1 in the waiting queue such that
+X
+n∈Pk,ℓ
+Wk−1,n ⩽∥Pk∥1 <
+X
+n∈Pk,ℓ+1
+Wk−1,n.
+That is from the waiting queue, all remaining tokens of the first ℓprompts and ∥Pk∥1 −P
+n∈Pk,ℓWk−1,n
+tokens of the (ℓ+ 1)th prompt are assigned for prefill. In particular, we observe that FCFS token
+assignment is work conserving.
+Remark 1. We note that a stationary scheduling policy π can be decomposed as π = τ ◦σ into coarse
+scheduling policy σ and token assignment policy τ.
+4.5
+Upper bound on stability region
+Definition 7. We define the set of nominal actions as A ≜
+
+a ∈R2
++ : a1 + a2 ⩽C
+	
+.
+Consider a stationary scheduling π = τ ◦σ, where σ is coarse scheduling and τ is a work conserving
+token assignment, under which the Markov chain (Wk, Rk) is positive recurrent with an invariant
+distribution µ. Then, this policy induces an invariant distribution ν on the set of nominal actions A,
+defined as ν ≜µ ◦σ−1. Under this policy π, the mean length of GPU iterations is denoted as
+¯T π ≜
+X
+a∈A
+T(a)νa.
+From the ergodicity of Markov chain, Theorem 1.10.2, [18], and arrival process being Poisson, it
+follows from the renewal-reward theorem, [19] that at stationarity, the mean number of prompts, input,
+and output tokens arriving to the system in one time slot are λ ¯T π, λ ¯T π/αI, and λ ¯T π/αJ respectively.
+The mean number of prefill and decode tokens in each GPU iteration are denoted as
+pπ ≜
+X
+a∈A
+a1νa,
+d
+π ≜
+X
+a∈A
+a2νa.
+For the stability of the waiting queue, the mean number of input tokens should be smaller than the number
+of prefill tokens. Similarly, the running queue is stable if the mean number of output tokens is smaller
+than the number of decoded tokens. That is,
+λ
+αI
+¯T π ⩽pπ,
+λ
+αJ
+¯T π ⩽d
+π.
+(10)
+We note that the stability region depends solely on the coarse scheduling.
+Definition 8. We define a set of sequences
+G ≜
+(
+β ∈RA
++ :
+X
+a∈A
+T(a)βa ⩽1
+)
+,
+and a set F ≜∪β∈GFβ, where Fβ is defined for each sequence β ∈RA
++, as
+Fβ ≜
+(
+z ∈R2
++ : z ⩽
+X
+a∈A
+aβa
+)
+.
+8
+
+
+--- Page 9 ---
+For any arrival rate λ ∈R+, we define a vector dλ ≜( λ
+αI , λ
+αJ ) ∈R2
++, and a linear program
+max {λ ∈R+ : dλ ∈F} .
+(11)
+Let λ∗denote the optimal objective function value of the following linear program, and β∗∈G s.t.
+dλ∗∈Fβ∗.
+We note that (11) is equivalent to the linear program,
+max
+λ⩾0, β∈RA
++
+λ
+s.t.
+λ ⩽min
+(
+αI
+X
+a∈A
+a1βa, αJ
+X
+a∈A
+a2βa
+)
+,
+X
+a∈A
+T(a)βa ⩽1.
+We provide a detailed discussion of the LP formulation and derivation of the scheduling policy in
+section 7.1.
+Theorem 9. Consider λ∗and F from Definition 8. Let iteration time T be a continuous function of prefill
+and decode tokens. Then F is closed, convex, and bounded, and the system cannot be stable under any
+stationary scheduling policy π, if λ > λ∗.
+Proof. Please see Appendix 9.2.
+5
+Special case: gometric input and output token distribution
+In this section, we consider the special case when the distribution of the number of input and output
+tokens is geometric. From the memoryless property of the geometric distribution, it follows that the
+remaining input and output tokens are geometric for each prompt with the same success parameter.
+Lemma 10. Let Ak(ℓ) ⊆Xk be the subset of first ℓelements of Xk. We denote Sk,ℓ≜P
+n∈Ak(ℓ) Wk,n.
+Then Sk,ℓis a negative binomial random variable with parameters (ℓ, αI), mean ESk,ℓ= ℓ/αI, and
+probability mass function defined for all r ⩾ℓ,
+P {Sk,ℓ= r} =
+r −1
+ℓ−1
+
+(1 −αI)r−ℓαℓ
+I.
+Proof. The proof is in Appendix 10.1.
+Lemma 11. Under FCFS token assignment for prefill as in Example 1, the number of prompts ζk
+completing prefill in iteration k is a random variable, and its conditional expectation, given the number
+of input tokens scheduled for prefill, is
+E[ζk | ∥Pk∥1] = αI ∥Pk∥1 .
+(12)
+The conditional second moment of ζk given the number of input tokens scheduled for prefill is
+E[ζ2
+k | ∥Pk∥1] = αI ∥Pk∥1 (αI ∥Pk∥1 + 1 −αI).
+(13)
+Proof. Please see Appendix 10.2.
+Lemma 12. The number of decode completions Zk in each GPU iteration k conditioned on the decode
+batch size Dk is a Binomial random variable with parameters (Dk, αJ).
+9
+
+
+--- Page 10 ---
+Proof. Proof is in Appendix 10.3.
+Proposition 13. For any stationary scheduling policy π = τ ◦σ for coarse scheduling σ and FCFS token
+assignment policy τ, the number of tokens in the waiting and the running queues form a Markov chain.
+Proof. Proof is in Appendix 10.4.
+Definition 14. Consider state (Wk−1, Rk−1) in GPU iteration k. For a nominal action (Ak,1, Ak,2) ∈A,
+we can define a feasible action (∥Pk∥1 , Dk) in the following. The size of decode batch is
+Dk ≜Ak,2 ∧Yk−1.
+The number of prefill tokens is
+∥Pk∥1 ≜
+(
+Ak,1 ∧∥Wk−1∥1 ,
+Yk−1 < M,
+0,
+Yk−1 = M.
+We denote this mapping a 7→(∥p∥1 , d) by η. For any token assignment policy τ, we obtain a stationary
+scheduling policy τ ◦η that maps a nominal action to a feasible action for each state.
+Definition 15. For β∗defined in Definition 8, we define ν ∈M(A) such that for each a ∈A,
+νa ≜
+β∗
+a
+P
+b∈A β∗
+b
+.
+(14)
+We define the mean of GPU iteration time and mean of actions under distribution ν as
+¯T ≜
+X
+a∈A
+T(a)νa,
+¯a ≜
+X
+a∈A
+aνa.
+(15)
+We define a stochastic policy that selects i.i.d. nominal action Ak in each iteration k, with common
+probability mass function ν. Composing this random nominal action with the nominal-to-coarse action
+map η of Definition 14 and any work-conserving token assignment policy τ, we obtain a random stationary
+scheduling policy Π.
+Remark 2. For distribution ν defined in (14) and mean ¯T defined in (15), it follows from the definition of
+linear program and its solution (λ∗, β∗) in Definition 8, that
+¯T =
+1
+P
+a∈A β∗a
+,
+dλ∗¯T ⩽¯a.
+(16)
+Theorem 16. Let GPU iteration time be a continuous and nondecreasing function of coarse actions, the
+number of input and output tokens be geometrically distributed, and the running queue is allowed to grow
+arbitrarily large, then the system is stable under stochastic scheduling policy Π defined in Definition 15
+for every arrival rate λ < λ∗.
+Proof. Please see Appendix 10.5.
+6
+vLLm characterization
+We empirically characterize a vLLM inference-serving system to quantify the dependence of GPU
+iteration time on batch size and composition. Our goal is to determine the optimal solution to Problem
+1. Specifically, we are interested in obtaining the system parameters (cp, tp) for the prefill, (cd, td) for
+decode, and (ch, t′
+p, t′
+d) for the hybrid batch with simultaneous prefill and decode.
+10
+
+
+--- Page 11 ---
+Table 1: Mean input/output (I/O) token lengths by workload and model.
+Dataset
+Granite (I/O)
+Qwen3 (I/O)
+LMSYS-Chat
+90.19 / 203.74
+79 / 176
+ShareGPT-4
+282 / 446
+245 / 378
+6.1
+System setup
+We carry out our experiments on a virtual machine with 22 vCPUs of AMD EPYC 7643 processor and 120
+GB of system RAM. The VM is equipped with a single NVIDIA A100-SXM4 GPU with 80GB VRAM.
+All measurements were obtained with the GPU core frequency pinned to 1200 MHz for consistency
+and reproducibility. We used a development build of vLLM V1 (version 0.12.1.dev28), NVIDIA driver
+version 580.178.04 and the CUDA library version 13.2.
+6.2
+Models and workloads
+We run inference on Qwen-3-8B-Base [20] and IBM Granite-3.3-8B-Base [21], approximately 8B-
+parameter models, using the vLLM inference server. Both models are served via vLLM’s OpenAI-
+compatible API endpoint.
+We conduct characterization on two datasets: LMSYS-Chat-1M [22], and OpenChat ShareGPT4 [23,
+24]. LMSYS-Chat-1M is a dataset containing one million conversations, collected from real-world
+interactions with 25 state-of-the-art LLMs. OpenChat ShareGPT4 is a collection of 6, 205 cleaned and
+filtered multi-round conversation data generated by GPT-4. The workloads exhibit varying sequence
+lengths and non-geometric distributions, enabling us to evaluate our proposed scheduling policy in a
+realistic setting. The workload parameters (using the respective tokenizers of IBM Granite-3.3-8B-Base
+and Qwen3-8B-Base) are listed in Table 1, where each row corresponds to a single round of conversation.
+6.3
+Results
+In this section, we present the results of our vLLM characterization. In Figure 3, we present the average
+execution times for pure prefill and pure decode batches as functions of the number of prefill and decode
+tokens, respectively, for both the models under the LMSys-Chat-1M workload.
+We observe that the execution times of both batch types are piecewise-affine in batch size. The
+execution is composed of two components: (a) positive intercept, which represents the fixed execution
+overhead, and (b) slope, which corresponds to the batch size-dependent processing cost. For pure-prefill
+batches, the slope captures the time required to process the input tokens, whereas for pure-decode batches,
+it captures not only the incremental time to process the output tokens but also reflects the memory-
+bandwidth contention and other resource limitations. We also observe sharp jumps at specific batch sizes
+in both curves and attribute them to tile quantization, as confirmed by GPU kernel-level profiling.
+Figure 4 depicts the execution time of hybrid batches as a function of varying composition, for a fixed
+token budget. We observe that the time varies significantly with the batch composition, i.e., the ratio
+of prefill to decode tokens. The execution time increases with the ratio of decode tokens in the batch.
+This implies that both token types incur different marginal processing costs when batched together. An
+important point to note is the behavior of hybrid batches comprising a single prefill token. Their execution
+time is comparable to that of pure-decode batches, since vLLM treats a single prefill token as a decode
+token.
+The results highlight three distinct regimes: pure-prefill, pure-decode, and hybrid, in which execu-
+tion time depends explicitly on the composition. These observations motivate the development of a
+composition-dependent iteration-time model, with separate parameters for each execution regime. To
+11
+
+
+--- Page 12 ---
+50
+100
+150
+200
+250
+300
+20
+25
+30
+35
+Number of prefill tokens
+Avg. batch processing time (ms)
+Granite
+Qwen
+(a) Pure-prefill batch
+50
+100
+150
+200
+250
+300
+20
+25
+30
+35
+40
+Number of decode tokens
+Avg. batch processing time (ms)
+Granite
+Qwen
+(b) Pure-decode batch
+Figure 3: Average execution time of pure prefill and decode batches as a function of batch size, with
+LMSYS-Chat workload.
+ensure analytical tractability, we adopt a single-region affine approximation for each batch type, although
+the results show piecewise-affine behavior as a function of batch size.
+0
+50
+100
+150
+200
+250
+25
+30
+35
+40
+45
+50
+Number of decode tokens (Z)
+Avg. batch processing time (ms)
+(a) Granite
+0
+50
+100
+150
+200
+250
+25
+30
+35
+40
+45
+Number of decode tokens (Z)
+Avg. batch processing time (ms)
+(b) Qwen
+Figure 4: Average execution time as a function of decode tokens for batches with fixed token budget,
+C = 256, on both models.
+6.4
+Iteration time
+Guided by the characterization results, we distinguish three execution regions based on the batch
+compositon. A batch consisting of more than one prefill token and one or more decode tokens is
+referred to as a hybrid batch. When the batch consists of zero or one prefill token and nonzero decode
+tokens, we refer to it as a pure decode batch. This reflects the observed behavior of single prefill token
+batches in Section 6.3. Lastly, when the batch consists of zero decode tokens, we refer to it as a pure
+prefill batch. We model the time required to generate a hybrid batch of ∥Pk∥1 prefill tokens and Dk
+decode tokens by an affine function of (∥Pk∥1 , Dk), where separate coefficients capture the marginal
+processing costs of each token type.
+Definition 17. Given state (Wk−1, Rk−1) = (w, r) and action a ∈C(w, r), we define the kth GPU
+12
+
+
+--- Page 13 ---
+iteration duration when a1 + a2 > 0 as
+Tk ≜
+
+
+
+
+
+cp + tpa1,
+a2 = 0,
+cd + td(a1 + a2),
+a1 ∈{0, 1} , a2 > 0
+ch + t′
+da2 + t′
+pa1,
+otherwise,
+(17)
+where cp, cd, and ch correspond to the fixed execution overheads of the respective regimes. The marginal
+processing costs are encompassed in tp, td, t′
+p, and t′
+d.
+When there are no prefill and decode tokens, the GPU iteration time can be approximated to be zero.
+Further, the following conditions hold for parameters in (17), which were observed in the characterization
+results,
+ch < cd = cp,
+td ∧t′
+p > tp,
+t′
+d > t′
+p ∨td.
+(18)
+Remark 3. From the form of iteration time as a function of prefill and decode tokens (∥p∥1 , d) in (17)
+and the observations in (18), it follows that the iteration time T(∥p∥1 , d) for pure prefill batch is lower
+than a pure decode batch with equal number of tokens. We also observe that when the hybrid batch size
+is smaller than a threshold, the corresponding GPU iteration time is smaller than that for a pure prefill
+batch with an equal number of tokens. After this threshold, the GPU iteration time is smaller for the pure
+prefill batch.
+7
+Experimental Results
+In this section, we present the experimental results obtained using the workloads, models, and system
+setup described in the previous section. Our objective is to evaluate the performance of our proposed
+scheduling policy against the default vLLM scheduler across different workloads and models. We achieve
+this by comparing the key performance metrics, including throughput and prompt completion time,
+where throughput is computed as the average number of prompts completed per unit time, and prompt
+completion time including time-to-first-token (TTFT) and time-between-tokens (TBT).
+7.1
+Scheduler implementation
+After each GPU iteration, the scheduler selects the head-of-line (HOL) prompt from the waiting queue
+to start prefill, subject to available compute resources. The selected prompt is moved from the waiting
+queue to the running queue. Once the prefill is completed, the prompt remains in the running queue for
+subsequent decoding iterations. When the prompt processing is complete, the KV cache memory is freed.
+The default vLLM scheduler prioritizes decoding and performs partial prefill only when resources
+become available after decoding allocation has completed.
+We implement our proposed schedul-
+ing policy, defined earlier in Definition 15, by modifying the _schedule_default method in
+vllm/core/scheduler.py. The scheduler first solves the linear program in Equation (4.5) during
+initialization to obtain the nominal action distribution ν. The fixed inputs to the LP solver are the
+average number of input tokens per request, the average number of output tokens per request, all feasible
+actions/prefill-decode combinations, and their estimated execution time. The output of the solver is
+the optimal action execution frequency per unit time, β∗, which is used to compute the nominal action
+distribution ν using Equation 14. At the beginning of each scheduling decision epoch, the scheduler
+samples an action (∥Pk∥1 , Dk) independently from the distribution ν. The sampled action is then mapped
+to a feasible allocation based on the current system state and a work-conserving token assignment policy
+τ. Together, these steps define our stochastic stationary scheduling policy.
+We use the same model, workload, token budget, and maximum number of concurrent prefilled prompts
+when comparing the two schedulers. We measure prefill and decode times by logging timestamps for
+13
+
+
+--- Page 14 ---
+1.4
+1.6
+1.8
+2
+2.2
+·10−2
+1.4
+1.6
+1.8
+2
+·10−2
+Arrival rate
+Prompts completed per unit time
+proposed scheduler
+default scheduler
+(a) LMSys / Granite
+0.8
+1
+1.2
+1.4
+·10−2
+0.7
+0.8
+0.9
+1
+1.1
+1.2
+·10−2
+Arrival rate
+Prompts completed per unit time
+proposed scheduler
+default scheduler
+(b) shGPT4 / Granite
+1.6
+1.8
+2
+2.2
+2.4
+2.6
+2.8
+3
+·10−2
+1.6
+1.8
+2
+2.2
+2.4
+2.6
+·10−2
+Arrival rate
+Prompts completed per unit time
+proposed scheduler
+default scheduler
+(c) LMSys / Qwen
+0.8
+0.9
+1
+1.1
+1.2
+1.3
+1.4
+1.5
+·10−2
+0.8
+0.9
+1
+1.1
+1.2
+1.3
+·10−2
+Arrival rate
+Prompts completed per unit time
+proposed scheduler
+default scheduler
+(d) shGPT4 / Qwen
+Figure 5: Comparison of the throughput achieved under the proposed and default schedulers for varying
+arrival rates for different workload and model combinations.
+scheduling and processing events within the core inference engine. Upon invocation of the scheduler, we
+log its decision (prefill/decode), batch size, and timestamp. We also log the timestamp when the worker
+(GPU kernel) returns the tokens for the current batch.
+7.2
+Results
+In Figure 5, we plot throughput, or prompts completed per unit time, as a function of increasing arrival
+rates, obtained under our proposed policy and the default vLLM policy. Within the stability region, the
+long-run throughput and arrival rates are equal. Both policies perform well within their respective stability
+regions, but differ in their maximum sustainable loads. We illustrate the results for the two workloads on
+the Granite model: (a) LMSYS in Figure 5(a) and (b) ShareGPT4 in Figure 5(b). We observe an initial
+increase in throughput with arrival rates for both schedulers, where the throughput saturates earlier for
+the default policy. Still, the proposed scheduler continues to achieve higher throughput over the evaluated
+range. We observed a similar trend for Qwen across both workloads in Figures 5(c) and 5(d).
+These results indicate that the scheduling policy derived from our analytical framework results in actual
+14
+
+
+--- Page 15 ---
+0.8
+0.9
+1
+1.1
+1.2
+1.3
+1.4
+1.5
+·10−2
+104
+105
+Arrival rate
+Avg. prompt completion time(ms)
+proposed scheduler
+default scheduler
+(a) Completion time
+0.8
+0.9
+1
+1.1
+1.2
+1.3
+1.4
+1.5
+·10−2
+102
+103
+104
+105
+Arrival rate
+Avg. TTFT (ms)
+proposed scheduler
+default scheduler
+(b) TTFT
+0.8
+0.9
+1
+1.1
+1.2
+1.3
+1.4
+1.5
+·10−2
+101.4
+101.6
+Arrival rate
+Avg. TBT (ms)
+proposed scheduler
+default scheduler
+(c) TBT
+Figure 6: Performance comparison of the proposed and default vLLM schedulers under varying arrival
+rates for shGPT4 workload on Qwen model.
+Table 2: Comparison of experimentally observed maximum sustainable arrival rates (in requests/s) under
+both schedulers.
+Model / Workload
+vLLM scheduler
+Proposed scheduler
+% age gain
+Granite / LMSYS
+16
+20.5
+28.13
+Qwen / LMSYS
+20.8
+26.8
+28.85
+Granite / ShareGPT4
+7.19
+10.81
+50.45
+Qwen / ShareGPT4
+9.1
+12.6
+38.46
+gains when implemented in vLLM. We attribute these gains to the explicit control of prefill and decode
+allocation, in contrast to the decode-prioritized default scheduler. In Table 2, we showcase the percentage
+improvement achieved by our proposed scheduling policy relative to the default scheduler.
+Our main objective is to maximize system throughput, not latency. However, we evaluate the average
+prompt completion time and its components to understand the implications of our policy. Figure 6
+compares the results for average prompt completion time, time-to-first-token (TTFT), and time-between-
+tokens (TBT) for the ShareGPT4 workload on the Qwen model. We observe that all three time metrics
+show a sharp increase when arrival rates exceed the stability region, for both the schedulers. Since the
+stability region for the proposed scheduler is larger than that for the default scheduler, the proposed policy
+is able to keep the time metrics small for a longer range of arrival rates.
+We observe that the proposed scheduler achieves a lower TTFT than the default, with the improvement
+becoming more pronounced at higher arrival rates. This behavior stems from the fact that our policy
+reduces the waiting time for newly arriving requests by consciously choosing the optimal batch compo-
+sition, whereas the decode-prioritizing default scheduler experiences a sharp increase in TTFT due to
+prefill starvation. However, this improvement is accompanied by a larger time-between-tokens (TBT),
+since fewer resources are available for decoding during each iteration. The combined effect of TTFT and
+TBT is reflected in the overall prompt completion time. An important point is that, although our analysis
+is based on a geometric distribution, the results show that the policy performs well on realistic workloads.
+8
+Conclusion and Future Work
+We studied throughput optimization for single-GPU LLM inference with chunked prefills and colocated
+prefill and decode phases, under an execution-time model that explicitly accounts for batch composition.
+We characterized the stability region via a linear program (LP) that upper-bounds the supportable arrival
+rate, and constructed a stochastic prefill-decode split-aware scheduling policy that achieves this bound
+15
+
+
+--- Page 16 ---
+under certain conditions, thereby establishing throughput optimality under our assumptions. Experiments
+on an NVIDIA A100 GPU using vLLM demonstrate up to 50% higher supportable arrival rates than
+the default scheduler across the evaluated models and workloads. Our analysis reveals two key insights.
+First, because the optimal split is governed by the ratio of the mean number of input to output tokens, the
+optimal batch composition is inherently workload-dependent. Second, since token processing costs are
+higher in the hybrid regime than in a pure prefill or pure decode regime, work-conserving policies that
+maximize compute budget utilization are suboptimal. Our results and the optimality of work-conserving
+policies established in prior work are thus complementary throughput-optimality statements, each holding
+under its respective execution-time model.
+Our results depend on certain assumptions and modeling choices that bound their scope. The split
+is random and its distribution is computed offline from the mean number of input and output tokens,
+which remains fixed for all arrival rates; it therefore does not react to traffic bursts or deviations from
+the assumed input-to-output ratio. Additionally, while our proposed policy is theoretically shown to be
+stable under geometrically distributed input and output lengths, our experiments use real workloads where
+this assumption does not hold and still demonstrate gains. Nonetheless, formal theoretical optimality
+remains contingent on this geometric distribution assumption. Finally, the execution-time model omits
+the attention-layer cost that scales with KV-cache occupancy and context length. Consequently, the
+calibration is specific to the GPU, model, and serving configuration, and may lose accuracy for very long
+contexts or exceptionally large batches.
+These limitations suggest several promising directions for future work. Because our approach currently
+utilizes a single split distribution computed offline, an adaptive policy that tracks shifting input-to-output
+token ratios and dynamically re-solves the LP could significantly improve time-to-first-token (TTFT) and
+time-by-token (TBT) latencies. Furthermore, extending the execution-time model to handle long context
+lengths, and scaling the analysis from a single GPU to disaggregated and multi-GPU settings, represent
+natural next steps toward designing analytically grounded schedulers for production-scale LLM inference
+deployments.
+16
+
+
+--- Page 17 ---
+References
+[1] W. X. Zhao, K. Zhou, J. Li, T. Tang, X. Wang, Y. Hou, Y. Min, B. Zhang, J. Zhang, Z. Dong, Y. Du,
+C. Yang, Y. Chen, Z. Chen, J. Jiang, R. Ren, Y. Li, X. Tang, Z. Liu, P. Liu, J.-Y. Nie, and J.-R. Wen,
+“A survey of large language models,” 2024.
+[2] Anonymous. (2024) Text generation inference. HuggingFace. [Online]. Available:
+https:
+//github.com/huggingface/text-generation-inference
+[3] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E. Gonzalez, H. Zhang, and I. Stoica,
+“Efficient memory management for large language model serving with paged attention,” in Sym. Op.
+Sys. Princ. (SOSP), vol. 29.
+USA: ACM, 2023, pp. 611–626.
+[4] G.-I. Yu, J. S. Jeong, G.-W. Kim, S. Kim, and B.-G. Chun, “Orca: A distributed serving system
+for Transformer-based generative models,” in USENIX Symp. Op. Sys. Des. Impl. (OSDI), vol. 16.
+USA: ACM, Jul. 2022, pp. 521–538.
+[5] R. Prabhu, A. Nayak, J. Mohan, R. Ramjee, and A. Panwar, “vattention:
+Dynamic
+memory management for serving llms without pagedattention,” 2025. [Online]. Available:
+https://arxiv.org/abs/2405.04437
+[6] A. Agrawal, N. Kedia, A. Panwar, J. Mohan, N. Kwatra, B. S. Gulavani, A. Tumanov, and R. Ramjee,
+“Taming throughput-latency tradeoff in LLM inference with Sarathi-Serve,” in USENIX Symp. Op.
+Sys. Des. Impl. (OSDI), vol. 18.
+USA: ACM, Jul. 2024, pp. 117–134.
+[7] P. Patel, E. Choukse, C. Zhang, A. Shah, Íñigo Goiri, S. Maleki, and R. Bianchini,
+“Splitwise: Efficient generative llm inference using phase splitting,” 2024. [Online]. Available:
+https://arxiv.org/abs/2311.18677
+[8] Y. Zhong, S. Liu, J. Chen, J. Hu, Y. Zhu, X. Liu, X. Jin, and H. Zhang, “Distserve: Disaggregating
+prefill and decoding for goodput-optimized large language model serving,” in USENIX Symp. Op.
+Sys. Des. Impl. (OSDI).
+USENIX, 2024, pp. 193–210.
+[9] K. Goel, J. Mohan, N. Kwatra, R. Anupindi, and R. Ramjee, “Qoserve: Breaking the silos of llm
+inference serving,” 03 2026, pp. 1492–1507.
+[10] G. Lee, J. Kim, J. Park, Y. Lee, and J. H. Ahn, “From tokens to layers: Redefining stall-free
+scheduling for llm serving with layered prefill,” 2025.
+[11] ——, “From tokens to layers: Redefining stall-free scheduling for moe serving with layered prefill,”
+2026. [Online]. Available: https://arxiv.org/abs/2510.08055
+[12] X. Miao, G. Oliaro, Z. Zhang, X. Cheng, H. Jin, T. Chen, and Z. Jia, “Towards efficient generative
+large language model serving: A survey from algorithms to systems,” ACM Comput. Surv., vol. 58,
+no. 1, Sep. 2025.
+[13] A. Bari, P. Hegde, and G. de Veciana, “Optimal scheduling algorithms for llm inference: Theory
+and practice,” 2025. [Online]. Available: https://arxiv.org/abs/2508.01002
+[14] J. G. Dai, T. Deng, Y. Li, and T. Peng, “Throughput-optimal scheduling algorithms for llm inference
+and ai agents,” 2026. [Online]. Available: https://arxiv.org/abs/2504.07347
+[15] R. Ao, G. Luo, D. Simchi-Levi, and X. Wang, “Optimizing llm inference: Fluid-guided online
+scheduling with memory constraints,” 2026. [Online]. Available: https://arxiv.org/abs/2504.11320
+[16] C. Nie, N. Si, and Z. Zhou, “A queueing-theoretic framework for stability analysis of llm inference
+with kv cache memory constraints,” 2026. [Online]. Available: https://arxiv.org/abs/2605.04595
+17
+
+
+--- Page 18 ---
+[17] R. Lin, Z. Ding, Z. Han, and J. Zhang, “Large-scale llm inference with heterogeneous
+workloads: Prefill-decode contention and asymptotically optimal control,” 2026. [Online]. Available:
+https://arxiv.org/abs/2602.02987
+[18] J. R. Norris, Markov Chains, ser. Cambridge Series in Statistical and Probabilistic Mathematics.
+Cambridge University Press, 1997.
+[19] E. Cinlar, Introduction to Stochastic Processes.
+Prentice-Hall, 1975.
+[20] A. Yang, A. Li, B. Yang, B. Zhang, B. Hui, B. Zheng, B. Yu, C. Gao, C. Huang, C. Lv, C. Zheng,
+D. Liu, F. Zhou, F. Huang, F. Hu, H. Ge, H. Wei, H. Lin, J. Tang, J. Yang, J. Tu, J. Zhang, J. Yang,
+J. Yang, J. Zhou, J. Zhou, J. Lin, K. Dang, K. Bao, K. Yang, L. Yu, L. Deng, M. Li, M. Xue, M. Li,
+P. Zhang, P. Wang, Q. Zhu, R. Men, R. Gao, S. Liu, S. Luo, T. Li, T. Tang, W. Yin, X. Ren,
+X. Wang, X. Zhang, X. Ren, Y. Fan, Y. Su, Y. Zhang, Y. Zhang, Y. Wan, Y. Liu, Z. Wang,
+Z. Cui, Z. Zhang, Z. Zhou, and Z. Qiu, “Qwen3 technical report,” 2025. [Online]. Available:
+https://arxiv.org/abs/2505.09388
+[21] Anonymous, “Granite 3.0 language models,” Github Repository, accessed: 2025-02-05. [Online].
+Available: https://github.com/ibm-granite/granite-3.0-language-models/blob/main/paper.pdf
+[22] L. Zheng, W.-L. Chiang, Y. Sheng, T. Li, S. Zhuang, Z. Wu, Y. Zhuang, Z. Li, Z. Lin, E. P. Xing,
+J. E. Gonzalez, I. Stoica, and H. Zhang, “Lmsys-chat-1m: A large-scale real-world llm conversation
+dataset,” 2023.
+[23] G. Wang, S. Cheng, X. Zhan, X. Li, S. Song, and Y. Liu, “Openchat:
+Advancing
+open-source language models with mixed-quality data,” in International Conference on Learning
+Representations, 2024. [Online]. Available: https://openreview.net/forum?id=AOJyfhWYHf
+[24] OpenChat, “OpenChat ShareGPT GPT-4 Dataset,” 2023, accessed: 2026-10-22. [Online]. Available:
+https://huggingface.co/datasets/openchat/openchat_sharegpt4_dataset
+[25] S. Boyd and L. Vandenberghe, Convex Optimization.
+Cambridge University Press, 2004.
+[26] O. Kallenberg, Foundations of Modern Probability, 2nd ed., ser. Probability and Its Applications.
+Springer, 2002.
+18
+
+
+--- Page 19 ---
+9
+Proofs from Section 4
+9.1
+Proof of Lemma 4
+For a stationary scheduling π, the action (Pk, Dk) = π(Wk−1, Rk−1).
+(a) From evolution equations for ζk and Zk in (7) and (9), respectively, we observe that both the
+sequences are adapted to Fπ
+• .
+(b) Further, Tk = T(∥Pk∥1 , |Dk|), a function of the action (Pk, Dk) = π(Wk−1, Rk−1). It follows that
+Tk is Fk−1 measurable for each k ∈N, and the corresponding sequence is predictable.
+(c) Since (Xk−1, Yk−1) are Fπ
+k−1 functions of (Wk−1, Rk−1) and I and J are independent and i.i.d.
+sequences, it follows from the state evolution equations (6) and (8) and random representation
+theorem that the evolution of (Wk, Rk) is Markov.
+9.2
+Proof of Theorem 9
+Since T is continuous, it follows that G is closed, and convexity is straightforward. Since A is finite, it
+follows that G is bounded. Consider a convergent sequence z ∈F N with limit z0 ≜limn zn. From the
+definition of F, we have a sequence (βn : n ∈N) such that zn ∈Fβn for each n. It can be shown that
+(βn : n ∈N) is a convergent sequence and we denote the point wise limit as β0. Since G is closed, it
+contains the limit β0. Taking limits on both sides of equations, we get from the finiteness of A, that
+z0 ⩽
+X
+a∈A
+a(β0)a.
+It follows that F is closed. Further, let z, z′ ∈F. Then, there exists β, β′ ∈G such that z ∈Fβ, z′ ∈Fβ′.
+For any α ∈[0, 1], we have αβ+(1−α)β′ ∈G from the convexity of G and αz+(1−α)z′ ∈Fαβ+(1−α)β′
+from the definition of Fβ. It follows that F is convex. From finiteness of A and boundedness of G, it
+follows that F is bounded and hence compact.
+By the separating hyperplane theorem in Section 2.5.1 [25] there exists an arrival rate λ ∈R+ such
+that dλ /∈F and normal vector θ ∈R2
++ \ {(0, 0)} for separating hyperplane, such that ⟨θ, dλ⟩>
+supz∈F ⟨θ, z⟩. For separating hyperplane normal vector θ, we define γθ ≜maxa∈A ⟨θ, a⟩/Ta, and
+a∗(θ) ∈A be a point where the maximum is achieved. For the choice of β∗(θ) ≜
+1
+Ta 1{a∗(θ)} ∈G, we
+have
+Fβ∗(θ) =
+
+z ∈R2
++ : z ⩽a∗(θ)
+Ta∗(θ)
+
+.
+It follows that z∗(θ) ≜a∗(θ)/Ta∗(θ) ∈F. Therefore,
+⟨θ, dλ⟩> sup
+z∈F
+⟨θ, z⟩⩾⟨θ, z∗(θ)⟩= γθ.
+In other words, there exists δ > 0 such that ⟨θ, dλ⟩= γθ + δ. We fix a stationary scheduling policy π and
+define the Lyapunov function V : (W × R) →R+ as
+V (w, r) ≜⟨θ, (∥w∥1 , ∥r∥1)⟩.
+From the time evolution of waiting queue in (6) and counting process for all input tokens in (2), we get
+∥Wk∥1 = ∥Wk−1∥1 −∥Pk∥1 + NI
+k −NI
+k−1.
+(19)
+Similarly, from the time evolution of running queue in (8) and counting process for all output tokens in
+(2), we get
+∥Rk∥1 = ∥Rk−1∥1 −Dk + NJ
+k −NJ
+k−1.
+(20)
+19
+
+
+--- Page 20 ---
+With some abuse of notation, we denote Vk ≜V (Wk, Rk). From time evolution of remaining input and
+output tokens in (19) and (20), linearity of Lyapunov function V , definition of Vk, and telescopic sum
+over all j ∈[k] we get
+Vk =
+
+θ, (NI
+k, NJ
+k )
+
+−
+*
+θ,
+
+k
+X
+j=1
+∥Pj∥1 ,
+k
+X
+j=1
+Dj
++
+.
+(21)
+From elementary renewal theorem [, Theorem] applied to counting processes NI, NJ, we observe the
+following almost sure equality
+lim
+k
+NI
+k
+k
+= λ
+αI
+¯T π,
+lim
+k
+NJ
+k
+k
+= λ
+αJ
+¯T π.
+(22)
+For any stationary policy π that maps state (Wk−1, Rk−1) to action (Pk, Dk) ∈B(Wk−1, Rk−1), it
+follows from the definition of γθ, that
+⟨θ, (∥Pk∥1 , Dk)⟩⩽γθT(∥Pk∥1 , Dk).
+The following almost sure inequality follows by taking the limit on both sides, and strong law of large
+numbers applied to sequence of nominal actions A ∈M(A), we obtain
+lim sup
+k→∞
+1
+k
+k
+X
+j=1
+
+θ, (∥Pj∥1 , Dj)
+
+⩽γθ ¯T π.
+(23)
+Dividing by k, taking limit k →∞on both sides of (21), substituting (22), (23), and using the definition
+of dλ, we obtain
+lim inf
+k→∞
+Vk
+k ⩾¯T π ⟨θ, dλ⟩−γθ ¯T π = δ ¯T π > 0.
+Hence, we have Vk →∞almost surely as k →∞. This implies that under any scheduling policy Vk
+diverges as k →∞. This establishes the proposition.
+10
+Proofs from Section 4
+10.1
+Proof of Lemma 10
+We define the set of ℓnon-zero partitions of positive integer r as
+B(ℓ, r) ≜
+n
+j ∈Nℓ: j1 + · · · + jℓ= r
+o
+which has cardinality |B(ℓ, r)| =
+ r−1
+ℓ−1
+
+. This is due to the fact that each j is partitioning r −ℓfailures
+with ℓ−1 successes. We further observe that
+{Sk,ℓ= r} = ∪k∈B(ℓ,r) ∩n∈Ak(ℓ) {Wk,n = jn} .
+Since Wk,n are i.i.d. geometric with success probability αI, we get for any j ∈B(ℓ, r)
+P
+
+∩n∈Ak(ℓ) {Wk,n = jn}
+
+= (1 −αI)r−ℓαℓ
+I.
+The result follows from the addition of probabilities for disjoint union of events.
+20
+
+
+--- Page 21 ---
+10.2
+Proof of Lemma 11
+From the definition of ζk, we can write 1{ζk⩾ℓ} = 1{Sk,ℓ⩽∥Pk∥1}. From the memoryless property of
+geometric distributions Wk,n is independent of past, Summing over all ℓ∈N, we obtain
+X
+ℓ∈N
+1{ζk⩾ℓ} =
+X
+ℓ∈N
+1{Sk,ℓ⩽∥Pk∥1}.
+Taking conditional expectation on both sides, using the fact that ζk is a discrete random variable,
+rearranging terms, and binomial theorem, we obtain
+E[ζk | ∥Pk∥1] =
+∥Pk∥1
+X
+r=1
+αI
+r−1
+X
+ℓ=0
+r −1
+ℓ
+
+(1 −αI)r−1−ℓαℓ
+I.
+To compute the second moment, we observe that for each ℓ∈N,
+X
+ℓ∈N
+ℓ1{ζk⩾ℓ} =
+X
+ℓ∈N
+ℓ1{Sk,ℓ⩽∥Pk∥1}.
+Taking conditional expectation on both sides, using the fact that ζk is a discrete random variable,
+rearranging terms, and binomial theorem, we obtain
+E[ζk(ζk −1) | ∥Pk∥1] = 2
+∥Pk∥1
+X
+r=1
+α2
+I(r −1).
+10.3
+Proof of Lemma 12
+In each GPU iteration k, the indicator that nth prefilled prompt in the running queue can have a decode
+completion is denoted by Ek,n ≜1{Rk−1,n=1}. Recall that Dk ⊆Yk−1 is the subset of prefilled tokens
+selected for decode batch. The set and the number of prompts that get decoded in this iteration are
+Zk ≜{n ∈Dk : Rk−1,n = 1} ,
+Zk =
+X
+n∈Dk
+Ek,n.
+(24)
+Since the output token length is i.i.d. geometric with success probability αJ, it follows that (Ek,n) is
+i.i.d. Bernoulli with mean αJ. It follows that conditioned on the decode batch size Dk, the number of
+completed decodes in iteration k is a Binomial random variable with parameters (Dk, αJ).
+10.4
+Proof of Proposition 13
+From (6), we can write the evolution of number of prompts in the waiting queue, as
+Xk = Xk−1 + ξk −ζk.
+From (8), we can write the evolution of number of prompts in the running queue, as
+Yk = Yk−1 + ζk −Zk.
+We observe that the number of arriving tokens NI
+k −NI
+k−1 depends on the GPU iteration length Tk
+which in turn depends on (∥Pk∥1 , Dk). The number of prefill tokens ∥Pk∥1 and the number of decode
+tokens Dk, depend on policy π and previous state (∥Wk−1∥1 , ∥Rk−1∥1). Conditioned on the action
+(∥Pk∥1 , Dk), random variables ξk, ζk, and Zk are independent of past from Poisson arrivals, Lemma 11,
+and Lemma 12, respectively. Thus, together with the random representation theorem in [26], it follows
+that ((∥Wk∥1 , ∥Rk∥1) : k ∈Z+) forms a Markov chain.
+21
+
+
+--- Page 22 ---
+10.5
+Proof of Theorem 16
+For the stochastic policy Π and geometrically distributed input and output tokens, we can define the
+history of the process until GPU iteration k as
+GΠ
+k ≜σ(X0, Y0, . . . , Xk, Yk, ξk, Ak).
+Consider ¯T, ¯a defined in (15). Under stochastic policy Π, we denote the mean GPU iteration length as
+¯T Π. From the monotonicity of GPU iteration length and definition of Π and η, we observe that
+¯T Π ⩽¯T.
+(25)
+When M = ∞, the number of running queue is not constrained, and hence prefill processing is never
+blocked by the running-queue capacity. We define partitions of all possible states (x, y) into following
+sets
+S1 ≜{x ∧y > C} ,
+S2 ≜{x ⩽C < y} ,
+S3 ≜{x > C ⩾y} .
+We note that the sets S1, S2, S3 are infinite. For each j ∈[3], we define Sk,j = 1Sj(Xk, Yk). Since
+nominal actions are i.i.d. under stochastic policy Π, it follows that E[Ak+1 | GΠ
+k ] = ¯a, and the conditional
+expectation of feasible random coarse action E[η(Ak+1) | GΠ
+k ] is lower bounded as
+
+¯a1Sk,1 + (¯a1, 0)1Sk,3 + (0, ¯a2)1Sk,2
+
+.
+(26)
+We define the Lyapunov function at each iteration k as
+Vk ≜((Xk + Yk)2 + wX2
+k).
+(27)
+The conditional Lyapunov drift at GPU iteration k is defined as
+∆k ≜E[Vk −Vk−1 | GΠ
+k−1].
+(28)
+From the definition of Lyapunov function in (27) and conditional Lyapunov drift in (28), we can write
+the conditional drift for this iteration k as
+∆k = 2(Xk−1 + Yk−1)E[(ξk −Zk) | GΠ
+k−1]
++ 2wXk−1E[(ξk −ζk) | GΠ
+k−1]
++ E[(ξk −Zk)2 + w(ξk −ζk)2 | GΠ
+k−1].
+Next, we verify the boundedness of the second-order term. We expand the terms and use the conditional
+independence of ξk, ζk, and Zk, together with the expressions for their first and second moments, and
+tower property of conditional expectation, to write
+E[(ξk −Zk)2 + w(ξk −ζk)2 | GΠ
+k−1] = E[(1 + w)λTk
++ w(1 −αI)αI ∥Pk∥1 + (1 −αJ)αJZk
++ (λTk −αJZk)2 + w(λTk −αI ∥Pk∥1)2 | GΠ
+k−1].
+Since ∥Pk∥1 + Dk ⩽C and A is bounded, we have Tk ⩽T ≜maxa∈A Ta. Hence, we can define
+Kw ≜(1 + w)
+
+λT + C
+4 + (λT + C)2
+.
+(29)
+Recall that λ < λ∗and hence using (16), we can define a positive vector
+ϵ ≜¯a −dλ ¯T > 0.
+(30)
+22
+
+
+--- Page 23 ---
+In terms of constant Kw defined in (29), vector ϵ defined in (30), mean GPU iteration time ¯T under
+nominal actions that satisfy (25), and the lower bound on the conditional expectation of feasible random
+coarse actions in (26), we can upper bound the Lyapunov drift ∆k as
+∆k ⩽Kw + 2(Xk−1 + Yk−1)(λ ¯T −¯a2αJ1Sk−1,1∪Sk−1,2)
++ 2wXk−1(λ ¯T −¯a1αI1Sk−1,1∪Sk−1,3).
+We observe that when state (Xk−1, Yk−1) is in state S1, then
+∆k ⩽Kw −2(Xk−1 + Yk−1)αJϵ2 −2wXk−1αIϵ1.
+Since ϵ1, ϵ2 > 0, for sufficiently large queue lengths the drift is negative. When state (Xk−1, Yk−1) is in
+state S2, then
+∆k ⩽Kw + 2CλT −2(Xk−1 + Yk−1)αJϵ2.
+Since ϵ2 > 0, the drift is negative for sufficiently large Yk−1. When state (Xk−1, Yk−1) is in state S3,
+then
+∆k ⩽Kw + 2Cλ ¯T −2Xk−1
+
+wαIϵ1 −λ ¯T
+
+.
+If we choose w >
+λ ¯T
+αIϵ1 , and the queue Xk−1 is sufficiently large, we get a negative drift. Since the
+conditional Lyapunov drift is negative outside a finite set, from the Foster-Lyapunov Theorem we can say
+that the markov chain (Xk, Yk) is positive recurrent.
+23

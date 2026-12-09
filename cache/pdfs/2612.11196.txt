@@ -1,0 +1,1705 @@
+--- Page 1 ---
+SALT: Fail-Fast Session Admission for Prefix-Cached LLM Serving
+under Overload
+Jie Dai
+Harbin Institute of Technology
+China
+daijiehit@foxmail.com
+Meng Hao
+Harbin Institute of Technology
+China
+haomeng@hit.edu.cn
+Weizhe Zhang
+Harbin Institute of Technology
+China
+wzzhang@hit.edu.cn
+Jiaxi Li
+Harbin Institute of Technology
+China
+lijiaxi040601@163.com
+Hongwei Yang
+Harbin Institute of Technology
+China
+yanghongwei@hit.edu.cn
+Hui He
+Harbin Institute of Technology
+China
+hehui@hit.edu.cn
+Desheng Wang
+Harbin Institute of Technology,
+Shenzhen
+China
+wangdesheng@hit.edu.cn
+Abstract
+Supercomputing centers and GPU clusters now operate LLM in-
+ference services for thousands of users, and agentic applications
+send them long, multi-turn sessions. Prefix caching makes these
+sessions cheap but forces a node’s GPU memory to hold both the
+running requests and the cache that accelerates them. This coupling
+makes a serving node metastable: a short overload can collapse
+vLLM, leaving cache hits and goodput at zero long after the load
+subsides. Capping the active sessions prevents the collapse, but
+existing session-level controllers park the sessions they cannot ad-
+mit. We show in a queueing model that parking turns a transient
+overload into a lasting backlog, whereas rejecting excess sessions
+at their first request confines its after-effect to the sessions already
+admitted. We present SALT (Session Admission via Life Tables), a
+session-level admission control scheme for unmodified vLLM that
+decides once per session, at its first request, and never rejects a
+turn of an admitted session. SALT sizes its session window without
+tuning: it budgets each session at its lifetime-average KV-cache
+footprint, learned online in a life table, plus a Gaussian margin. In
+23 overload runs, SALT never collapses, whereas vLLM’s default
+scheduler collapses in 22. SALT improves goodput after an overload
+by 6.7× over vLLM’s default scheduler and by 33% over Mooncake-
+style request rejection. Compared with the parking of CONCUR
+and Basin, it starts 2.5–3.4× as many sessions within the first-token
+latency objective.
+CCS Concepts
+• Computer systems organization →Cloud computing; • Soft-
+ware and its engineering →Scheduling; Memory management;
+• Mathematics of computing →Queueing theory; • General and
+reference →Performance.
+Keywords
+LLM serving, prefix caching, admission control, metastable failures,
+GPU memory management
+1
+Introduction
+Supercomputing centers now run LLM inference as a service on
+their GPU nodes: a serving platform on the Alps supercomputer at
+CSCS has served 13 million requests from over 1000 researchers [42],
+ALCF serves models with vLLM on DGX A100 nodes [40], and
+GWDG’s Slurm-native service has served over 100,000 users [11].
+These services are interactive and bursty, whereas HPC clusters are
+built for batch jobs [11, 42].
+Multi-turn chat and agentic applications send each session’s
+growing context back to the model on every turn. In a one-day
+sample (§5.1) of the public GitHub Copilot agent traces [28], a
+session makes 27 model calls on average and ends with a context
+of 77K tokens. Prefix caching lets the engine reuse the KV cache of
+this context, the attention keys and values it has already computed,
+instead of recomputing it [25, 43].
+Prefix caching couples the requests the engine is running with
+the cache that makes them cheap. Both live in one pool of GPU
+memory: every running request needs KV blocks, and every cached
+prefix holds blocks that a later turn of its session may reuse. We
+measure an engine by its goodput, the turns per second that meet
+a time to first token (TTFT) of at most 3 s and a time per output
+token of at most 100 ms. A user first notices the TTFT of a session’s
+first request, including any wait before admission.
+A collapse that outlives the overload. In Figure 1, a 15-minute
+overload hits vLLM [25], and then the arrival rate returns to a level
+the engine sustains when there is no overload (gray). During the
+overload the default scheduler loses its cache hits (Figure 1b) and
+its goodput falls to zero (Figure 1a), and it stays there even after
+the load subsides. On our synthetic agent workload, Synth, vLLM
+collapses in 8 of 10 overload runs and in none of 3 runs without
+the overload (§2.2). A host-memory KV tier does not prevent the
+collapse. The engine is metastable: a sustaining effect keeps it in a
+bad state “even after the trigger is removed” [19].
+Two feedback loops. Running requests evict cached prefixes.
+Returning turns then miss, recompute their context and run longer,
+arXiv:2612.11196v1  [cs.DC]  7 Dec 2026
+
+
+--- Page 2 ---
+0
+0.5
+1
+goodput (turns/s)
+overload
+stays collapsed
+(a) Goodput
+0
+15
+30
+45
+time (min)
+0
+1
+hit ratio
+(b) Cache hits
+0
+15
+30
+45
+session arrival (min)
+0.1 s
+1 s
+10 s
+1 min
+10 min
+first-request TTFT
+SALT rejects 17% at arrival
+3 s
+(c) New sessions
+no overload
+vLLM default
+Basin-style parking
+SALT
+Figure 1: After a 15-minute overload (shaded), vLLM’s default
+scheduler stays collapsed and Basin-style parking makes new
+sessions wait minutes, while SALT starts the sessions it ad-
+mits in about a second (A800, Llama-3.1-8B, Synth; three
+seeds; (a) 3-minute mean; (c) median by arrival, waiting ses-
+sions included; ticks: rejected arrivals).
+which keeps more requests running (loop R1 in Figure 2). Queue-
+ing also lengthens the time between a session’s turns, and even
+more contexts are evicted before they are reused (loop R2). Concur-
+rent work reports a similar cache-driven collapse on prefill–decode
+disaggregated SGLang [30].
+Session caps. Rejecting individual requests, as queue caps do
+and as Mooncake does when a request’s predicted latency would
+miss its objective [35], works at the wrong granularity. Most re-
+jected turns belong to sessions already being served, and each rejec-
+tion wastes the context its session has cached. Capping the active
+sessions is the right granularity and prevents the collapse. CON-
+CUR [7] keeps the agents it cannot admit pending, and Basin [30]
+parks the first calls of new sessions at its gateway. We call both
+parking: a session waits at the gateway until a slot frees. CONCUR
+targets offline batch inference, where the batch’s completion time
+is what counts. Basin sheds parked sessions only under sustained
+overload, once the head of its queue has waited 15 minutes.
+These controllers have two shortcomings. First, parking does not
+remove the overload but moves it to the gateway as a post-overload
+backlog. Under Basin-style parking, sessions that arrive after the
+overload wait minutes for their first token (Figure 1c). Second, the
+cap must fit the workload. CONCUR’s published thresholds cost
+goodput on our workload, and thresholds tuned on one workload
+thrash the cache when contexts double (§5.4).
+Our insight: fail-fast admission at the session boundary.
+We observe that what a session cap does with the sessions it can-
+not admit determines how long the effects of an overload last.
+In a session-level queueing model (§3), parking leaves a backlog
+whose drain time grows without bound as the post-overload load
+approaches capacity. Rejecting excess sessions at their first request
+(fail-fast) confines the after-effect to the remaining lifetimes of
+admitted sessions and loses no throughput at saturation (§3.3). Tele-
+phone networks likewise block a new call at setup rather than drop
+calls in progress. A session parked for minutes misses its latency
+objective anyway, whereas a rejected client can try another node
+at once.
+We present SALT (Session Admission via Life Tables), a session-
+level admission control scheme that implements this principle as a
+gateway in front of an unmodified vLLM engine. Failing fast leaves
+no post-overload backlog, which addresses the first shortcoming.
+The core of SALT is its session window, the number of sessions it
+lets be active at once. Sizing it needs no tuning step, which addresses
+the second. Because an admission is never taken back, the window
+must be right from the start, so SALT budgets each session at
+its lifetime-average KV footprint, learned online in a life table of
+how sessions grow over their lifetimes. A Gaussian margin absorbs
+fluctuations, and an idle weighting charges an idle session by its
+chance of returning soon. We make the following contributions:
+• Fail-fast session admission: In a queueing model, we show
+that fail-fast admission bounds the after-effect of an overload,
+which parking cannot, and rejects the fewest sessions among
+rules that never make a session wait (§3).
+• A window without a tuning step: We show that the win-
+dow must budget lifetime-average rather than current foot-
+prints, and we relate it to a time-to-live (TTL) budget for the
+prefix cache (§4).
+• GPU evaluation: In 23 overload runs on one and four GPUs,
+SALT never collapses, whereas vLLM’s default scheduler
+collapses in 22. After the overload, its goodput is 6.7× the
+default scheduler’s, and on Synth it starts 2.5–3.4× as many
+sessions on time as parking (§5).
+Our code will be released at https://github.com/Dreamer-HIT/
+SALT.
+2
+Background and Motivation
+2.1
+Prefix Caching for Multi-Turn Sessions
+A session is a sequence of turns. Turn 𝑘sends the whole context so
+far plus some new input, and the engine generates the output. With
+prefix caching, vLLM keeps the KV blocks of a finished request
+in its pool and reuses them when a later request starts with the
+same tokens [25]. Freed blocks stay cached until the pool needs
+space, and vLLM then evicts the least recently released blocks first.
+A returning turn whose context is still cached skips most of its
+prefill, the forward pass over the prompt. A turn whose context
+was evicted must recompute it. On Alps, for a reasoning model,
+over 90% of the input repeats recent requests [42]. Running requests
+and cached prefixes share one pool of 𝑀tokens (about 462K tokens
+for Llama-3.1-8B on our A800).
+2.2
+Cache-Induced Metastability
+A 15-minute overload leaves vLLM collapsed. We overloaded
+vLLM with Synth, the synthetic agent workload of §5.1, for 15
+minutes and then ran it for 30 minutes at a rate it sustains. A
+control run saw only the lower rate, with the same seed. We call a
+run collapsed if the engine is still stuck in its last 10 minutes: a hit
+ratio below 0.3 and more than five requests waiting in the engine
+queue on average. vLLM’s default scheduler collapsed in 8 of 10
+overload runs of Synth, the eight paired runs of Figure 5a and two
+pilot runs, and in none of the 3 controls. In the collapsed state the
+2
+
+
+--- Page 3 ---
+Ô
+more requests
+running at once
+
+engine queue
+grows
+returning turns miss:
+context recomputed,
+turns take longer
+less room for
+the prefix cache
+running
+cache
+longer wait between
+a session’s turns
+wait
+R1
+R2
+crowd-out
+reuse distance
+session window
+≤𝑊
+W overload
+Figure 2: Two feedback loops keep the engine collapsed after
+the overload, and a session window (blue) bounds both places
+where the overload enters.
+Table 1: What each remedy does with the load it cannot serve,
+and what that costs on Synth (§5).
+Remedy
+Excess load goes to
+Must be chosen
+Cost
+vLLM default; host KV
+tier; running-request
+limit
+engine queue
+tier size; limit
+collapse persists
+Queue cap;
+predicted-TTFT
+rejection [35]
+rejected turns
+cap; latency
+model
+breaks sessions
+CONCUR [7]
+pending at the
+gateway
+KV-usage
+thresholds
+post-overload
+backlog
+Basin [30]
+parked; shed under
+sustained overload
+predictor; profiled
+capacity
+post-overload
+backlog
+Parking, clients leave
+after 𝜃
+parked, lost after 𝜃
+𝜃
+backlog returns as
+𝜃grows
+SALT
+rejected at the first
+request
+constants, fixed
+once
+rejects new
+sessions
+hit ratio was zero, and goodput was still zero 20–30 minutes after
+the overload. Preemptions were rare, but running requests held
+96–98% of the KV pool and left the cache no room. A host-memory
+KV tier as large as the GPU pool did not help, because a second
+tier keeps evicted prefixes but does not bound the memory of the
+requests that are running. Figure 2 shows the two feedback loops
+that keep the engine there.
+2.3
+Limitations of Existing Remedies
+Table 1 compares the existing remedies with SALT.
+Request-level rejection. Rejecting turns breaks sessions, be-
+cause most turns belong to sessions already in progress. If each turn
+is rejected independently with the same probability, the share of
+rejections that hit continuing sessions equals the share of continua-
+tion turns, 1 −1/E[𝐾] for 𝐾turns per session, about 88% for Synth.
+In our runs, 77–84% of the rejected turns belonged to sessions that
+had already been served.
+Session-level parking. Session-level caps prevent the collapse,
+but the sessions they park form a backlog that outlives the overload
+(§3). We look for a rule that bounds this after-effect without a tuning
+step.
+3
+Analysis of Session Admission
+A session window must do something with the sessions it can-
+not admit. We compare parking, the choice of CONCUR [7] and
+Basin [30], with fail-fast, the choice of SALT, in the classic contrast
+Parking (CONCUR, Basin)
+Fail-fast (SALT)
+new sessions wait behind the backlog
+new sessions start at once
+rejected at first request
+overload
+(illustrative; 𝑊= 3 slots)
+time
+Figure 3: Sessions that arrive after the overload start at once
+under fail-fast but wait behind the backlog under parking
+(illustrative; same arrivals in both rows; darker bars: arrivals
+after the overload; hatched: waiting at the gateway).
+between a delay system and a loss system. The model explains why
+the two differ in how long the effects of an overload last, and §5.3
+checks it in simulation and on the GPU. The model leaves out the
+cache, which the window of §4 protects.
+3.1
+System Model and Goals
+Model. Sessions arrive as a Poisson process whose rate is 𝜆ℎ𝑖during
+an overload of length 𝑇𝑝and 𝜆𝑙𝑜afterwards. The system starts
+empty. An admitted session occupies one of𝑊slots from admission
+until its last turn completes, for a lifetime 𝑆drawn i.i.d. from a
+distribution 𝐺with mean 1/𝜇and squared coefficient of variation
+𝑐2, and ¯𝐺= 1 −𝐺. A session that arrives while all 𝑊slots are
+busy waits in a FIFO queue under parking and is rejected on arrival
+under fail-fast, which makes the window a loss system [22]. Under
+either rule, no turn of an admitted session is ever rejected. Parked
+sessions wait as long as it takes and rejected sessions do not return.
+Corollary 3.3 relaxes both.
+Assumptions. Lifetimes are independent of admission decisions.
+On the GPU they are longer while the engine is saturated, so we
+read 𝜇as the measured per-slot release rate of the phase under
+discussion. Admission is class-blind: the gateway does not see a
+session’s future lifetime or footprint.
+Goals. We ask four things of an admission rule for interactive
+sessions. Bounded after-effect. After the overload, admission and
+first-token latency return to their no-overload levels within a time
+that does not grow with the length of the overload. Immediate deci-
+sion. A session learns immediately whether it is admitted and never
+queues at the gateway. No throughput loss. At saturation, the rule
+admits sessions as fast as any rule with 𝑊slots. Few rejections. The
+rule turns away as few sessions as possible. Parking meets the last
+two goals but not the first two (Theorem 3.1(a)). Fail-fast meets the
+first three goals (Theorem 3.1(b), Proposition 3.2) and, among rules
+that decide on arrival, rejects the fewest sessions (Proposition 3.2).
+3.2
+Parking versus Fail-Fast
+A parked session uses no GPU memory, but it delays the sessions
+that arrive after it. Each second of overload adds to the parked
+backlog, while fail-fast leaves only the remaining lifetimes of the
+sessions admitted during it. Figure 3 applies both rules to the same
+arrivals.
+3
+
+
+--- Page 4 ---
+Theorem 3.1 (After-effect of an overload). (a) Parking. If
+excess sessions are parked, the expected backlog 𝜏seconds after the
+overload satisfies
+E𝑄(𝑇𝑝+ 𝜏) ≥(𝜆ℎ𝑖−𝑊𝜇)𝑇𝑝−(𝑊𝜇−𝜆𝑙𝑜) 𝜏−𝑊(1 + 𝑐2).
+Hence the expected backlog grows at least linearly with the length of
+the overload, and it stays positive for at least [(𝜆ℎ𝑖−𝑊𝜇)𝑇𝑝−𝑊(1 +
+𝑐2)]/(𝑊𝜇−𝜆𝑙𝑜) seconds after the overload.
+(b) Fail-fast. If excess sessions are rejected on arrival, no session
+ever waits, and a session arriving 𝜏seconds after the overload is
+rejected with probability at most Pr  𝑁𝑜𝑙𝑑(𝜏) + Π(𝜏) ≥𝑊, where
+𝑁𝑜𝑙𝑑(𝜏) counts the sessions admitted before the overload ended that
+are still active, and Π(𝜏) is an independent Poisson variable with mean
+𝜆𝑙𝑜
+∫𝜏
+0
+¯𝐺(𝑢) 𝑑𝑢. This bound depends on the overload only through the
+remaining lifetimes of at most 𝑊sessions, whatever its length 𝑇𝑝.
+Proof sketch. (a) Idle periods only delay departures, so by Lor-
+den’s bound [29] at most 𝑊(𝜇𝑡+ 𝑐2) sessions leave by time 𝑡in
+expectation, and the backlog is at least the arrivals minus these
+departures minus 𝑊. (b) An infinite-server system that starts from
+the sessions active at 𝑇𝑝and sees the same arrivals and lifetimes
+always contains the loss system, so a rejection requires 𝑊ses-
+sions in it. By the marking theorem, its later arrivals still active are
+Poisson, and marking the overload’s arrivals the same way gives
+E 𝑁𝑜𝑙𝑑(𝜏) ≤min{𝑊, 𝜆ℎ𝑖
+∫∞
+𝜏
+¯𝐺(𝑢) 𝑑𝑢} for any 𝑇𝑝.
+□
+Sessions still active when a long overload ends tend to be long
+ones (the inspection paradox, which returns in §4.3), so on average
+they need (1 + 𝑐2)/(2𝜇) more seconds to finish. This sets how long
+fail-fast’s after-effect lasts.
+At our operating point the constant 𝑊(1 + 𝑐2) in (a) is as large
+as the backlog itself, so (a) gives the scaling of the effect and the
+fluid limit gives its size: a backlog 𝑞0 left at the end of the overload
+drains in
+𝑡𝑑≈
+𝑞0
+𝑊𝜇−𝜆𝑙𝑜
+=
+𝑞0
+𝑊𝜇(1 −𝜌𝑊) ,
+𝜌𝑊= 𝜆𝑙𝑜
+𝑊𝜇,
+(1)
+which diverges as 𝜆𝑙𝑜approaches 𝑊𝜇. Basin’s fluid model gives
+the same drain time for the queue of sessions waiting to enter (its
+Eq. 4) [30]. Theorem 3.1 adds the fail-fast branch, which leaves no
+backlog to drain.
+3.3
+Fail-Fast Optimality and Client Patience
+Proposition 3.2 (Optimality of fail-fast). Among admission
+policies that decide on arrival, do not observe a session’s lifetime or
+footprint, and keep at most 𝑊sessions active, fail-fast, which admits
+whenever a slot is free, admits stochastically at least as many sessions
+as any other policy by every time 𝑡. No policy that keeps at most 𝑊
+sessions active and does not observe lifetimes, whether or not it lets
+sessions wait, admits more than 𝑊𝜇sessions per second in the long
+run.
+Proof sketch. Give the 𝑘-th session admitted by either policy
+the same lifetime. By induction on 𝑘, fail-fast admits its 𝑘-th session
+no later, and the throughput bound follows as in Theorem 3.1(a).
+□
+Letting sessions wait therefore adds no throughput at saturation.
+During our GPU overloads, fail-fast admitted sessions within 3% of
+the bound 𝑊𝜇.
+SALT gateway
+vLLM engine (unmodified)
+later turns: never rejected
+➍
+➊first request
+➋✓admit
+Æ
+Agentic clients
+multi-turn sessions
+new session
+➌
+p reject at once
+Window estimator
+every 1 s
+Â
+life table →𝑓life
+idle weight 𝑃𝐻
+Gaussian margin
+O
+𝑊
+Gate
+active
+free
+active < 𝑊?
+running requests
+prefix cache
+KV pool 𝑀(GPU memory)
+>
+GPU
+➎
+turn
+events
+pool size 𝑀
+Figure 4: SALT’s gate admits or rejects each new session at
+its first request without holding it, and its window estimator
+recomputes 𝑊every second (block arrows: requests; dashed
+arrows: signals).
+Corollary 3.3 (Client patience and retries). (i) If parked
+sessions leave after waiting 𝜃, the queue holds only sessions that
+arrived within the last 𝜃seconds, and in the fluid model the longest
+wait after an overload is min{𝜃,𝑤∞}, where 𝑤∞is the longest wait
+under infinite patience. (ii) Under fail-fast, a retry is just another
+arrival at the gateway: it never puts more than 𝑊sessions in the
+engine and costs no GPU work.
+Parking and fail-fast are thus the two ends of a range indexed
+by the patience 𝜃. A gateway that parks leaves 𝜃to the client, and
+production clients are patient: the OpenAI and Anthropic Python
+SDKs time out after 600 s by default [2, 34], the order of the longest
+waits in our parking runs (557–807 s). A gateway that rejects sets
+𝜃= 0 itself. Clients that keep retrying rebuild a queue on their side,
+and (i) applies with 𝜃equal to their retry budget.
+Takeaway. Admit or reject each new session at its first request
+instead of leaving its wait to the client’s patience, and never reject
+a turn of an admitted session.
+4
+SALT Design
+4.1
+Overview
+Figure 4 shows SALT’s two parts, a gate and a window estimator, in
+front of an unmodified vLLM engine. The gate decides at a session’s
+first request (➊). It admits the session if fewer than 𝑊sessions are
+active (➋) and rejects it otherwise (➌), and later turns of admitted
+sessions pass through untouched (➍). The window estimator recom-
+putes 𝑊every second (➎) from the size 𝑀of the engine’s KV pool
+and from a life table of footprints and session ends per turn index.
+Because footprints grow with a session’s age, the window budgets
+lifetime averages (§4.3). It adds a Gaussian margin for fluctuations
+(§4.4) and charges an idle context only for the next 𝐻seconds, since
+it may never return (§4.5). Algorithms 1 and 2 list the logic, except
+an emergency brake (§4.6).
+4
+
+
+--- Page 5 ---
+4.2
+Session-Boundary Admission
+The gate applies fail-fast admission (§3.2) once per session, in
+lines 2–3 of Algorithm 1. In a deployment, a rejection is an im-
+mediate HTTP 429, and a Retry-After hint or x-should-retry:
+false tells the client whether to come back. By Proposition 3.2,
+fail-fast rejects the fewest sessions among rules that never make a
+session wait. By Corollary 3.3, retries cannot push the engine past
+𝑊sessions.
+4.3
+Lifetime-Average Footprint
+The window must reserve memory for sessions whose footprint
+keeps changing. A session’s KV footprint grows with every turn,
+because each turn’s context contains all previous turns, and the foot-
+print SALT charges drops while the session is idle and its context
+may be evicted (§4.5).
+Proposition 4.1 (Lifetime-average budget). Let 𝐹(𝑎) be a
+session’s KV footprint at age 𝑎and 𝑆its lifetime. Under any admission
+policy that does not look at (𝑆, 𝐹), the long-run average footprint per
+active session is
+𝑓life =
+E
+h∫𝑆
+0 𝐹(𝑎) 𝑑𝑎
+i
+E[𝑆]
+.
+(2)
+In a stationary system this equals the current mean footprint of the
+active sessions. When many slots fill at once, as after a cold start, the
+active sessions are young. If footprints grow with age, their current
+mean underestimates 𝑓life, and for footprints that grow linearly from
+𝑓0, this mean tends to 𝑓0 right after the cold start.
+Proof sketch. For i.i.d. sessions independent of admission, Lit-
+tle’s law for time averages [17] gives the time-average total foot-
+print and number of active sessions as the admission rate times
+E
+∫𝑆
+0 𝐹(𝑎) 𝑑𝑎and E[𝑆]. Their ratio, a renewal-reward average [3], is
+𝑓life. At time 𝑡after a cold start with Poisson arrivals and no binding
+window, the ages of the active sessions are i.i.d. with density propor-
+tional to ¯𝐺(𝑎) on [0,𝑡), so for 𝐹(𝑎) = 𝑓0 + 𝛽𝑎their mean footprint
+tends to 𝑓0 as 𝑡→0, whereas 𝑓life = 𝑓0 + 𝛽(1 + 𝑐2)/(2𝜇).
+□
+Because admission is irreversible, a slot must be budgeted for its
+session’s average over its whole lifetime rather than for its current
+footprint. The cold-start bias is the inspection paradox of §3.2 seen
+from the other side, and §5.5 measures it on the GPU.
+SALT estimates 𝑓life online with a life table indexed by turn
+number: the gate records when sessions continue or end (Algo-
+rithm 1, lines 5 and 9), and the estimator accumulates footprints
+(Algorithm 2, lines 1–3) and evaluates the table (lines 6–7). For
+turn index 𝑘it records how often sessions end after turn 𝑘(ℎ𝑘),
+how long the stay at index 𝑘lasts (𝑑𝑘), and the time-averaged foot-
+print during that stay (¯𝜑𝑘). With survival probabilities 𝑟0 = 1 and
+𝑟𝑘+1 = 𝑟𝑘(1 −ℎ𝑘), the estimate is
+ˆ𝑓life =
+Í
+𝑘𝑟𝑘𝑑𝑘¯𝜑𝑘
+Í
+𝑘𝑟𝑘𝑑𝑘
+,
+(3)
+the plug-in form of Eq. (2) decomposed by turn. Sparse rows are
+shrunk toward pooled values, and indices beyond the largest one
+observed get a geometric tail that grows the footprint by the mean
+per-turn increment. Until it has seen 𝑛0 = 5 session ends, SALT
+Algorithm 1 SALT admission gate
+Input: window 𝑊(Algorithm 2)
+State: admitted sessions A; life table 𝐿; for each 𝑖∈A, its turn
+index 𝑘𝑖, context 𝑐𝑖and idle age 𝑔𝑖
+Output: admission or rejection of each new session
+1: procedure OnFirstReqest(𝑠)
+⊲new session 𝑠
+2:
+if |A| < 𝑊then A ←A ∪{𝑠}, 𝑘𝑠←0, forward
+3:
+else reject 𝑠at once
+⊲fail-fast (Thm. 3.1)
+4: procedure OnReqest(𝑖,𝑘)
+⊲turn 𝑘≥1, never rejected
+5:
+record continuation in 𝐿; 𝑘𝑖←𝑘; mark 𝑖running; forward
+6: procedure OnResponseEnd(𝑖)
+7:
+mark 𝑖idle; 𝑐𝑖←its context length
+8: procedure OnSessionEnd(𝑖)
+9:
+record in 𝐿that 𝑖ended after turn 𝑘𝑖; A ←A \ {𝑖}
+Algorithm 2 SALT window estimator, run every Δ = 1 s
+Input: KV pool 𝑀; 𝑧, 𝐻, 𝑛0; mean turn increment ˆ𝑢; the state of
+Algorithm 1
+Output: window 𝑊
+1: for each 𝑖∈A do
+2:
+𝜑𝑖←reserved KV, or 𝑃𝐻(𝑔𝑖) (𝑐𝑖+ ˆ𝑢) if idle
+⊲Prop. 4.3
+3:
+add 𝜑𝑖Δ and Δ to row 𝑘𝑖of 𝐿
+4: 𝑚, 𝑣←smoothed mean and coefficient of variation of the 𝜑𝑖
+5: if at least 𝑛0 sessions have ended then
+6:
+from 𝐿: ℎ𝑘, 𝑑𝑘and ¯𝜑𝑘of each turn index 𝑘
+7:
+𝑓←ˆ𝑓life from Eq. (3)
+⊲Prop. 4.1
+8: else
+9:
+𝑓←𝑚
+⊲snapshot until the table matures
+10: 𝑊←max{𝑁: 𝑁𝑓+ 𝑧𝑣𝑓
+√
+𝑁≤𝑀}
+⊲Prop. 4.2
+sizes the window from the smoothed current mean footprint (Al-
+gorithm 2, line 9). This snapshot underestimates footprints after a
+cold start (Proposition 4.1), which a cold system absorbs because it
+is far from full. A young table errs the other way, because the first
+sessions to end are short ones. Its overestimate shrinks within five
+minutes but makes SALT conservative in the first minutes after a
+cold start.
+4.4
+Gaussian Margin
+Budgeting every slot at its mean would overflow the KV pool about
+half the time, because the total footprint fluctuates around 𝑁𝑓life.
+Proposition 4.2 (Eqivalent-capacity window). If the foot-
+prints of 𝑁active sessions are independent with mean 𝑓life and stan-
+dard deviation 𝜎, then under the normal approximation the largest 𝑁
+with
+𝑁𝑓life + 𝑧1−𝜀𝜎
+√
+𝑁≤𝑀
+(4)
+keeps the probability that the footprints exceed the KV pool 𝑀at
+about 𝜀. A Bernstein margin [4] bounds this probability by 𝜀for any
+independent, bounded footprints, at the cost of a smaller window.
+Proof sketch. The rule applies the central limit theorem to
+the total footprint of 𝑁stationary sessions, of mean 𝑁𝑓life and
+5
+
+
+--- Page 6 ---
+standard deviation 𝜎
+√
+𝑁. Applied to the centered footprints, Bern-
+stein’s inequality [4, Cor. 2.11] replaces the Gaussian margin with a
+wider one that is valid at every finite 𝑁and grows with the largest
+footprint.
+□
+SALT sets 𝑊to the largest 𝑁that satisfies Eq. (4) (Algorithm 2,
+line 10), with 𝜀= 0.1 (𝑧= 1.28). It takes 𝜎as 𝑓life times the coeffi-
+cient of variation of the current footprints. Eq. (4) is the Gaussian
+equivalent-capacity rule of bufferless call admission [16, 20, 23].
+Unlike a call’s rate, which is stationary from setup on, a session’s
+footprint grows with its age, so the mean in Eq. (4) must be the
+lifetime average of Proposition 4.1. An overflow also evicts prefixes
+and slows the engine (§2) instead of dropping packets. Over a run,
+the margin made the window 13–14% smaller than 𝑀/ ˆ𝑓life on Synth
+and 17–20% with doubled contexts or on the 14B model, and §5.5
+ablates it.
+4.5
+Prefix-Cache Protection
+Charging an idle session its whole context would reserve room
+for it indefinitely and shrink the window, even if the session will
+not return soon. SALT instead counts an idle context of age 𝑔with
+weight 𝑃𝐻(𝑔) = Pr(𝑍≤𝑔+ 𝐻| 𝑍> 𝑔), the probability that the
+session returns within the next 𝐻seconds, where 𝑍is the idle gap
+between turns (Algorithm 2, line 2).
+Proposition 4.3 (TTL budget). (a) For any distribution of idle
+gaps, the 𝑃𝐻weighting charges an idle context, on average, what
+a TTL cache with timeout 𝐻would hold for it: E
+∫𝑍
+0 𝑃𝐻(𝑔) 𝑑𝑔=
+E[min(𝑍, 𝐻)]. (b) Let 𝑇𝐶(𝑡) be the characteristic time of an LRU
+cache [6, 12]: the idle age of the oldest context still cached at 𝑡.𝑇𝐶falls
+below 𝐻exactly when the TTL occupancy 𝑂𝐻, the running KV plus
+all contexts released in the last 𝐻seconds (including those of ended
+sessions), exceeds 𝑀. Hence, if 𝑂𝐻≤𝑀with probability at least 1 −𝜀
+at the instants turns return, the hit ratio of returning turns is at least
+𝐹𝑍(𝐻) −𝜀.
+Proof sketch. (a) By Tonelli’s theorem, both sides equal the
+integral over 𝑔≥0 of Pr(𝑔< 𝑍≤𝑔+ 𝐻). (b) A full LRU cache
+evicts released contexts in the order of their release, so a context is
+cached exactly when its idle age is below 𝑇𝐶; the occupancy is non-
+decreasing in the age threshold, so 𝑇𝐶< 𝐻exactly when 𝑂𝐻> 𝑀.
+A returning turn hits if and only if its gap is below 𝑇𝐶, hence with
+probability at least Pr(𝑍≤𝐻, 𝑇𝐶≥𝐻) ≥𝐹𝑍(𝐻) −𝜀.
+□
+SALT thus charges each session what a TTL cache with timeout
+𝐻would hold for it, so contexts returning within 𝐻seconds stay
+cached unless the pool overflows. Part (a) is a statement about the
+mean, and 𝑂𝐻also counts the contexts of sessions that ended in
+the last 𝐻seconds (about 5% of 𝑀), which SALT does not charge.
+We therefore treat 𝜀as a nominal level and check the margin on
+the GPU (§5.4).
+4.6
+Implementation and Overhead
+SALT has no tuning step. We fixed every constant in Table 2 in
+simulation on Synth (§5.1) before the first GPU run and kept it for
+all workloads and models, and nothing is profiled offline. §5.5 varies
+𝜀, 𝐻, 𝑛0 and the brake’s queue threshold.
+Table 2: SALT’s constants (fixed on Synth before the first
+GPU run).
+Constant
+Role
+Value
+𝜀
+nominal overflow probability in Eq. (4)
+0.1
+𝐻
+reuse horizon of the idle weighting
+15 s
+𝑛0
+ended sessions before the life table is used;
+shrinkage weight
+5
+period
+update of ˆ𝑓life and 𝑊
+1 s
+𝜏𝑠
+smoothing of ˆ𝑢and of the footprint spread
+30 s
+warm-up
+returns observed before 𝑃𝐻is used
+40
+brake
+hit ratio over 10 s; requests awaiting a first
+token
+0.5; 8
+SALT needs five inputs. Each request must carry a session iden-
+tifier, as Continuum’s requests carry a program identifier [27]. Our
+load generator supplies it. SALT sees the start and end of every
+turn as it forwards requests and streams responses. It charges a
+running turn its prompt plus the larger of the tokens generated so
+far and the running mean output length. It learns that a session has
+ended from an explicit signal, which our load generator sends. A
+deployment can take this signal from the agent framework or fall
+back on an idle timeout, which in simulation works at the cost of
+holding the slot until it expires. It also needs the KV pool size 𝑀,
+which vLLM reports at startup, and, for its brake, the engine’s hit
+ratio. 𝑃𝐻comes from a Kaplan–Meier estimate of the return gaps.
+Until 40 returns have been observed, idle contexts count in full. In
+our prototype the gate runs in the load generator’s process, in front
+of its HTTP client. An admission decision is one comparison, and
+the once-per-second update of the life table and the window takes
+about 60 𝜇s for 40 active sessions. An emergency brake shrinks the
+window for 30 s if the engine’s hit ratio over 10 s falls below 0.5
+while more than 8 requests await a first token. It pauses admitted
+sessions at turn boundaries, the one case in which SALT delays an
+admitted session. It never triggered in our GPU runs.
+5
+Evaluation
+Our evaluation answers five research questions:
+• RQ1: How does SALT perform compared with the baselines
+under overload (§5.2)?
+• RQ2: How does SALT affect the latency of new sessions
+(§5.3)?
+• RQ3: How robust is SALT across workloads, models and
+hardware (§5.4)?
+• RQ4: How much does each component of SALT contribute
+to its performance (§5.5)?
+• RQ5: How accurately does our simulator predict the GPU
+runs (§5.6)?
+5.1
+Experimental Setup
+Testbed. One NVIDIA A800 80GB PCIe GPU runs vLLM 0.31.0
+with prefix caching and its default scheduler. Inference services at
+HPC centers run on the same class of GPU, for example vLLM on
+the DGX A100 nodes of ALCF [40]. Table 3 lists the models and
+their KV pools. We extend the context of Qwen2.5-14B-Instruct to
+6
+
+
+--- Page 7 ---
+Synth
+(8 runs)
+ctx ×2
+(6 runs)
+14B
+(3 runs)
+trace
+(3 runs)
+70B ×4
+(3 runs)
+0
+0.2
+0.4
+0.6
+0.8
+goodput after overload
+(turns/s) ↑
+7/8
+6/6
+3/3
+3/3
+3/3
+SALT: 6.7× vLLM's goodput
+over all 23 runs
+(a) 23 paired runs: vLLM collapsed in 22, SALT in none
+0
+0.2
+0.4
+0.6
+0.8
+goodput after overload (turns/s) ↑
+Synth (3 runs)
+queue cap
+predicted-TTFT rejection
+SALT
+ctx ×2 (3 runs)
+queue cap
+SALT
++26–33%
++19%
+(b) Rejecting turns: goodput after overload
+0
+25%
+50%
+75%
+100%
+vLLM default
+predicted-TTFT rejection
+CONCUR (parking)
+tuned window, parking
+Basin-style parking
+10 s abandonment
+published thresholds
+tuned window
+SALT
+36%
+53%
+46%
+24%
+26%
+33%
+73%
+20%
+76%
+24%
+82%
+18%
+82%
+17%
+SALT starts 2.5–3.4×
+as many on time
+(c) Synth: where the sessions go
+first token ≤ 3 s
+later
+later turn rejected
+rejected or left
+Synth
+(3 runs)
+ctx ×2
+(3 runs)
+trace
+(3 runs)
+0
+25%
+50%
+75%
+100%
+sessions started
+within 3 s ↑
+2.5×
+2.1×
+1.3×
+(d) Starting on time: SALT vs Basin-style parking
+Basin-style parking
+SALT
+vLLM default
+SALT
+collapsed by the end of the run (count above the bar)
+no overload
+Figure 5: Main results: vLLM’s default scheduler collapsed in 22 of the 23 paired overload runs and SALT in none (a). SALT’s
+goodput after the overload was 19–33% higher than with request-level rejection (b), and SALT started 2.5–3.4× as many Synth
+sessions within 3 s as parking (c) and 1.3–2.5× as many as Basin-style parking on all three workloads (d). (a) Every paired run
+(settings in Table 3); (b–d) three seeds per workload; ↑: higher is better.
+Table 3: GPU settings: workload, model, KV pool (tokens),
+arrival rate during and after the overload (sessions/s), and
+seeds (in parentheses: SALT and the tuned window only).
+Setting Workload
+Model, GPUs
+KV pool Rates
+Seeds
+Synth
+Synth
+Llama 8B, A800
+461,792 0.16, 0.06
+2, 4, 6, 11–15
+ctx ×2 Synth, contexts ×2 Llama 8B, A800
+461,792 0.09, 0.03
+2, 4, 6, 11–13
+14B
+Synth
+Qwen 14B, A800
+238,336 0.09, 0.03
+2, 4, 6
+trace
+Copilot trace
+Llama 8B, A800
+461,792 0.075, 0.03 2, 4, 6 (8, 10, 12)
+70B ×4 Synth
+Llama 70B, 4 A100 497,072 0.09, 0.04
+2, 4, 6
+64K tokens with YaRN. A second testbed, a node with four A100-
+SXM4-80GB GPUs (the A800 is the A100’s export variant) connected
+over PCIe, runs Llama-3.1-70B-Instruct with tensor parallelism, and
+prefill runs at about 1,750 tokens per second there. The gateways
+and the load generator run on the same host and talk to vLLM’s
+OpenAI-compatible API. We also use a simulator, an iteration-level
+model of one vLLM-like engine whose KV pool is shared by running
+requests and an LRU prefix cache. Its iteration times are fitted to
+microbenchmarks on each testbed, and the GPU gateway runs the
+simulator’s SALT code, frozen before the first GPU run.
+Workloads. Synth is a synthetic agent workload. Its sessions
+arrive as a Poisson process, start with a log-normal context (median
+4,096 tokens), add a tool result and an output on every turn, and
+pause between turns for a short (tool) or a long (user) think time.
+A session draws its number of turns with mean 10 and ends earlier
+once its context exceeds 32K tokens. The doubled-context variant
+scales every input length and the context limit by two. The trace
+workload replays GitHub Copilot agent sessions from the public
+2026 traces [28]: a uniform sample of 10,459 sessions from one day,
+each with its recorded calls, prompt and output lengths, and the
+measured gaps between calls. A session makes 27 calls on average
+(median 14) and lasts 52 minutes (median 6.5). In the replay, sessions
+arrive as a Poisson process at our rates, and contexts grow mono-
+tonically, without prompt edits or prompts shared across sessions.
+Because the median production prompt has 56K tokens, we scale
+all input lengths by 0.25 to fit the 8B model on one GPU. Output
+lengths and the gaps keep their recorded values.
+Protocol. Each run starts from an empty system, overloads it
+for 15 minutes and then runs 30 minutes at a lower rate. We chose
+both rates with the simulator (§5.6) so that the lower one alone is
+sustainable. Table 3 lists both rates of each setting, and we chose
+those of the four-GPU node before its first run. Within a 45-minute
+run, the low rate alone did not collapse vLLM’s default scheduler
+in at least ten simulated seeds of each setting. Nor did it collapse
+vLLM in the six GPU runs without an overload (three on Synth
+and one each on the 14B model, the trace and the four-GPU node).
+Every configuration uses the same seeds, so all methods see the
+7
+
+
+--- Page 8 ---
+same sessions. Seeds 2, 4 and 6 are those on which the simulator
+predicted a collapse of the default scheduler when we planned the
+first GPU runs, and we compare all methods on them. SALT, the
+tuned window and the default scheduler also ran on the other seeds
+in Table 3, which were not selected, and the published thresholds
+also ran on those of Synth. A rejected session does not retry unless
+stated otherwise.
+Baselines. All baselines are our own gateway-side implementa-
+tions. Besides vLLM’s default and two request-level baselines, we
+compare session caps in two ways. An ablation of the admission
+rule keeps one window and changes only what happens to excess
+sessions, and a comparison of windows keeps fail-fast admission
+and changes only the window. CONCUR as designed and Basin-
+style parking stand for the published parking controllers. vLLM
+default admits everything, and + host KV tier adds 56 GiB of CPU
+memory through vLLM’s native offloading. Predicted-TTFT rejection
+(Mooncake-style) applies the TTFT test of Mooncake’s admission
+check [35] to every turn and rejects a turn whose predicted TTFT
+exceeds the 3-s objective. We omit Mooncake’s decoding checks,
+which target disaggregated decode instances. Queue cap, our vari-
+ant, adds to a CONCUR window a cap that rejects a turn when four
+turns already wait. A turn rejected by either request-level baseline
+is not retried. CONCUR [7] grows a window of active agents addi-
+tively while KV usage is low and cuts it multiplicatively when usage
+is high and the hit ratio has fallen (AIMD), and pauses admitted
+agents above the window at turn boundaries. We run it as designed,
+with new sessions parked, and with SALT’s fail-fast admission,
+so that the comparison isolates the window. The fail-fast version
+runs once with the published thresholds, whose lower threshold
+“requires more careful calibration” [7], and once with thresholds
+we tuned on Synth by a search over 236 settings in the simulator,
+the tuned window. Like SALT’s constants, these thresholds were
+fixed on Synth before any GPU run, so every other workload is
+new to both. Tuned window, parking keeps that window but parks,
+and parking, 10 s abandonment lets parked clients leave after 10 s.
+Basin-style parking ports Basin’s gateway [30]: new sessions wait
+in one queue in arrival order, as in Basin’s hardware prototype, and
+are admitted while the peak contexts of the admitted sessions fit
+a budget that adapts to the hit ratio. We give the port these peak
+contexts exactly. A parked session is shed only under sustained
+overload, once the head of the queue has waited 15 minutes. Our
+port omits decode-memory lending and the ordering of engine
+queues by session priority, which need Basin’s modified, disaggre-
+gated engine.
+Metrics. Goodput counts the turns per second whose TTFT is at
+most 3 s and whose time per output token is at most 100 ms, after
+the overload unless stated otherwise. A rejected turn counts as a
+failure. A session starts on time if its first request gets a first token
+within 3 s, including any gateway wait, and a rejected session never
+does. Post-overload success is the share of the sessions arriving in
+the 20 minutes after the overload that start within 10 s and see no
+rejection. We fixed goodput after the overload, the share of sessions
+with a rejected turn and the first-request TTFT before the runs, and
+defined the on-time and post-overload-success views and goodput
+during the overload and over the whole run after seeing the data.
+Basin charges a gateway wait to a session-level slowdown [30]. We
+charge it to the first request’s TTFT. “𝐴is 𝑥% higher than 𝐵” means
+0.1 s
+1 s
+10 s
+1 min
+10 min
+first-request TTFT
+0
+0.25
+0.5
+0.75
+1
+share of all
+sessions started ↑
+3 s
+SALT 0.83 · 17% rejected
+parking overtakes SALT
+predicted-TTFT rejection
+Basin-style parking
+SALT
+CONCUR (parking)
+10 s abandonment
+Figure 6: SALT starts 82% of Synth’s sessions within 3 s,
+against at most a third under parking, which overtakes SALT
+only after 6.5–7.6 minutes (A800; three seeds).
+𝐴= (1 + 𝑥/100) 𝐵. Intervals are 95% confidence intervals of paired
+differences over the seeds.
+5.2
+RQ1: Overall Performance
+SALT prevents the collapse in every run. Across the 23 paired
+overload runs on Synth, doubled contexts, Qwen2.5-14B, the trace
+and the four-GPU node, SALT never collapsed, but vLLM’s default
+scheduler collapsed in 22 (Figure 5a). A run counts as collapsed if
+the engine is still stuck in its last 10 minutes, so one trace run had a
+high goodput after the overload and collapsed only near its end. On
+the eight fresh seeds, which were not selected, the default collapsed
+in seven. No controller with a session window collapsed in any run.
+SALT completed 6.7× as many turns within the latency objectives
+as the default after the overload, and 2.7× as many over the whole
+runs. In the one paired run in which the default recovered on its
+own, SALT’s goodput stayed within 3.6% of it. Neither a 56 GiB
+host-memory KV tier nor a limit of 32 running requests, which
+bounds requests rather than sessions, prevented the collapse on
+any of the three GPU seeds. Nor did a warm start of 15 minutes at
+the low rate.
+Rejecting turns breaks sessions. On Synth, request-level re-
+jection also avoided a lasting collapse, but at the sessions’ expense:
+predicted-TTFT rejection rejected a turn in 46% of the sessions, half
+of them after the session had started (Figure 5c). It also let goodput
+fall below 0.1 turns per second for 7–11 of the first 25 minutes of
+each run, which never happened with SALT. SALT’s goodput after
+the overload was 33% higher than that of predicted-TTFT rejection
+(42% over the whole run; Figure 5b). Against the queue cap, which
+rejected a turn in 45% of the sessions, it was 26% higher on Synth
+and 19% higher with doubled contexts.
+5.3
+RQ2: Latency Analysis
+On Synth, SALT starts 2.5–3.4× as many sessions on time as
+parking. Figure 5c follows every session of Synth on the three
+seeds where we compare all methods, and counts rejected sessions
+as failures. The tuned window with fail-fast admission, the same
+window with parking, and parking with 10-s abandonment form an
+ablation of the admission rule. They share the window, the seeds
+and the engine, and only what happens to excess sessions differs.
+CONCUR, the tuned window with parking and Basin-style parking
+8
+
+
+--- Page 9 ---
+0
+15
+30
+45
+time (min)
+0
+20
+40
+60
+80
+parked sessions
+(a) Parking: backlog
+0
+15
+30
+45
+time (min)
+0
+20
+40
+60
+80
+sessions
+rejected
+free slots: new
+sessions start at once
+(b) SALT: no backlog
+CONCUR (parking)
+tuned window, parking
+Basin-style parking
+10 s abandonment
+window W
+active sessions
+Figure 7: SALT holds no backlog and stops rejecting within
+3 minutes of the overload’s end, while parking carries the
+overload into the rest of the run (Synth, one run, A800; ticks:
+arrivals SALT rejected).
+0.5
+0.7
+0.9
+1.1
+post-overload load ρW
+0
+25
+50
+75
+drain time (min)
+load above
+capacity
+Eq. (1)
+(a) Backlog left by parking
+5
+10
+15
+20
+30
+overload length (min)
+0
+0.5
+1
+post-overload
+success (≤10 s) ↑
+parking
+fail-fast
+SALT
+(b) Any overload length
+Figure 8: Only parking’s after-effect grows with the overload
+(simulation). (a) 𝑊= 32, 15-minute overload, five seeds; di-
+amonds: means; triangles: not drained; Eq. (1) with a fitted
+𝑊𝜇= 0.088 s−1. (b) Synth, eight seeds.
+park without a timeout. They rejected no session, yet they started
+only 24–33% of all sessions on time, against 82% for SALT, which
+rejected 17%. Under parking, the median first request waited 3 min-
+utes. Figure 6 plots the share of all sessions that had started against
+the wait for a first token. A rejected session never starts, so SALT’s
+curve levels off at 0.83, the share it admits, and parking overtook
+SALT only for users who would wait more than six minutes. The
+gap was widest after the overload, when the backlog delayed new
+sessions: post-overload success was 0.96 under SALT, against 0–0.04
+under parking. Basin-style shedding never triggered, because no
+parked session waited the full 15 minutes.
+With doubled contexts and on the trace, SALT started 2.1× and
+1.3× as many sessions on time as Basin-style parking (Figure 5d).
+After minutes of waiting, parking eventually serves the sessions
+that SALT rejects, which raised its goodput after the overload on
+all three workloads (by 9–16% on Synth).
+Only parking leaves the backlog of Eq. (1). At the end of the
+overload, the nine parking runs held 35–67 parked sessions (Fig-
+ure 7a), which took 18 to more than 30 minutes to drain, consistent
+with the form of Eq. (1) at each run’s backlog and release rate. In
+simulation, Eq. (1) with one fitted release rate matched the mean
+drain time within 1–8% for 𝜌𝑊≤0.8 (Figure 8a). As the overload
+grew from 5 to 30 minutes, post-overload success under parking
+fell from 1.00 to 0.01 (Figure 8b). Fail-fast kept it at 0.95–1.00 by
+0
+5
+10
+15
+20
+sessions rejected or left (%)  ← better
+0
+0.25
+0.5
+0.75
+1
+post-overload
+success (≤10 s) ↑
+θ = 0
+10 s
+30 s
+1 min
+2 min
+5 min
+∞
+tuned window, simulator
+tuned window, GPU
+SALT, simulator
+Figure 9: Waiting a few seconds at the gateway behaves like
+failing fast, and longer waits reject fewer sessions only by
+letting the backlog return (labels: bound 𝜃; simulator: Synth,
+20 seeds; GPU: three seeds).
+2
+15
+60
+240
+idle gap before the turn (s)
+0
+0.5
+1
+prefix hit ratio
+H
+(a) Hit ratio vs idle gap
+0
+0.3
+0.6
+time share
+current-mean
+window
+tuned
+window
+SALT
+(b) Time with TC < H
+Synth
+ctx×2
+current-mean window
+tuned window
+SALT
+Figure 10: SALT kept the cache’s characteristic time 𝑇𝐶above
+𝐻= 15 s, so returning turns hit the cache until idle gaps far
+beyond 𝐻(A800; last ten minutes of the overload; (a) Synth,
+three seeds, two for the current-mean window of §5.5; (b) one
+marker per run).
+rejecting more sessions as the overload grew, up to 24%. SALT and
+the tuned window stopped rejecting within 212 s of the overload’s
+end on all eight Synth seeds (Figure 7b shows one of them). At
+every such rejection, sessions admitted during the overload still
+held at least 21 slots.
+Short waits behave like fail-fast. When parked clients left
+after 10 s, no backlog remained, and post-overload success was
+0.97, close to SALT’s 0.96. Of all sessions, 20% left, against the
+17% that SALT rejected. Figure 9 varies the bound 𝜃on a new
+session’s wait, from fail-fast (𝜃= 0) to parking. Longer bounds reject
+fewer sessions, but on the GPU a 120-s bound let post-overload
+success fall to 0.64. The GPU runs use the three seeds on which
+the simulator predicted a collapse, so they lie below the simulator’s
+20-seed average. Rejected retries never reach the engine, so clients
+that keep retrying wait on their own side without slowing admitted
+sessions, and no run collapsed.
+5.4
+RQ3: Robustness Analysis
+Without a tuning step, SALT matches a window tuned on
+Synth. Over the eight Synth seeds, SALT’s goodput after the over-
+load was 9% higher than with CONCUR’s published thresholds. It
+was on par with the tuned window (+0.3%, interval −2.7 to +3.3%),
+9
+
+
+--- Page 10 ---
+0
+15
+30
+45
+time (min)
+0
+20
+footprint per
+session (K tokens)
+final flife
+young table
+(a) Footprint estimates
+0
+15
+30
+45
+time (min)
+0
+50
+100
+window (sessions)
+(b) Session window
+current-mean window
+tuned window
+SALT
+Figure 11: Early in the overload, a window sized from the
+current mean footprint is about twice SALT’s, because the
+young sessions of a cold start look small (Synth, one run,
+A800; the current-mean window has no margin).
+and both matched the runs without an overload, in which demand
+rather than the window limits goodput. On these eight seeds, both
+rejected 14% of the sessions. During the overload, when capacity
+binds, SALT served 7.7% more (interval +0.8 to +14.7%), because
+it kept the cache (Proposition 4.3). Its characteristic time 𝑇𝐶, the
+idle age of the oldest context still cached, never fell below 𝐻in the
+last ten minutes of the overload, so its hit ratio stayed near one
+until idle gaps far beyond 𝐻and then stepped down (Figure 10a).
+Reconstructed from the turn logs, the TTL occupancy 𝑂𝐻of Propo-
+sition 4.3 exceeded 𝑀during at most 1% of any GPU overload under
+SALT. The reconstructed 𝑇𝐶predicted whether a returning turn
+hits for 96–100% of turns across all controllers and both workloads.
+The tuned window’s characteristic time was below 𝐻for 20–22%
+of the time on two of three seeds (Figure 10b).
+With doubled contexts, SALT’s goodput is 10% higher. Its
+window shrank to less than half its size on Synth without retuning,
+while the tuned window kept 18–23 sessions and thrashed (Fig-
+ure 10b). SALT’s goodput was higher on all six seeds, by 10% overall
+(interval +3 to +17%).
+The window carries over to larger models. On Qwen2.5-14B
+the two windows were on par (0.285 against 0.281). With the 70B
+model on four GPUs, SALT’s goodput after the overload was higher
+on all three seeds, by 53% overall (interval −39 to +146%). During
+the overload it was 83% higher (+33 to +133%), and SALT rejected
+fewer sessions. In simulation SALT stayed within 2% of the tuned
+window on twelve held-out variants of Synth, whose windows
+ranged from 19 to 76 sessions under the same constants. Because
+the tuned window is also flat around its tuned point in simulation,
+SALT’s advantage is that it reaches this goodput without a tuning
+step.
+On the trace, neither window let the engine collapse, whereas
+the default scheduler collapsed on all three paired seeds. A quarter
+of the trace’s sessions outlive a 45-minute run, so SALT budgets
+each slot for a lifetime the run never reaches, and its margin grows
+with the spread of the footprints. This conservative budget left
+SALT’s goodput after the overload 16% and 35% lower than the
+tuned window’s on the two sets of three trace seeds (§5.1).
+Table 4: Ablation of SALT’s window in simulation: goodput af-
+ter the overload, SALT’s in turns/s and each variant’s change
+(bold: 5% or more; Synth: 8 seeds; doubled contexts: 6; no run
+collapsed).
+Variant
+Synth
+Contexts ×2
+SALT (turns/s)
+0.620
+0.282
+no idle weighting (𝑃𝐻≡1)
+−6%
+−10%
+no margin (𝑧= 0)
++1%
+−7%
+life table used at once
++1%
+0%
+current-mean window + margin
+−1%
+−15%
+5.5
+RQ4: Ablation Study
+Idle weighting and lifetime averages matter most. On the
+GPU, a window sized from the current mean footprint without a
+margin, the current-mean window, was about twice SALT’s early
+in the overload (Figure 11). Its extra sessions grew their contexts
+after admission, and the cache thrashed about one lifetime later
+(Figure 10b). Its goodput after the overload was 10% lower than
+SALT’s (6% lower even with SALT’s margin, against 1% in sim-
+ulation, Table 4). In simulation (Table 4), idle weighting paid off
+on both workloads, and the margin and the lifetime averages paid
+off once contexts doubled, where dropping the margin also let 2
+of 6 runs thrash (none with it). No single change of 𝜀, 𝐻, 𝑛0 or
+the brake’s queue threshold moved goodput by more than 1.5% on
+Synth or 7.3% with doubled contexts.
+5.6
+RQ5: Simulator Validation
+Before each GPU run, we registered the simulator’s prediction of its
+outcome, collapse or recovery, and of its goodput. In Figure 12, each
+marker is one such run, and a collapse sits at the origin. Under its
+final calibration, the simulator predicted all 100 registered outcomes.
+Its prediction of SALT’s goodput after the overload had a mean
+absolute error of 0.023 turns per second over 32 GPU runs. We
+chose that calibration, a factor of 1.2 on all iteration times, after the
+first GPU outcomes, and the ten earliest runs preceded the registry.
+0
+0.2
+0.4
+0.6
+0.8
+predicted goodput (turns/s)
+0
+0.2
+0.4
+0.6
+0.8
+measured (turns/s)
+20 runs: collapse
+predicted and measured
+warm-up run
+vLLM default
+other policies
+tuned window
+SALT
+Figure 12: Under the final calibration, all 100 outcomes regis-
+tered before the GPU runs were predicted right, and SALT’s
+goodput was off by 0.023 turns/s on average over 32 runs
+(both testbeds; filled: final calibration; hollow: original).
+10
+
+
+--- Page 11 ---
+6
+Related Work
+Metastability and admission control. Metastable failures persist
+after their trigger is removed [5], because a sustaining effect keeps
+them alive [19]. Here an overload is the trigger, and the sustain-
+ing effect is the eviction of cached prefixes by running requests,
+as in the bistability of telephone networks [15] and thrashing in
+virtual memory [10]. Rejecting new sessions to protect admitted
+ones is an old principle in web servers [8]. Breakwater admits RPCs
+with credits, lets a client without a credit queue its requests until
+a deadline derived from the latency objective, and tells the client
+immediately when it drops a request [9]. The objective thus bounds
+the wait, as in Corollary 3.3. DAGOR admits by user rather than by
+session, because a rejected user who logs in again starts a new ses-
+sion [45]. Under SALT, a re-created session is simply a new arrival.
+LLM sessions share a cached context across turns, which makes
+the session the unit of cost. SALT’s window applies the Gaussian
+equivalent-capacity rule of call admission [16, 20, 23] to sessions
+whose footprint grows with age, hence the renewal-reward aver-
+age of Proposition 4.1. The optimality of fail-fast (Proposition 3.2)
+parallels results on trunk reservation in loss systems [24, 33].
+LLM serving and KV caching. vLLM pages KV memory and
+caches prefixes [25], and SGLang shares them in a radix tree [43].
+Sarathi-Serve [1], DistServe [44] and Llumnix [39] schedule re-
+quests for latency objectives and VTC for fairness [37]. Cache-
+dAttention keeps the KV caches of multi-turn conversations in a
+memory hierarchy [13], and Preble routes prompts across replicas
+for prefix reuse [38]. Continuum pins the KV cache of a request
+that ends in a tool call for a time-to-live chosen per tool [27]. SALT
+uses a time-to-live only to size its window, so the two are com-
+plementary and we do not evaluate Continuum. Mooncake rejects
+a request before its prefill when its predicted latency would miss
+the objective [35]. SALT moves this decision to the session bound-
+ary, before a session’s context is cached. OpenTela [42], FIRST [40]
+and SAIA [11] run inference services on the GPU nodes of super-
+computing centers. In the HPC community, recent systems switch
+parallelism under non-stationary traffic [14] or offload memory
+under latency objectives [31], and LLM-Pilot characterizes and op-
+timizes inference services [26]. SALT decides which sessions one
+engine of such a service admits and leaves the engine unchanged.
+Session-level control of agentic workloads. Basin [30], devel-
+oped concurrently with SALT, reports a similar collapse on prefill–
+decode disaggregated SGLang and derives the drain time of the
+queue of sessions waiting to enter. It parks new sessions when its
+budget on predicted peak contexts fills, as in branch (a) of The-
+orem 3.1, and sheds them only under sustained overload. Unlike
+Basin, SALT rejects the transient excess at the first request, sizes
+its window from lifetime averages without offline profiling or a
+trained predictor, and leaves a colocated engine unmodified. CON-
+CUR applies AIMD congestion control to the number of active
+agents in offline batch inference and reports a related loss of cache
+hits mid-batch [7]. Once tuned, its window matches SALT on our
+synthetic workload, but its published thresholds yield less goodput
+and its parking leaves a backlog. ThunderAgent pauses whole agent
+programs when their contexts, with those waiting for a tool dis-
+counted, exceed the KV pool [21]. MISA-T caps the new sessions of
+RL rollouts and holds the requests beyond the cap [18], and MARS
+decouples admission from execution for agents that load GPUs
+and CPUs [41]. These systems target batch inference, rollouts or
+autonomous agents, react to the current occupancy and can pause
+admitted work. SALT instead targets interactive sessions, sizes its
+window from lifetime averages and never holds a new session. In
+simulation, a port of ThunderAgent behaves like a milder form of
+parking: it serves every session but starts only 64% of those arriving
+after the overload within 10 s. Metronome bounds the KV cache of
+real-time interaction models [32], while SALT bounds how many
+sessions share it.
+7
+Discussion
+Bounding the wait. Rejecting and parking are the two ends of
+the bound 𝜃on a new session’s wait (Corollary 3.3). Services that
+promise a first token within seconds should keep 𝜃near zero, as
+SALT does, because waits of a few seconds already behave like
+failing fast (Figure 9).
+Beyond one engine. SALT needs only the engine’s KV pool
+size and hit ratio and each session’s identifier and end signal (§4.6),
+so it should carry over to other engines with a prefix cache, such
+as SGLang, on which Basin reports a similar collapse [30]. In a
+cluster of the kind HPC centers run [40, 42], a session rejected by
+one node can go to another immediately. Coordinating admission
+across nodes, so that a rejected session goes straight to a node with
+a free slot, is a natural extension.
+Extensions. SALT’s window is an open-loop budget for tran-
+sient overloads, the regime in which parking’s backlog does its
+damage. In day-long simulations of the trace, in which sessions
+finish within the run, it matched the tuned window at rates the KV
+pool sustains. Overloads that persist above those rates call for a
+window that also reacts to the measured cache state, as CONCUR’s
+does, and closing this loop is the natural next step. Admission by
+session class, such as by the first prompt’s length, is a multi-class
+stochastic knapsack [36], where reservation policies could give
+each class its own service level.
+8
+Conclusion
+Prefix caching couples running requests with the cache that keeps
+them cheap, so a 15-minute overload can leave vLLM collapsed long
+after the load subsides. Capping the active sessions prevents the
+collapse. Parking the sessions that the cap cannot admit leaves a
+backlog after the overload, while rejecting them at their first request
+leaves none. SALT admits or rejects each session once, at its first
+request, and sizes its window from lifetime-average footprints. In
+23 overload runs on one A800 GPU and a four-GPU A100 node,
+SALT never collapsed, but vLLM’s default scheduler collapsed in
+22. On our synthetic workload, SALT started 82% of all sessions
+within 3 s and parking at most a third, even though SALT rejected
+17%. Without a tuning step, SALT matched CONCUR’s window
+tuned on that workload, and its goodput was 10% higher when
+contexts doubled. For HPC centers that serve interactive inference
+beside their batch workloads, failing fast at the session boundary
+bounds the after-effect of an overload on new sessions, whatever
+the overload’s length.
+11
+
+
+--- Page 12 ---
+References
+[1] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun Kwatra,
+Bhargav S. Gulavani, Alexey Tumanov, and Ramachandran Ramjee. 2024. Taming
+Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve. In Proc. 18th
+USENIX Symposium on Operating Systems Design and Implementation (OSDI).
+USENIX Association, Santa Clara, CA, 117–134.
+[2] Anthropic. 2026. anthropic-sdk-python: _constants.py (default timeout 10 min,
+2 retries).
+Retrieved November 9, 2026 from https://github.com/anthropics/
+anthropic-sdk-python/blob/main/src/anthropic/_constants.py
+[3] S. Asmussen. 2003. Applied Probability and Queues (2nd ed.). Springer, New York,
+NY. doi:10.1007/b97236
+[4] S. Boucheron, G. Lugosi, and P. Massart. 2013. Concentration Inequalities: A
+Nonasymptotic Theory of Independence. Oxford University Press, Oxford. doi:10.
+1093/acprof:oso/9780199535255.001.0001
+[5] N. Bronson, A. Aghayev, A. Charapko, and T. Zhu. 2021. Metastable Failures
+in Distributed Systems. In Proc. Workshop on Hot Topics in Operating Systems
+(HotOS). ACM, New York, NY, USA, 221–227. doi:10.1145/3458336.3465286
+[6] H. Che, Y. Tung, and Z. Wang. 2002. Hierarchical Web Caching Systems: Modeling,
+Design and Experimental Results. IEEE Journal on Selected Areas in Communica-
+tions 20, 7 (2002), 1305–1314. doi:10.1109/JSAC.2002.801752
+[7] Qiaoling Chen, Zhisheng Ye, Tian Tang, Peng Sun, Boyu Tian, Guoteng Wang,
+Shenggui Li, Yonggang Wen, Zhenhua Han, and Tianwei Zhang. 2026. CON-
+CUR: High-Throughput Agentic Batch Inference of LLM via Congestion-Based
+Concurrency Control. In Proc. 43rd International Conference on Machine Learning
+(ICML) (Proceedings of Machine Learning Research, Vol. 306). PMLR, Seoul, South
+Korea, 17881–17891.
+[8] L. Cherkasova and P. Phaal. 2002. Session-Based Admission Control: A Mecha-
+nism for Peak Load Management of Commercial Web Sites. IEEE Trans. Comput.
+51, 6 (2002), 669–685. doi:10.1109/TC.2002.1009151
+[9] Inho Cho, Ahmed Saeed, Joshua Fried, Seo Jin Park, Mohammad Alizadeh, and
+Adam Belay. 2020. Overload Control for 𝜇s-scale RPCs with Breakwater. In Proc.
+14th USENIX Symposium on Operating Systems Design and Implementation (OSDI).
+USENIX Association, Virtual Event, 299–314.
+[10] P. J. Denning. 1968. Thrashing: Its Causes and Prevention. In Proc. AFIPS Fall
+Joint Computer Conference, Vol. 33. ACM, New York, NY, USA, 915–922.
+[11] Ali Doosthosseini, Jonathan Decker, Hendrik Nolte, and Julian Kunkel. 2026.
+SAIA: a seamless Slurm-native solution for HPC-based services. The Journal of
+Supercomputing 82, 7 (2026), 403. doi:10.1007/s11227-026-08508-3
+[12] Christine Fricker, Philippe Robert, and James Roberts. 2012. A Versatile and
+Accurate Approximation for LRU Cache Performance. In Proc. 24th International
+Teletraffic Congress (ITC). IEEE, Kraków, Poland, 1–8. arXiv:1202.3974.
+[13] Bin Gao, Zhuomin He, Puru Sharma, Qingxuan Kang, Djordje Jevdjic, Junbo
+Deng, Xingkun Yang, Zhou Yu, and Pengfei Zuo. 2024. Cost-Efficient Large
+Language Model Serving for Multi-turn Conversations with CachedAttention.
+In Proc. USENIX Annual Technical Conference (ATC). USENIX Association, Santa
+Clara, CA, 111–126.
+[14] Shouwei Gao, Junqi Yin, Feiyi Wang, and Wenqian Dong. 2026. FLYING SERVING:
+On-the-Fly Parallelism Switching for Large Language Model Serving. In Proc.
+40th ACM International Conference on Supercomputing (ICS). ACM, New York,
+NY, USA, 17–29. doi:10.1145/3797905.3800525
+[15] R. J. Gibbens, P. J. Hunt, and F. P. Kelly. 1990. Bistability in Communication
+Networks. In Disorder in Physical Systems: A Volume in Honour of John M.
+Hammersley, G. Grimmett and D. Welsh (Eds.). Oxford University Press, Oxford,
+113–127.
+[16] R. Guérin, H. Ahmadi, and M. Naghshineh. 1991. Equivalent Capacity and Its
+Application to Bandwidth Allocation in High-Speed Networks. IEEE Journal on
+Selected Areas in Communications 9, 7 (1991), 968–981. doi:10.1109/49.103545
+[17] D. P. Heyman and S. Stidham. 1980. The Relation between Customer and Time
+Averages in Queues. Operations Research 28, 4 (1980), 983–994. doi:10.1287/opre.
+28.4.983
+[18] Zetao Hong, Song Yuan, Yuanhao Ding, Yibo Zhu, Daxin Jiang, Zhibin Wang,
+and Chen Tian. 2026. Scheduling Mixed RL Rollouts Beyond Prefix Locality.
+arXiv:2608.11152.
+[19] L. Huang, M. Magnusson, A. B. Muralikrishna, S. Estyak, R. Isaacs, A. Aghayev,
+T. Zhu, and A. Charapko. 2022. Metastable Failures in the Wild. In Proc. 16th
+USENIX Symposium on Operating Systems Design and Implementation (OSDI).
+USENIX Association, Carlsbad, CA, 73–90.
+[20] J. Y. Hui. 1988. Resource Allocation for Broadband Networks. IEEE Journal on
+Selected Areas in Communications 6, 9 (1988), 1598–1608. doi:10.1109/49.12887
+[21] Hao Kang, Ziyang Li, Weili Xu, Xinyu Yang, Yinfang Chen, Junxiong Wang, Beidi
+Chen, Tushar Krishna, Chenfeng Xu, and Simran Arora. 2026. ThunderAgent: A
+Simple, Fast and Program-Aware Agentic Inference System. arXiv:2602.13692v3.
+[22] F. P. Kelly. 1979. Reversibility and Stochastic Networks. Wiley, Chichester.
+[23] F. P. Kelly. 1996. Notes on Effective Bandwidths. In Stochastic Networks: Theory
+and Applications, F. P. Kelly, S. Zachary, and I. Ziedins (Eds.). Oxford University
+Press, Oxford, 141–168.
+[24] P. B. Key. 1990. Optimal Control and Trunk Reservation in Loss Networks.
+Probability in the Engineering and Informational Sciences 4, 2 (1990), 203–242.
+doi:10.1017/S0269964800001558
+[25] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng,
+Cody Hao Yu, Joseph E. Gonzalez, Hao Zhang, and Ion Stoica. 2023. Efficient
+Memory Management for Large Language Model Serving with PagedAttention.
+In Proc. 29th Symposium on Operating Systems Principles (SOSP). ACM, New York,
+NY, USA, 611–626.
+[26] Malgorzata Lazuka, Andreea Anghel, and Thomas Parnell. 2024. LLM-Pilot:
+Characterize and Optimize Performance of your LLM Inference Services. In
+Proc. SC24: International Conference for High Performance Computing, Networking,
+Storage and Analysis. IEEE, Atlanta, GA, USA, 1–18. doi:10.1109/SC41406.2024.
+00022
+[27] Hanchen Li, Runyuan He, Qiuyang Mang, Qizheng Zhang, Huanzhi Mao, Xiaokun
+Chen, Hangrui Zhou, Huanchen Zhang, Alvin Cheung, Joseph Gonzalez, and Ion
+Stoica. 2025. Continuum: Efficient and Robust Multi-Turn LLM Agent Scheduling
+with KV Cache Time-to-Live. arXiv:2511.02230.
+[28] Banruo Liu, Haoran Qiu, Íñigo Goiri, Rodrigo Fonseca, Ricardo Bianchini, and
+Esha Choukse. 2026. Agentic Coding in the Wild: Characterizing GitHub Copilot
+Traces at Production Scale. arXiv:2608.00101.
+[29] G. Lorden. 1970. On Excess over the Boundary. Annals of Mathematical Statistics
+41, 2 (1970), 520–527. doi:10.1214/aoms/1177697092
+[30] Chengzhi Lu, Boxi Zhou, Yanying Lin, and Dmitrii Ustiugov. 2026. When Cache
+Pressure Becomes a Trap: Metastability in Agent Serving. arXiv:2611.02543.
+[31] Chenxiang Ma, Hanyu Zhao, Zhisheng Ye, Zehua Yang, Tianhao Fu, Jiaxun
+Han, Jie Zhang, Yingwei Luo, Xiaolin Wang, Zhenlin Wang, Yong Li, and Diyu
+Zhou. 2026. Latency-SLO-Aware Memory Offloading for Large Language Model
+Inference. In Proc. 40th ACM International Conference on Supercomputing (ICS).
+ACM, New York, NY, USA, 919–932. doi:10.1145/3797905.3807874
+[32] Jiaying Meng and Bojie Li. 2026. Metronome: Bound the Cache, Keep the Beat
+for Real-Time Interaction Model Serving. arXiv:2607.02640.
+[33] B. L. Miller. 1969. A Queueing Reward System with Several Customer Classes.
+Management Science 16, 3 (1969), 234–245. doi:10.1287/mnsc.16.3.234
+[34] OpenAI. 2026. openai-python: _constants.py (default timeout 600 s, 2 retries).
+Retrieved November 9, 2026 from https://github.com/openai/openai-python/
+blob/main/src/openai/_constants.py
+[35] Ruoyu Qin, Zheming Li, Weiran He, Jialei Cui, Feng Ren, Mingxing Zhang,
+Yongwei Wu, Weimin Zheng, and Xinran Xu. 2025. Mooncake: Trading More
+Storage for Less Computation — A KVCache-centric Architecture for Serving
+LLM Chatbot. In Proc. 23rd USENIX Conference on File and Storage Technologies
+(FAST). USENIX Association, Santa Clara, CA, 155–170.
+[36] K. W. Ross and D. H. K. Tsang. 1989. The Stochastic Knapsack Problem. IEEE
+Transactions on Communications 37, 7 (1989), 740–747. doi:10.1109/26.31166
+[37] Ying Sheng, Shiyi Cao, Dacheng Li, Banghua Zhu, Zhuohan Li, Danyang Zhuo,
+Joseph E. Gonzalez, and Ion Stoica. 2024. Fairness in Serving Large Language
+Models. In Proc. 18th USENIX Symposium on Operating Systems Design and Imple-
+mentation (OSDI). USENIX Association, Santa Clara, CA, 965–988.
+[38] Vikranth Srivatsa, Zijian He, Reyna Abhyankar, Dongming Li, and Yiying Zhang.
+2025. Preble: Efficient Distributed Prompt Scheduling for LLM Serving. In Proc.
+13th International Conference on Learning Representations (ICLR). ICLR, Singapore,
+37057–37082.
+[39] Biao Sun, Ziming Huang, Hanyu Zhao, Wencong Xiao, Xinyi Zhang, Yong Li, and
+Wei Lin. 2024. Llumnix: Dynamic Scheduling for Large Language Model Serving.
+In Proc. 18th USENIX Symposium on Operating Systems Design and Implementation
+(OSDI). USENIX Association, Santa Clara, CA, 173–191.
+[40] Aditya Tanikanti, Benoit Côté, Yanfei Guo, Le Chen, Nickolaus Saint, Ryan
+Chard, Ken Raffenetti, Rajeev Thakur, Thomas Uram, Ian Foster, Michael E.
+Papka, and Venkatram Vishwanath. 2025. FIRST: Federated Inference Resource
+Scheduling Toolkit for Scientific AI Model Access. In Proc. SC ’25 Workshops of
+the International Conference for High Performance Computing, Networking, Storage
+and Analysis. ACM, New York, NY, USA, 52–60. doi:10.1145/3731599.3767346
+[41] Yifei Wang, Hancheng Ye, Yechen Xu, Cong Guo, Chiyue Wei, Qinsi Wang,
+Dongting Li, Tingjun Chen, Hai Li, Danyang Zhuo, and Yiran Chen. 2026.
+MARS: Efficient, Adaptive Co-Scheduling for Heterogeneous Agentic Systems.
+arXiv:2604.26963.
+[42] Xiaozhe Yao, Youhe Jiang, Ilia Badanin, Qinghao Hu, Robert Matthew Smith,
+Binhang Yuan, Imanol Schlag, Eiko Yoneki, and Ana Klimovic. 2026. OpenTela:
+Unifying Decentralized Computing Resources for Heterogeneous LLM Serving
+(Operational Systems). In Proc. 20th USENIX Symposium on Operating Systems
+Design and Implementation (OSDI). USENIX Association, Seattle, WA, 1821–1838.
+[43] Lianmin Zheng, Liangsheng Yin, Zhiqiang Xie, Chuyue Sun, Jeff Huang,
+Cody Hao Yu, Shiyi Cao, Christos Kozyrakis, Ion Stoica, Joseph E. Gonzalez,
+Clark Barrett, and Ying Sheng. 2024. SGLang: Efficient Execution of Structured
+Language Model Programs. In Advances in Neural Information Processing Sys-
+tems 37 (NeurIPS). Curran Associates, Inc., Vancouver, BC, Canada, 62557–62583.
+doi:10.52202/079017-2000
+[44] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu, Xuanzhe Liu,
+Xin Jin, and Hao Zhang. 2024. DistServe: Disaggregating Prefill and Decoding
+12
+
+
+--- Page 13 ---
+for Goodput-optimized Large Language Model Serving. In Proc. 18th USENIX
+Symposium on Operating Systems Design and Implementation (OSDI). USENIX
+Association, Santa Clara, CA, 193–210.
+[45] Hao Zhou, Ming Chen, Qian Lin, Yong Wang, Xiaobin She, Sifan Liu, Rui Gu,
+Beng Chin Ooi, and Junfeng Yang. 2018. Overload Control for Scaling WeChat
+Microservices. In Proc. ACM Symposium on Cloud Computing (SoCC). ACM, New
+York, NY, USA, 149–161.
+13
