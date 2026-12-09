@@ -1,0 +1,1362 @@
+--- Page 1 ---
+LabEvolve: Evidence-Driven Program Evolution for Quantum
+Circuit Compilation
+Jinghong Hu1, Krishna Upadhyay2, Umar Farooq2, A.B. Siddique1
+1University of Kentucky
+2Louisiana State University
+Abstract
+Many engineering problems, such as quantum circuit compi-
+lation, require a program that solves unseen instances within
+a time limit. Program evolution with large language models
+(LLMs) can find such programs, but most existing frameworks
+have three limitations. First, they choose edits based on eval-
+uation results, without measuring why a program falls short.
+Second, they keep new programs with higher mean scores
+even when the difference is not statistically significant. Third,
+they keep the same search strategy when progress stalls. We
+present LabEvolve, an evidence-driven framework organized
+like a research laboratory with three roles that base their de-
+cisions on diagnostic measurements and statistical tests. An
+LLM director plans next steps from measurements of the best
+programs. LLM researchers implement each idea and test it
+in their own experiments. A rule-based controller replaces a
+program only with one that passes a paired statistical test.
+When search stalls, the controller starts a paradigm round
+restricted to new algorithm types. It then runs a recombi-
+nation round to try combining programs that perform well
+on different instances. To rigorously evaluate LabEvolve,
+we introduce QCompileBench, a benchmark of 3,168 quan-
+tum compilation instances with verifiers, fixed train, valida-
+tion, and test splits, reference results from classical tools, and
+an equal-cost protocol. We compare LabEvolve with strong
+baselines, such as ShinkaEvolve, GEPA, and AIRA-dojo, on
+four QCompileBench tasks and two classical tasks at equal
+cost. LabEvolve achieves the lowest mean test loss on four
+of the six tasks, with a statistically significant gain on three,
+and ranks second on the other two. It also obtains the largest
+reduction in test loss per submitted program on all six tasks.
+On online bin packing, LabEvolve reduces test loss by 58.7%
+relative to the start program, nearly twice the 30.1% reduction
+of the second-best framework, ShinkaEvolve.
+Introduction
+Many engineering optimization problems rely on heuristic
+algorithms, such as qubit routers in quantum compilers, re-
+versible logic synthesis passes, online bin packing policies,
+and local search for vehicle routing. Such a heuristic is de-
+signed once and then run under a time limit on many unseen
+instances. Designing a good heuristic requires domain ex-
+pertise. Quantum circuit compilation is one such problem. A
+quantum compiler turns a high-level description, such as a
+Boolean function or a target quantum state, into a circuit of
+gates that the hardware can run. The cost of running a circuit
+comes mainly from two-qubit gates, T gates, and SWAP gates
+added during routing. The fewer of these gates a compiler
+produces, the cheaper every compiled circuit is to run.
+In program evolution, a large language model (LLM)
+writes a heuristic algorithm as a program and improves it
+step by step (Romera-Paredes et al. 2024; Liu et al. 2024; Ye
+et al. 2024; Zheng et al. 2025; Novikov et al. 2025; Sharma
+2025; Lange, Imajuku, and Cetin 2026; Agrawal et al. 2026;
+Toledo et al. 2025). Most existing frameworks repeat a sim-
+ilar loop. They pick a parent program, ask the model for a
+revised version, evaluate it, and keep programs that score
+higher. This loop has three limitations. First, frameworks
+choose edits without measuring why a program falls short.
+What the model knows about the current program comes
+mainly from what the evaluator returns, such as scores, error
+messages, and sometimes execution traces (Ye et al. 2024;
+Agrawal et al. 2026). The frameworks do not run experi-
+ments to check which functions use most of the running
+time, which instances lag, or whether searching longer or
+changing the random seed improves results. Second, a new
+program is usually kept whenever its mean score is higher,
+even when the difference is not statistically significant (Jala-
+ian and Dasari 2026; Gideoni, Risi, and Gal 2026). Such a
+gain may reflect only variation across random seeds rather
+than a better algorithm, and it may not be reproducible. Third,
+with few exceptions (Qu et al. 2026), frameworks keep the
+same search strategy when progress stalls. Some frameworks
+use separate islands or novelty filters to keep a population di-
+verse, but they do not detect stagnation or switch to a different
+algorithm type.
+To address these limitations, we present LabEvolve, an
+evidence-driven framework that uses diagnostic measure-
+ments and statistical tests to decide what to try next, which
+programs to keep, and when to change the search strategy.
+It works like a research laboratory with three roles: director,
+researchers, and controller. Figure 1 provides an overview of
+the proposed framework. An LLM director plans directions
+to try. Tool-using LLM researchers each implement and test
+one direction, while a rule-based controller schedules work,
+runs statistical tests, and decides when to stop. Before each
+planning step, the controller profiles the current best pro-
+grams. It measures which functions use most of the running
+time, how much results vary across random seeds, and which
+kinds of instances lag. Researchers read and modify code,
+arXiv:2612.12168v1  [cs.LG]  7 Dec 2026
+
+
+--- Page 2 ---
+1 Plan from evidence
+2 Develop branches in parallel
+3 Select and stop
+Run report
+profiling of best programs
+runtime · seed variance
+weakest problem families
+Director (LLM)
+examine branches
+propose 6 →select 3 directions
+Round type (rule)
+normal · paradigm · recombination
+branch 1 (e.g., extension)
+Researcher
+LLM + tools
+Paired test
+rule
+⋆
+branch 2 (e.g., combination)
+Researcher
+LLM + tools
+Paired test
+rule
+⋆
+branch 3 (e.g., new paradigm)
+Researcher
+LLM + tools
+Paired test
+rule
+⋆
+candidate
+accept
+next session
+Overall best program
+lowest training + validation loss
+among branch best programs
+Stopping rules
+branch: little improvement
+or far behind the best branch
+run: budget used up, or two
+unsuccessful paradigm
+attempts in a row
+all branches stopped →plan again
+LLM
+rule-based (no LLM)
+report written by the controller
+⋆
+branch best program
+Figure 1: Overview of LabEvolve (the terms are defined in the Proposed Framework section). (1) The controller sets the
+round type (normal, paradigm, or recombination) and profiles the best programs, and the director plans research directions from
+the resulting run report. (2) Researchers develop the directions in parallel branches. A new program replaces its branch’s best
+program only if it passes the paired statistical test. (3) The controller tracks the overall best program and stops branches. When
+all branches stop, the next round begins.
+run their experiments, and test their programs on training
+instances before submitting them. The controller compares
+each submitted program with the program it would replace
+on every training and validation instance, and accepts the
+new program only if it passes a paired statistical test. When
+search stalls, the controller starts a paradigm round in which
+the director can propose only new algorithm types. In the fol-
+lowing recombination round, the controller shows on which
+instances each new program beats the current best program,
+so the director may propose ways to combine them.
+To rigorously evaluate LabEvolve, we introduce QCom-
+pileBench, a benchmark of 3,168 quantum compilation in-
+stances in four categories: stabilizer-state preparation, oracle
+compilation, qubit routing, and general state preparation. It
+provides fixed train, validation, and test splits, a verifier for
+each category, and reference results from classical tools. Ex-
+isting quantum compilation benchmarks are not designed
+for program evolution. MQT Bench and Benchpress provide
+circuit collections for evaluating compilers (Quetschlich,
+Burgholzer, and Wille 2023; Nation et al. 2025), QUEKO
+and QUBIKOS provide routing instances with known opti-
+mal costs (Tan and Cong 2021; Ping et al. 2025), and Stabi-
+lizerBench and QCircuitBench test whether LLMs can syn-
+thesize error-correction circuits or design quantum algorithm
+circuits (Paz et al. 2026; Yang et al. 2025). These bench-
+marks either test existing compilers or ask for one circuit at
+a time, whereas program evolution develops a compilation
+program on some instances and tests it on unseen ones. In ad-
+dition, program evolution frameworks are usually evaluated
+with different models, budgets, and tasks, making their re-
+sults hard to compare. QCompileBench therefore includes
+an equal-cost protocol in which every framework uses the
+same model, evaluator, and start program, which the model
+writes before the search begins. Additionally, each frame-
+work gets the same budget of 30M cost units per task, where
+an input token costs one unit and an output token costs four.
+Under this protocol, we compare LabEvolve with
+ShinkaEvolve, GEPA, and AIRA-dojo on four QCom-
+pileBench tasks and two classical tasks, online bin pack-
+ing (OBP) and the traveling salesperson problem (TSP). We
+score each program by its mean loss on held-out test in-
+stances, where the loss is based on the cost of each output,
+such as the gate count, the number of bins, or the tour length
+(lower is better). In our evaluations, LabEvolve achieved
+the lowest mean test loss on four of the six tasks. On three of
+these tasks, stabilizer-state preparation, OBP, and TSP, it sig-
+nificantly outperformed all three competing frameworks. On
+OBP, it reduced test loss by 58.7% relative to the start pro-
+gram, versus 30.1% for ShinkaEvolve, the next best frame-
+work, and used only 0.117% more bins than the lower bound.
+GEPA performs better on the qubit routing task and is sta-
+tistically tied with LabEvolve on general state preparation.
+LabEvolve also submitted the fewest candidates on every
+task, where a candidate is a distinct program submitted for
+acceptance that does not fail on any instance. In particular,
+LabEvolve achieves the largest reduction in test loss per
+candidate, 1.1 to 5.6 times that of the next-best framework.
+This work makes the following contributions:
+• We develop LabEvolve, an evidence-driven program
+evolution framework that measures why a program falls
+short, accepts a new program only if it passes a paired sta-
+tistical test, and starts paradigm and recombination rounds
+that change the search strategy when progress stalls.
+• We introduce QCompileBench, a benchmark of 3,168
+quantum compilation instances with fixed splits, verifiers,
+reference results from classical tools, and an equal-cost
+evaluation protocol.
+Proposed Framework: LabEvolve
+LabEvolve searches for a program that has the lowest mean
+loss over instances and runs within a per-instance time limit.
+
+
+--- Page 3 ---
+It develops several research directions in parallel, each on its
+own branch. A branch keeps its current best program and a
+short text description of that program’s algorithm. We call
+a type of algorithm a paradigm. A new branch extends the
+best program of one branch (an extension branch), combines
+the best programs of two or more branches (a combination
+branch), or starts a new paradigm (a new-paradigm branch).
+The search proceeds in rounds. In each round, the director
+plans, and three new branches start from the directions it se-
+lects; the next round begins when all branches have stopped.
+Initialization counts as the first round. When the run ends,
+LabEvolve returns the overall best program, which has the
+lowest mean loss on training and validation instances among
+the best programs of all branches. All rules and thresholds
+are the same on all six tasks. Algorithm 1 shows the main
+loop of the controller.
+Roles.
+The controller is a rule-based program that does
+not use an LLM. It starts and stops branches, evaluates and
+profiles programs, runs the paired tests, chooses the round
+type, and tracks the budget. The director is an LLM that
+proposes and selects research directions. A researcher is an
+LLM that uses tools. In a session, it works on one branch and
+may produce a new program for that branch. The director
+and the researchers use the same LLM.
+Initialization.
+The start-program branch starts from the
+shared start program, and a researcher writes its algorithm
+description. The director proposes two paradigms that differ
+from the algorithm of the start program. For each paradigm,
+the controller asks the LLM for four complete programs, each
+written in a single LLM call without tools. Of the programs
+that fail on no instance, the best one starts a new-paradigm
+branch. The start-program branch and the two new-paradigm
+branches then run in parallel.
+Researcher Sessions.
+Each session receives the direction,
+the branch’s algorithm description, the code of the branch’s
+best program, notes from earlier sessions on the branch, sum-
+maries of that program’s training results and runtimes, and
+the latest run report (described under Profiling and Planning
+below). Researchers have tools to read and edit code, run
+Python experiments in a sandbox, compare a program with
+the branch’s best program on training instances, and submit a
+program. A session may use at most 20 tool calls (30 for the
+first program of a new branch). Researchers usually run ex-
+periments before editing code (838 to 1,067 experiments per
+search run). A submitted program first goes through a pre-
+check, which runs it once on all training instances. It must
+fail on no instance and keep its slowest runtime within 0.97×
+the time limit (the safety margin used throughout search); for
+the first program of a new branch, up to two timeouts are
+allowed instead. Two more runs with the same seed on the
+largest training instances then check that its outputs are re-
+producible. If a program fails the pre-check, the researcher
+gets a few extra tool calls to fix it. This can happen at most
+twice. A program that passes goes to the paired test. The
+only exception is the first program of a new branch: it has no
+earlier program to compare with and becomes the branch’s
+best program directly.
+Algorithm 1 Main loop of the LabEvolve controller. Steps
+marked (LLM) call the LLM.
+1: B ←{start-program branch} ∪{best of 4 programs written in
+single calls for each of 2 paradigms}
+(LLM)
+2: while budget remains and the run has not stopped early do
+3:
+while B has active branches do
+4:
+for each active branch b in parallel do
+5:
+c ←run one researcher session on b
+(LLM, tools)
+6:
+if c passes the pre-check and the paired test then
+7:
+best(b) ←c; update the overall best program
+8:
+end if
+9:
+if a stopping rule holds for b: stop b
+10:
+end for
+11:
+end while
+12:
+choose round type from the loss reduction of past rounds:
+normal / paradigm / recombination
+13:
+profile the best programs of the top 3 branches; write run
+report
+14:
+director: examine branches, propose 6 directions, select 3
+(LLM)
+15:
+add 3 new branches with their first programs
+(LLM)
+16: end while
+17: return the overall best program
+Paired Statistical Test.
+The controller evaluates each pro-
+gram that goes to the paired test on all training and val-
+idation instances and compares it with the branch’s best
+program on each instance. Instance i has difference di =
+ℓi(best) −ℓi(new), so a positive value means the new pro-
+gram has the lower loss. If only the new program fails on
+the instance, di = −log 3; if only the best program fails,
+di = log 3; if both fail, di = 0. The 5% of instances with
+the largest |di| are run again for both programs with a second
+random seed, and the two differences are averaged. Each di
+is then clipped to [−0.5, 0.5], so no single instance can de-
+cide acceptance. Let z be the mean difference ¯d divided by
+its standard error. The controller accepts the new program if
+it meets one of four conditions: (1) ¯d ≥−log 0.997 (about
+0.3% lower cost), z ≥2, and no higher mean loss on valida-
+tion instances; (2) ¯d ≥−log 0.999 (about 0.1% lower cost),
+z ≥3, no higher mean loss on validation instances, and at
+most 5% longer mean runtime; (3) ¯d ≥−log 1.001 (at most
+about 0.1% higher cost), at least 10% shorter mean runtime,
+and no longer slowest runtime; (4) fewer failed instances and
+¯d ≥0, both on all instances and on validation instances.
+Instances are grouped into problem families, such as gener-
+alized bicycle codes in QCompileBench A or dense states
+in QCompileBench D. Every condition also requires that
+the new program is not worse by more than about 2% with
+z < −2 on any problem family, fails on no more instances
+than the branch’s best program, and keeps its slowest run-
+time within the 0.97× margin or within the best program’s
+slowest runtime. A session is accepted if its program passes
+this test.
+Stopping Branches.
+The next two rules do not ap-
+ply during the first 3 sessions of a branch (5 for new-
+paradigm branches). The three initialization branches and
+new-paradigm branches stop if their loss improved by less
+than 1.5% in total over their last three sessions, not counting
+
+
+--- Page 4 ---
+sessions accepted under condition (3), or if they trail the best
+branch by over 50%. Extension and combination branches
+stop after three sessions in a row without an accepted pro-
+gram, or if they trail the best branch by over 10%. A third rule
+applies from the third session, even during this protection: an
+initialization or new-paradigm branch stops when it trails the
+best other branch, cannot catch up within three sessions at its
+average improvement over recent sessions, and has comple-
+mentarity under 0.5% with it. Complementarity is the loss
+reduction from taking the better of the two programs’ results
+on each instance; it roughly estimates how much combining
+the two programs could reduce the loss.
+Profiling and Planning.
+Once all branches stop, the con-
+troller profiles the best programs of the three best branches
+and writes the results into a run report. On 30 training in-
+stances, it records how often each function is called, how long
+it runs, and what fraction of the time limit the program uses.
+It also measures how much the loss varies across four ran-
+dom seeds and how far each program is behind the best result
+of any branch on each problem family. Finally, it halves and
+doubles the constants that control how much work a program
+does and records how the loss changes. When a measurement
+crosses a fixed threshold, the report lists a possible improve-
+ment with an estimated loss reduction. For example, if a
+program uses only half of the time limit, the report suggests
+using the idle time. Other suggestions include keeping the
+best of several runs with different random seeds, doing more
+work with the same algorithm, and improving problem fami-
+lies on which the program trails another branch. The director
+reads the report and uses up to 10 tool calls to examine the
+branches’ code and results. It then proposes six directions
+(extensions, combinations, or new paradigms) and estimates
+the loss reduction each direction would bring. It selects three
+(at most two built on the same branch). In normal and recom-
+bination rounds, researchers write the first program of each
+new branch.
+Paradigm and Recombination Rounds.
+In a normal
+round, the director may propose any type of direction. At
+the end of each round, the controller records the mean train-
+ing and validation loss of the overall best program. If a round
+reduced this loss by less than 0.005 (an absolute change in
+mean loss), the next round is a paradigm round. All six pro-
+posed directions must then be new paradigms, and each of
+the three selected ones starts from the best of four programs
+written in single calls, as at initialization. In the following re-
+combination round, the controller tells the director on which
+instances each new-paradigm branch beats the overall best
+program and the complementarity of each such branch with
+the overall best program, so the director can propose com-
+binations. If the two rounds together reduce the loss by less
+than 0.005, they count as an unsuccessful paradigm attempt.
+Two unsuccessful paradigm attempts in a row end the search
+early; otherwise the search runs until the budget is used up.
+Information Access.
+Researchers read training and valida-
+tion instances only through functions that LabEvolve pro-
+vides. They cannot open instance files directly or view the
+test set, reference results, or the records of other search runs.
+The director and the researchers have only general-purpose
+tools for code and experiments, and no quantum compilers or
+other task-specific solvers. Evolved programs are standalone
+Python scripts using only NumPy and the standard library;
+for routing, they may also use a small library of helper func-
+tions for coupling graphs and gate ordering that contains no
+routing logic.
+The QCompileBench Benchmark
+QCompileBench is a benchmark of quantum circuit com-
+pilation problems for automated algorithm design methods
+such as LLM program evolution.
+Task Categories and Verification.
+Category A (stabilizer-
+state preparation, 504 instances) asks for a circuit that pre-
+pares the logical zero state of a CSS or other stabilizer code,
+or a given stabilizer state. Its cost is the number of two-qubit
+gates under all-to-all, linear, or grid connectivity, depend-
+ing on the variant. Category B (oracle compilation, 529 in-
+stances) asks for a clean bit-flip or phase oracle for a Boolean
+function. Depending on the variant, its cost is the T count
+(with measurement-based uncomputation), the Toffoli count,
+the CX (CNOT) count, or the Toffoli count under a limit on
+the number of qubits. Category C (qubit routing, 1,605 in-
+stances) asks for a routed version of a circuit on a coupling
+graph. Depending on the variant, its cost is the number of
+SWAP gates or the two-qubit depth. Category D (general
+state preparation, 530 instances) asks for a circuit that pre-
+pares a given target state without extra qubits. Depending
+on the variant, its cost is the CX count, the two-qubit depth
+under linear connectivity, or the CX count at 0.99 fidelity.
+An output counts as valid only if the verifier of its cate-
+gory confirms that it is correct. The verifier recomputes each
+cost instead of using the value reported by the program, and
+inconclusive checks count as failures.
+Dataset Splits, Reference Results, and Deduplication.
+Instances are curated either from parameterized problem
+families, such as families of codes, or from public reposito-
+ries (Quetschlich, Burgholzer, and Wille 2023; Tan and Cong
+2021; Ping et al. 2025; Sawaya et al. 2024; Amarù, Gaillar-
+don, and De Micheli 2015; Hoos and Stützle 2000). They are
+divided into fixed training, validation, in-distribution test,
+and out-of-distribution test splits, plus a small split for quick
+checks. The reference result of an instance is the best verified
+output among all compiler runs on it (roughly 71,000 single-
+core 60 s runs of 245 compiler configurations in total). It
+need not be optimal. We remove duplicates, so each distinct
+problem is counted once.
+Experimental Setup
+Evaluation Tasks.
+Table 1 lists the six tasks. The four
+QCompileBench tasks (A to D) each use one variant of
+the category with the same letter. Together they use 1,167
+instances from QCompileBench’s training and validation
+splits, which each task divides into training, validation, and
+test sets that cover the same families and size ranges. QCom-
+pileBench’s other splits are not used. In QCompileBench A,
+programs build Clifford circuits that prepare the logical zero
+
+
+--- Page 5 ---
+Task (cost)
+Train
+Val Test Limit
+A: stabilizer states (2-qubit gates)
+63
+54
+41 5 s
+B: oracle compilation (T count)
+84
+77
+48 5 s
+C: qubit routing (SWAP gates)
+180 180 120 2 s
+D: general state prep. (CX)
+123 122
+75 5 s
+OBP: bin packing (excess bins)
+48
+48 300 1 ms/item
+TSP: traveling salesperson (length)
+24
+24 150 5 ms/node
+Table 1: The six evaluation tasks with the sizes of their train-
+ing, validation, and test sets and their time limits (per instance
+for A to D; for OBP and TSP, 1 ms per item and 5 ms per
+node of the instance). A to D are the four QCompileBench
+tasks, and the cost each task minimizes is in parentheses.
+state |0⟩L without extra qubits for bivariate and generalized
+bicycle codes (Bravyi et al. 2024), random CSS codes, color
+codes, rotated surface codes, and quantum Reed–Muller
+codes (16 to 198 qubits) under all-to-all connectivity; the
+cost is the number of two-qubit gates. In QCompileBench C,
+programs route QAOA and Trotter circuits (8 to 64 qubits)
+on linear, ring, grid, heavy-hex, and random sparse coupling
+graphs, may reorder gates that commute, and minimize the
+number of SWAP gates. In QCompileBench D, programs
+minimize the CX count for preparing Haar-random dense
+states (3 to 8 qubits), sparse states (8 to 30 qubits), and Dicke
+and W states. For the combinatorial tasks, OBP follows the
+FunSearch setup (Romera-Paredes et al. 2024): item sizes
+are drawn from a Weibull distribution that is not shown to
+the frameworks, each instance has 1,000, 2,000, 5,000, or
+10,000 items, and the bin capacity is 100, 300, or 500. The
+cost is the number of bins above the standard lower bound
+(the total item size divided by the capacity, rounded up).
+TSP follows the setup of EoH, ReEvo, and MCTS-AHD, in
+which a program builds a tour one node at a time, on uni-
+formly random instances with 200, 500, and 1,000 nodes; its
+test set is the first 50 instances of each size from MCTS-AHD
+(Zheng et al. 2025), and the cost is the tour length. In both
+setups, a program may keep information across the steps of
+one instance, and the time limit applies to the whole instance.
+OBP policies can therefore adapt to the items seen so far, and
+all TSP programs (including the start program) improve full
+tours with local search. For this reason, our results cannot be
+compared directly with published OBP and TSP construc-
+tion heuristics. The loss of an instance is log(cost+1) on the
+QCompileBench tasks and OBP, and log(length) on TSP
+(natural logarithm).
+Competing Frameworks.
+We compare LabEvolve with
+three recent program evolution frameworks and run each with
+its default settings. ShinkaEvolve keeps two populations (is-
+lands) and an archive of 40 programs, and asks the LLM for
+small edits, full rewrites, or crossovers of two programs. It
+returns the program with the best mean training score. We
+run GEPA in its general mode for optimizing any text or code.
+It asks the LLM to analyze the results on 3 training instances
+at a time and to propose a revision. Parents are chosen among
+programs that are best on at least one validation instance (its
+Pareto front), and a new program is kept only if it scores
+strictly higher on those 3 instances. GEPA returns the pro-
+gram with the best mean validation score. AIRA-dojo runs
+Monte Carlo tree search that creates five new programs per
+expanded node with AIRA’s draft, improve, and debug oper-
+ators. It returns the program with the best validation score.
+LabEvolve returns the program with the lowest mean loss
+on training and validation instances. All frameworks start
+from the same start program, get the same task description,
+and see only training and validation instances during search.
+LLM and Budget.
+All frameworks use gpt-6.1-sol
+for every LLM call with high reasoning effort. We count the
+cost units of every LLM call (input tokens plus 4× output
+tokens) in the same way for all frameworks; a fixed overhead
+that the LLM service adds to each call is not counted. Each
+framework receives 30M cost units per task. The shared start
+program was chosen from a few programs that the LLM
+wrote in single calls. Writing them used 0.38M to 0.66M
+cost units per task, and this amount was deducted from every
+framework’s budget. No framework sees how much budget
+remains; each search runs until the budget is used up or
+the framework stops by its own rule, and then returns its
+best program under its selection rule. On TSP, LabEvolve
+stopped early at 20.1M cost units after two unsuccessful
+paradigm attempts in a row.
+Evaluation Protocol.
+Each program being timed runs
+alone on a dedicated physical CPU core. During search, an
+instance counts as solved only if the output is verified and
+the program finishes within 0.97× the time limit. A failed
+instance receives a fixed loss larger than any valid result. As
+a result, a program with fewer failed instances always ranks
+higher, both during search and at test, and programs with the
+same number of failures are ranked by mean loss. Each final
+program runs once on the held-out test set at the full time
+limit. Test instances that timed out were run again, one at a
+time, on the same core. After this, no final program failed on
+any test instance, and the maximum runtime was 0.96× the
+limit.
+Metrics.
+Test gain is defined as 1 −¯ℓ/¯ℓstart, where ¯ℓand
+¯ℓstart are the mean test losses of the program and of the start
+program. We report it in percent; higher is better. To com-
+pare LabEvolve with another framework on the same test
+instances, we take the other framework’s loss minus LabE-
+volve’s loss on each instance, so a positive value means
+LabEvolve has the lower loss. We report the mean differ-
+ence, its standard error, and the z-score, which is the mean
+divided by its standard error. We call a difference signifi-
+cant when |z| ≥2. We also count the instances on which
+LabEvolve wins, ties, or loses against the other framework.
+The reference results come from methods without LLMs: on
+QCompileBench, the per-instance best of verified 60 s runs
+of existing compilers, including Qiskit, tket, MQT, mocktur-
+tle, and LightSABRE (Javadi-Abhari et al. 2024; Sivarajah
+et al. 2021; Wille and Burgholzer 2023; Soeken et al. 2018;
+Zou et al. 2024); on OBP, the Best Fit heuristic (Johnson
+et al. 1974); and on TSP, the LKH solver (Helsgaun 2000).
+Experimental Controls.
+CPU time is not capped for any
+framework; this includes evaluation and LabEvolve’s ex-
+
+
+--- Page 6 ---
+Task (n)
+LabEvolve Shinka GEPA AIRA
+Ref.
+A (41)
+2.82
+1.82
+2.04
+1.11
+−2.70
+B (48)
+30.10
+29.92
+29.66
+27.99
+17.65
+C (120)
+5.29
+4.25
+6.19
+3.07
+−3.80
+D (75)
+7.41
+6.73
+7.55
+3.27
+−3.04
+OBP (300)
+58.66
+30.11
+29.44
+22.74 −119.3
+TSP (150)
+0.72
+0.58
+0.51
+0.37
+0.88
+Table 2: Test gain (%) under a 30M cost-unit budget per
+framework and task. Test gain is the reduction in mean test
+loss relative to the start program (higher is better; A to D
+are the QCompileBench tasks, n is the test-set size, bold
+marks the best of the four frameworks on each task, and
+Shinka and AIRA stand for ShinkaEvolve and AIRA-dojo).
+Ref. is the test gain of the reference results on the same test
+instances (the per-instance best of 60 s compiler runs on
+QCompileBench, Best Fit on OBP, and LKH on TSP).
+periments and profiling.
+Results
+Overall Performance.
+Table 2 gives test results and Fig-
+ure 2 shows per-instance paired comparisons. LabEvolve
+achieved the highest test gain among the four frameworks on
+four tasks (QCompileBench A, QCompileBench B, OBP,
+and TSP). On three of them (QCompileBench A, OBP,
+and TSP), it significantly outperformed every competing
+framework (z ≥2.9). LabEvolve’s lead over ShinkaE-
+volve and GEPA on QCompileBench B was not significant
+(z = 0.5 and 1.3), and most instances were exact ties. QCom-
+pileBench D was a statistical tie between LabEvolve and
+GEPA (7.41% vs. 7.55%, z = −0.3); both had higher test
+gains than ShinkaEvolve (6.73%) and AIRA-dojo (3.27%).
+LabEvolve’s lead over ShinkaEvolve was not significant
+(z = 1.3), and its lead over AIRA-dojo was (z = 6.4).
+On QCompileBench C, LabEvolve ranked second behind
+GEPA (5.29% vs. 6.19%, z = −3.3, significant) and sig-
+nificantly ahead of ShinkaEvolve (z = +3.7). LabEvolve
+significantly beat AIRA-dojo on all six tasks (z ≥4.3). Mea-
+sured in the original costs, LabEvolve used 0.117% more
+bins than the lower bound on OBP, versus 0.469% for the start
+program and 0.275% for the next best framework (ShinkaE-
+volve). On TSP, its tours were 0.45% longer than those of
+LKH, versus 2.49% for the start program and 0.85% for the
+next best framework (ShinkaEvolve).
+Comparison with Reference Results.
+Every framework’s
+final program beat the reference result on QCompileBench B
+(test gain 28% to 30% vs. 17.7%). On QCompileBench A,
+C, and D, the LLM-generated start program was already
+better than the reference result (negative Ref. in Table 2),
+and search improved it further. LKH remained slightly ahead
+of all evolved Python programs on TSP (test gain 0.88% vs.
+0.72%).
+Search Trajectories.
+Figure 3 plots the best gain so far
+against the budget spent. On the QCompileBench tasks, the
+curves of GEPA and ShinkaEvolve rose faster over the first
+vs. ShinkaEvolve
+vs. GEPA
+vs. AIRA-dojo
+QCompileBench A
++4.6
+28 / 8 / 5
++2.9
+21 / 9 / 11
++6.4
+33 / 7 / 1
+QCompileBench B
++0.5
+9 / 29 / 10
++1.3
+11 / 28 / 9
++4.3
+22 / 22 / 4
+QCompileBench C
++3.7
+51 / 39 / 30
+−3.3
+28 / 37 / 55
++7.6
+75 / 25 / 20
+QCompileBench D
++1.3
+20 / 24 / 31
+−0.3
+14 / 23 / 38
++6.4
+45 / 16 / 14
+OBP
++13.6
+145 / 144 / 11
++13.3
+133 / 164 / 3
++15.4
+151 / 148 / 1
+TSP
++13.3
+127 / 5 / 18
++14.4
+129 / 5 / 16
++18.6
+141 / 1 / 8
+≤ −2
+−2 to 2
+2 to 5
+5 to 10
+> 10
+competitor better
+LabEvolve
+better
+z
+Figure 2: Per-instance paired test-set comparison between
+LabEvolve and each competing framework. Each cell shows
+two lines: the z-score of the mean per-instance loss differ-
+ence (positive means LabEvolve has the lower loss) and the
+numbers of instances on which LabEvolve wins, ties, or
+loses. Gray cells mark non-significant differences (|z| < 2).
+few million cost units, while LabEvolve spent its early bud-
+get on the three initialization branches. LabEvolve passed
+them near 18M cost units on QCompileBench A and 22M
+on QCompileBench D, and led on OBP and TSP from early
+on. If LabEvolve’s curve is plotted on validation instances
+instead, its final order relative to GEPA and AIRA-dojo stays
+the same on every task. Final gains on the plotted instances
+and test gains agreed closely, with the largest drop on OBP
+(64.9% training gain vs. 58.7% test gain for LabEvolve;
+39.0% vs. 30.1% for ShinkaEvolve).
+Performance Breakdown by Problem Family.
+The tie
+on QCompileBench D hid a difference by state type. LabE-
+volve led on dense states (14.3% gain vs. 11.6% for GEPA
+and 9.7% for ShinkaEvolve), whereas GEPA (5.4%) and
+ShinkaEvolve (4.6%) led LabEvolve (2.7%) on sparse
+states. LabEvolve’s lead on QCompileBench A came from
+bicycle codes (for example, 4.0% on generalized bicycle
+codes vs. at most 2.2% for the other frameworks), while
+GEPA was slightly ahead on random CSS codes. On the
+routing task (QCompileBench C), results differed by cou-
+pling graph: LabEvolve led on grids and GEPA on the other
+graphs.
+Sample Efficiency.
+LabEvolve submitted the fewest can-
+didates on every task (97 to 139, vs. 123 to 364 for ShinkaE-
+volve, 184 to 637 for GEPA, and 226 to 306 for AIRA-dojo;
+Figure 4, top). LabEvolve also achieved the highest test
+gain per candidate on all six tasks, 1.1 to 5.6 times that of the
+next best framework on this measure (Figure 4, bottom). In
+the competing frameworks, every distinct evaluated program
+counts as a candidate. By contrast, LabEvolve researchers
+tested and discarded intermediate programs within sessions
+(72 to 129 distinct intermediate programs per run; including
+these, 191 to 264 distinct programs were evaluated per run),
+
+
+--- Page 7 ---
+0
+15M
+30M
+0
+1
+2
+3
+gain (%)
+ref. -3%, off scale
+QCompileBench A
+0
+15M
+30M
+0
+10
+20
+30
+ref. +17.9%
+QCompileBench B
+0
+15M
+30M
+0
+2
+4
+6
+ref. -4%, off scale
+QCompileBench C
+0
+15M
+30M
+−2.5
+0.0
+2.5
+5.0
+7.5
+ref. -1.4%
+QCompileBench D
+0
+15M
+30M
+0
+20
+40
+60
+ref. -123%, off scale
+OBP
+0
+15M
+30M
+0.00
+0.25
+0.50
+0.75
+1.00
+ref. +0.9%
+stopped early
+TSP
+LabEvolve
+ShinkaEvolve
+GEPA
+AIRA-dojo
+reference result
+Figure 3: Best gain so far (%) over the start program as the budget is spent (0 to 30M cost units). Curves show gain on training
+instances for LabEvolve and ShinkaEvolve, and on validation instances for GEPA and AIRA-dojo. Dashed lines mark the
+reference result on training instances. On TSP, LabEvolve stopped early.
+0
+200
+400
+600
+137
+178
+215
+252
+QCompileBench A
+113
+123
+184
+241
+QCompileBench B
+139
+244
+351
+242
+QCompileBench C
+116
+141
+213
+226
+QCompileBench D
+126
+364
+637
+303
+OBP
+97
+232
+378
+306
+TSP
+0
+1
+2
+2.06
+1.02 0.95
+0.44
+2.0× the next best
+0
+10
+20
+30
+26.6 24.3
+16.1
+11.6
+1.1× the next best
+0
+2
+4
+3.81
+1.74 1.76
+1.27
+2.2× the next best
+0
+2
+4
+6
+8
+6.39
+4.77
+3.54
+1.45
+1.3× the next best
+0
+20
+40
+46.6
+8.27 4.62 7.50
+5.6× the next best
+0
+0.25
+0.5
+0.75
+0.74
+0.25
+0.13 0.12
+3.0× the next best
+Candidate programs at equal budget
+Test gain per 100 candidates (percentage points)
+AIRA-dojo
+GEPA
+ShinkaEvolve
+LabEvolve
+Figure 4: Number of candidates and test gain per candidate under a 30M cost-unit budget. Top: number of candidates. For
+LabEvolve, these are the programs researchers submit and the programs the LLM writes in single calls, not the intermediate
+programs tested inside sessions. For the other frameworks, they are all distinct evaluated programs. In both cases, only programs
+that do not fail on any instance count. Bottom: test gain in percentage points per 100 candidates, with LabEvolve’s ratio to the
+next best framework.
+so they submitted fewer candidates. We do not compare wall-
+clock time, because runs shared machines and the response
+times of the LLM service varied over time.
+Attribution of Performance Gains.
+Using the run logs,
+we measure how much the overall best program’s mean train-
+ing and validation loss fell relative to the shared start pro-
+gram, and credit each part of this reduction to the branch that
+produced it. Combination branches accounted for the largest
+share of the loss reduction on QCompileBench A (48%),
+C (84%), and D (48%). New-paradigm branches helped in
+two ways. First, on QCompileBench B and TSP, the first
+program of a new-paradigm branch from initialization was
+better than the start program and immediately replaced it as
+the overall best program. On QCompileBench B, that pro-
+gram alone accounted for 74% of the loss reduction; on TSP,
+the whole branch accounted for 40%. Second, new-paradigm
+branches entered later combinations. On QCompileBench C
+and D, the first branch that combined the three initialization
+branches accounted for 65% and 42% of the loss reduction.
+Branches from paradigm rounds never became the overall
+best program on their own, but they entered the final program
+through recombination rounds. Branches built on them ac-
+counted for 44% of the loss reduction on QCompileBench A
+(two combination branches), 34% on QCompileBench D (a
+combination branch and an extension of it), and at most 5%
+elsewhere. On OBP, the start-program branch accounted for
+89% of the loss reduction.
+Case
+Study:
+Stabilizer-State
+Preparation
+(QCompileBench
+A).
+Figure
+5
+traces
+the
+QCom-
+pileBench A run. After the third normal round reduced the
+loss by less than 0.005, the controller started a paradigm
+round. None of its three new-paradigm branches beat the
+overall best program on its own. In the next recombination
+round, the first program of a branch that combined one of
+them with two earlier branches immediately became the
+overall best program, and the nine sessions accepted on this
+branch afterward accounted for the largest share of the loss
+reduction in the run. The final program is the first program
+of a branch from the second recombination round that
+combined six earlier branches, four of them new-paradigm
+branches. It builds a preparation circuit and simplifies it by
+rewriting. It also runs specialized methods chosen according
+to the structure of the parity-check matrix (for example,
+ZX-calculus synthesis for sparse codes) and keeps the best
+
+
+--- Page 8 ---
+0
+5M
+10M
+15M
+20M
+25M
+30M
+budget spent (cost units)
+0
+1
+2
+3
+gain over start program (%)
+3 new paradigms,
+no new best program
+combination with
+a new paradigm
+recombination rounds: 44%
+initialization and normal rounds: 56%
+3.09%
+initialization
+normal
+normal
+normal
+paradigm
+recombination
+normal
+paradigm
+recombination
+Figure 5: The LabEvolve run on QCompileBench A. The top bar shows the type of each round (initialization, normal, paradigm,
+or recombination). The curve shows how much the overall best program reduced the mean loss on training and validation instances
+relative to the start program; 44% of the reduction came from recombination rounds and 56% from initialization and normal
+rounds.
+circuit.
+When Evidence-Driven Search Helps Most.
+LabE-
+volve’s leads were largest on tasks and problem families
+where a good program combines several techniques: QCom-
+pileBench A, the dense states of QCompileBench D, and
+OBP, whose final program switches among several packing
+policies. On QCompileBench B and C, where we expect
+one kind of heuristic to matter most, the lead shrank or re-
+versed: on B, ShinkaEvolve and GEPA were statistically tied
+with LabEvolve, and on C, GEPA did significantly bet-
+ter with a simpler loop that tries many more candidates.
+For QCompileBench C, we hypothesize that GEPA’s per-
+instance Pareto front keeps programs specialized for different
+coupling graphs more easily than LabEvolve, which keeps
+one best program per branch.
+Related Work
+LLM Program Evolution.
+FunSearch (Romera-Paredes
+et al. 2024) combines an LLM with an island-based evo-
+lutionary program database. Later work includes general-
+purpose frameworks (Novikov et al. 2025; Sharma 2025;
+Lange, Imajuku, and Cetin 2026), methods for combinatorial
+heuristics (Liu et al. 2024; Ye et al. 2024; Zheng et al. 2025;
+Chen et al. 2026a), text and code optimization (Agrawal
+et al. 2026), and research agents (Toledo et al. 2025; Ham-
+bardzumyan et al. 2026; Virk et al. 2026; Ahmed et al. 2026).
+Recent work also changes the search strategy when progress
+stalls (Qu et al. 2026), reuses ideas extracted from earlier pro-
+grams (Chen et al. 2026c), and searches in several directions
+at once (Zhu et al. 2026). Unlike these systems, LabEvolve
+plans from profiling measurements of its best programs, and
+its researchers test each change in their own experiments
+before submitting it to a paired statistical test.
+Quantum Compilation and Framework Comparisons.
+Conventional methods (Gidney 2021; Peham et al. 2025;
+Wille and Burgholzer 2023; Soeken et al. 2018; Meuli et al.
+2019; Plesch and Brukner 2011; Mozafari, De Micheli, and
+Yang 2022; Araujo et al. 2024; Li, Ding, and Xie 2019; Zou
+et al. 2024) and machine learning and LLM methods (Ye
+et al. 2026; Sim et al. 2026; Fisher et al. 2026; Gu et al. 2026;
+Ruan et al. 2026; Doherty et al. 2026; Zhang et al. 2025) ad-
+dress problems such as stabilizer simulation and synthesis,
+logic synthesis, state preparation, and qubit routing. Existing
+quantum compilation benchmarks (Quetschlich, Burgholzer,
+and Wille 2023; Nation et al. 2025; Tan and Cong 2021;
+Ping et al. 2025; Paz et al. 2026; Yang et al. 2025) evaluate
+compilers or ask for one circuit at a time; QCompileBench
+instead evaluates compilation programs on unseen instances.
+Few program evolution studies compare frameworks under
+the same budget; FrugalEvo (Chen et al. 2026b) and Agent-
+Discover (Farahbakhsh et al. 2026) are exceptions.
+Limitations and Conclusion
+Limitations.
+We report one search run per framework and
+task, so run-to-run variance was not measured; paired stan-
+dard errors capture cross-instance variation only. The small
+differences on QCompileBench B and QCompileBench D
+were not statistically significant. We inferred the effects of
+profiling, the paired test, and the paradigm and recombi-
+nation rounds from run logs, without ablation experiments.
+Using one LLM for all frameworks left unused multi-LLM
+mechanisms such as ShinkaEvolve’s automatic choice among
+several LLMs. The QCompileBench tasks count gates in
+the compiled circuits; they do not measure execution on real
+hardware or fault-tolerant performance. The reference results
+on QCompileBench come from 60 s compiler runs and need
+not be optimal. The test sets contain unseen instances from
+the training families, so we did not test distribution shift.
+Conclusion.
+Under the same budget, LabEvolve had the
+lowest mean test loss among the four frameworks on four of
+the six tasks, and three of these leads were significant. We
+also introduced QCompileBench, with verifiers, reference
+results, fixed splits, and an equal-budget protocol for com-
+paring frameworks. We plan to repeat each search several
+times, use other LLMs, and test on new instance distribu-
+tions.
+
+
+--- Page 9 ---
+References
+Agrawal, L. A.; Tan, S.; Soylu, D.; Ziems, N.; Khare, R.;
+Opsahl-Ong, K.; Singhvi, A.; Shandilya, H.; Ryan, M. J.;
+Jiang, M.; Potts, C.; Sen, K.; Dimakis, A. G.; Stoica, I.; Klein,
+D.; Zaharia, M.; and Khattab, O. 2026. GEPA: Reflective
+Prompt Evolution Can Outperform Reinforcement Learning.
+In International Conference on Learning Representations
+(ICLR), 8479–8565.
+Ahmed, C.; Zhang, Z.; Mao, K.; Zhang, Y.; and Zhou,
+Z. 2026.
+Organon: From Evolutionary Search to Re-
+cursive Self-Improving Agents for Scientific Discovery.
+arXiv:2610.33046.
+Amarù, L.; Gaillardon, P.-E.; and De Micheli, G. 2015. The
+EPFL Combinational Benchmark Suite.
+In International
+Workshop on Logic and Synthesis (IWLS). Mountain View,
+CA.
+Araujo, I. F.; Blank, C.; Araújo, I. C. S.; and da Silva, A. J.
+2024. Low-Rank Quantum State Preparation. IEEE Transac-
+tions on Computer-Aided Design of Integrated Circuits and
+Systems, 43(1): 161–170.
+Bravyi, S.; Cross, A. W.; Gambetta, J. M.; Maslov, D.; Rall,
+P.; and Yoder, T. J. 2024. High-Threshold and Low-Overhead
+Fault-Tolerant Quantum Memory. Nature, 627(8005): 778–
+782.
+Chen, C.; Zhong, M.; Shi, J.; Sun, J.; and Fan, Y. 2026a.
+HiFo-Prompt: Prompting with Hindsight and Foresight for
+LLM-based Automatic Heuristic Design. In International
+Conference on Learning Representations (ICLR), 117102–
+117143.
+Chen, H.; Qi, X.; Zhao, J. X.; Feng, Z.; Liu, S.; Xu, K.; Koh,
+P. W.; and Hooi, B. 2026b. FrugalEvo: Towards Cost-Aware
+LLM-Guided Program Evolution. arXiv:2610.03675.
+Chen, Y.; Liu, C.; Zou, D.; Chen, Z.; Liu, T.; Han, B.; and
+Zhang, K. 2026c. ExpEvolve: Structuring and Reusing Ex-
+perience for Open-Ended Discovery. arXiv:2610.29303.
+Doherty, M.; Puviani, M.; Brewer, J.; Matos, G.; Amaro,
+D.; Criger, B.; and Stephen, D. T. 2026.
+Fast Stabi-
+lizer State Preparation via AI-Optimized Graph Decimation.
+arXiv:2603.17743.
+Farahbakhsh, M.; Sela, I.; Doudi, F.; Kunde, V. T.;
+Narayanan, K.; Chamberland, J.-F.; and Kalathil, D.
+2026. AgentDiscover: Autonomous Discovery with Mini-
+mal Search Scaffolding. arXiv:2610.05334.
+Fisher, D.; Khrulkov, V.; Saygin, M.; Oseledets, I.; and
+Straupe, S. 2026. LLM-Guided Evolutionary Search for Al-
+gebraic T-Count Optimization. arXiv:2603.29894.
+Gideoni, Y.; Risi, S.; and Gal, Y. 2026. Simple Baselines are
+Competitive with Code Evolution. In Advances in Neural
+Information Processing Systems. To appear.
+Gidney, C. 2021. Stim: A Fast Stabilizer Circuit Simulator.
+Quantum, 5: 497.
+Gu, A.; Kemeny, A. H.; Yelin, S. F.; and Lukin, M. D. 2026.
+Discovering State-of-the-Art Quantum Circuits with Large
+Language Models. arXiv:2610.22367.
+Hambardzumyan, K.; Baldwin, N.; Toledo, E.; Hazra, R.;
+Kuchnik, M.; Al Omari, B.; Foster, T. S.; Protopopov, A.;
+Gagnon-Audet, J.-C.; Mediratta, I.; Niu, K.; Shvartsman,
+M.; Lupidi, A.; Audran-Reiss, A.; Pathak, P.; Shavrina, T.;
+Magka, D.; Momand, H.; Dunfield, D.; Cancedda, N.; Stene-
+torp, P.; Wu, C.-J.; Foerster, J. N.; Bachrach, Y.; and Josifoski,
+M. 2026. AIRA2: Overcoming Bottlenecks in AI Research
+Agents. In Advances in Neural Information Processing Sys-
+tems. To appear.
+Helsgaun, K. 2000. An Effective Implementation of the Lin–
+Kernighan Traveling Salesman Heuristic. European Journal
+of Operational Research, 126(1): 106–130.
+Hoos, H. H.; and Stützle, T. 2000.
+SATLIB: An Online
+Resource for Research on SAT. In Gent, I. P.; van Maaren,
+H.; and Walsh, T., eds., SAT 2000, 283–292. IOS Press.
+Jalaian, B.; and Dasari, V. R. 2026. Your Research Loop
+Is Measuring Noise: Accept Rules for Autonomous Exper-
+imentation. In NeurIPS 2026 Workshop on AI for Science:
+Verification in the Age of AI Scientists.
+Javadi-Abhari, A.; Treinish, M.; Krsulich, K.; Wood, C. J.;
+Lishman, J.; Gacon, J.; Martiel, S.; Nation, P. D.; Bishop,
+L. S.; Cross, A. W.; Johnson, B. R.; and Gambetta, J. M.
+2024. Quantum Computing with Qiskit. arXiv:2405.08810.
+Johnson, D. S.; Demers, A.; Ullman, J. D.; Garey, M. R.;
+and Graham, R. L. 1974. Worst-Case Performance Bounds
+for Simple One-Dimensional Packing Algorithms.
+SIAM
+Journal on Computing, 3(4): 299–325.
+Lange, R. T.; Imajuku, Y.; and Cetin, E. 2026. ShinkaE-
+volve: Towards Open-Ended and Sample-Efficient Program
+Evolution. In International Conference on Learning Repre-
+sentations (ICLR), 74026–74078.
+Li, G.; Ding, Y.; and Xie, Y. 2019. Tackling the Qubit Map-
+ping Problem for NISQ-Era Quantum Devices. In Proceed-
+ings of the Twenty-Fourth International Conference on Archi-
+tectural Support for Programming Languages and Operating
+Systems (ASPLOS), 1001–1014. ACM.
+Liu, F.; Tong, X.; Yuan, M.; Lin, X.; Luo, F.; Wang, Z.; Lu,
+Z.; and Zhang, Q. 2024. Evolution of Heuristics: Towards Ef-
+ficient Automatic Algorithm Design Using Large Language
+Model. In Proceedings of the 41st International Conference
+on Machine Learning (ICML), volume 235 of Proceedings
+of Machine Learning Research, 32201–32223. PMLR.
+Meuli, G.; Soeken, M.; Campbell, E.; Roetteler, M.; and
+De Micheli, G. 2019. The Role of Multiplicative Complexity
+in Compiling Low T-count Oracle Circuits. In Proceedings
+of the IEEE/ACM International Conference on Computer-
+Aided Design (ICCAD), 1–8. IEEE.
+Mozafari, F.; De Micheli, G.; and Yang, Y. 2022. Efficient
+Deterministic Preparation of Quantum States Using Decision
+Diagrams. Physical Review A, 106(2): 022617.
+Nation, P. D.; Saki, A. A.; Brandhofer, S.; Bello, L.; Garion,
+S.; Treinish, M.; and Javadi-Abhari, A. 2025. Benchmark-
+ing the Performance of Quantum Computing Software for
+Quantum Circuit Creation, Manipulation and Compilation.
+Nature Computational Science, 5(5): 427–435.
+Novikov, A.; V˜u, N.; Eisenberger, M.; Dupont, E.; Huang,
+P.-S.; Wagner, A. Z.; Shirobokov, S.; Kozlovskii, B.; Ruiz, F.
+
+
+--- Page 10 ---
+J. R.; Mehrabian, A.; Kumar, M. P.; See, A.; Chaudhuri, S.;
+Holland, G.; Davies, A.; Nowozin, S.; Kohli, P.; and Balog,
+M. 2025. AlphaEvolve: A Coding Agent for Scientific and
+Algorithmic Discovery. arXiv:2506.13131.
+Paz, A.; Tarta, C.; Li, C. Y.; Sun, M.; Patel, S.; and Lausier, S.
+2026. StabilizerBench: A Benchmark for AI-Assisted Quan-
+tum Error Correction Circuit Synthesis. arXiv:2604.21287.
+Peham, T.; Schmid, L.; Berent, L.; Müller, M.; and Wille, R.
+2025. Automated Synthesis of Fault-Tolerant State Prepa-
+ration Circuits for Quantum Error-Correction Codes. PRX
+Quantum, 6(2): 020330.
+Ping, S.; Lin, W.-H.; Tan, D. B.; and Cong, J. 2025. Assessing
+Quantum Layout Synthesis Tools via Known Optimal-SWAP
+Cost Benchmarks. In Proceedings of the 62nd ACM/IEEE
+Design Automation Conference (DAC), 1–7. IEEE.
+Plesch, M.; and Brukner, Č. 2011. Quantum-State Prepara-
+tion with Universal Gate Decompositions. Physical Review
+A, 83(3): 032302.
+Qu, A.; Zheng, H.; Zhou, Z.; Yan, Y.; Tang, Y.; Ong, S. Y.;
+Hong, F.; Zhou, K.; Jiang, C.; Kong, M.; Zhu, J.; Jiang, X.;
+Li, S.; Wu, C.; Low, B. K. H.; Zhao, J.; and Liang, P. P.
+2026. CORAL: Towards Autonomous Multi-Agent Evolu-
+tion for Open-Ended Discovery. In Conference on Language
+Modeling (COLM).
+Quetschlich, N.; Burgholzer, L.; and Wille, R. 2023. MQT
+Bench: Benchmarking Software and Design Automation
+Tools for Quantum Computing. Quantum, 7: 1062.
+Romera-Paredes, B.; Barekatain, M.; Novikov, A.; Balog,
+M.; Kumar, M. P.; Dupont, E.; Ruiz, F. J. R.; Ellenberg,
+J. S.; Wang, P.; Fawzi, O.; Kohli, P.; and Fawzi, A. 2024.
+Mathematical Discoveries from Program Search with Large
+Language Models. Nature, 625(7995): 468–475.
+Ruan, J.; Cui, Z.; Hu, Z.; Yu, Z.; Fang, X.; Guan, Y.; Lud-
+mir, J.; Weinberg, P. E.; Luo, X.; Wang, S.; Alarcon, S. L.;
+Zhang, H.; and Ding, Y. 2026. Qubrio: High-Performance
+Quantum Compilation via Multi-Agent LLM Collaboration.
+arXiv:2611.02269.
+Sawaya, N. P. D.; Marti-Dafcik, D.; Ho, Y.; Tabor, D. P.;
+Bernal Neira, D. E.; Magann, A. B.; Premaratne, S.; Dubey,
+P.; Matsuura, A.; Bishop, N.; de Jong, W. A.; Benjamin,
+S.; Parekh, O.; Tubman, N.; Klymko, K.; and Camps, D.
+2024. HamLib: A Library of Hamiltonians for Benchmarking
+Quantum Algorithms and Hardware. Quantum, 8: 1559.
+Sharma, A. 2025. OpenEvolve: An Open-Source Evolution-
+ary Coding Agent. GitHub repository, https://github.com/
+algorithmicsuperintelligence/openevolve.
+Sim, Y.; Berto, F.; Hua, C.; Park, J.; and Kwon, C. 2026.
+LLM-Driven Algorithm Design for Quantum Circuit Syn-
+thesis based on Binary Decision Diagrams. Transactions on
+Machine Learning Research.
+Sivarajah, S.; Dilkes, S.; Cowtan, A.; Simmons, W.; Edging-
+ton, A.; and Duncan, R. 2021. t|ket⟩: A Retargetable Com-
+piler for NISQ Devices. Quantum Science and Technology,
+6(1): 014003.
+Soeken, M.; Riener, H.; Haaswijk, W.; Testa, E.; Schmitt,
+B.; Meuli, G.; Mozafari, F.; Lee, S.-Y.; Tempia Calvino, A.;
+Marakkalage, D. S.; and De Micheli, G. 2018. The EPFL
+Logic Synthesis Libraries. arXiv:1805.05121.
+Tan, B.; and Cong, J. 2021. Optimality Study of Existing
+Quantum Computing Layout Synthesis Tools. IEEE Trans-
+actions on Computers, 70(9): 1363–1373.
+Toledo, E.; Hambardzumyan, K.; Josifoski, M.; Hazra, R.;
+Baldwin, N.; Audran-Reiss, A.; Kuchnik, M.; Magka, D.;
+Jiang, M.; Lupidi, A.; Lupu, A.; Raileanu, R.; Shavrina, T.;
+Niu, K.; Gagnon-Audet, J.-C.; Shvartsman, M.; Sodhani, S.;
+Miller, A. H.; Charnalia, A.; Dunfield, D.; Wu, C.-J.; Stene-
+torp, P.; Cancedda, N.; Foerster, J. N.; and Bachrach, Y. 2025.
+AI Research Agents for Machine Learning: Search, Explo-
+ration, and Generalization in MLE-bench. In Advances in
+Neural Information Processing Systems, volume 38, 35309–
+35348.
+Virk, Y.; Edds, Z.; Xia, C. S.; and Zhang, L. 2026. SwarmRe-
+search: Orchestrating Coding Agents for Open-Ended Dis-
+covery. arXiv:2607.02807.
+Wille, R.; and Burgholzer, L. 2023. MQT QMAP: Efficient
+Quantum Circuit Mapping. In Proceedings of the 2023 Inter-
+national Symposium on Physical Design (ISPD), 198–204.
+ACM.
+Yang, R.; Wang, Z.; Gu, Y.; Chen, T.; Liang, Y.; and Li,
+T. 2025. QCircuitBench: A Large-Scale Dataset for Bench-
+marking Quantum Algorithm Design. In Advances in Neural
+Information Processing Systems. ArXiv:2410.07961.
+Ye, H.; Lin, H.; Tang, J.; Luo, Y.; Thapa, R.; Yang, C.; Su,
+C.; Yang, R.; Liu, R.; Li, R.; Li, Z.; Sun, P.; Gao, C.; Ding,
+D.; He, G.; Zhang, M.; Sun, L.; Wang, W.; Zhong, Y.; Shen,
+Z.; Li, P.; Lu, P.; Cui, B.; He, D.; Ma, J.; Li, J.; Baoyin, H.;
+Choi, Y.; Ermon, S.; Chu, X.; Li, T.; Xu, Y.; and Zou, J.
+2026. Structured Scaling of AI Discovery Across Diverse
+Scientific Domains. arXiv:2604.19341.
+Ye, H.; Wang, J.; Cao, Z.; Berto, F.; Hua, C.; Kim, H.; Park,
+J.; and Song, G. 2024. ReEvo: Large Language Models as
+Hyper-Heuristics with Reflective Evolution. In Advances in
+Neural Information Processing Systems, volume 37, 43571–
+43608.
+Zhang, C.; Cortiñas, R. G.; Karamlou, A. H.; Noll, N.;
+Provazza, J.; Bausch, J.; Shirobokov, S.; White, A.; Claassen,
+M.; Kang, S. H.; Senior, A. W.; Tomašev, N.; et al. 2025.
+Quantum Computation of Molecular Geometry via Many-
+Body Nuclear Spin Echoes. arXiv:2510.19550.
+Zheng, Z.; Xie, Z.; Wang, Z.; and Hooi, B. 2025. Monte Carlo
+Tree Search for Comprehensive Exploration in LLM-Based
+Automatic Heuristic Design. In Proceedings of the 42nd In-
+ternational Conference on Machine Learning (ICML), vol-
+ume 267 of Proceedings of Machine Learning Research,
+78338–78373. PMLR.
+Zhu, J.; Zhou, J.; Liu, F.; Zhang, N.; Wu, Y.; Lin, Z.; and Cao,
+Z. 2026. Directing to Diversify: Multi-Directional Search for
+Automatic Heuristic Design. arXiv:2610.31048.
+Zou, H.; Treinish, M.; Hartman, K.; Ivrii, A.; and Lishman, J.
+2024. LightSABRE: A Lightweight and Enhanced SABRE
+Algorithm. arXiv:2409.08368.
