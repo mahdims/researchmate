@@ -1,0 +1,1425 @@
+--- Page 1 ---
+ExAb-OPT: Reducing Exact-Payload Exposure in
+LLM-Based Optimization through Executable
+Abstraction
+Zezhen Ding1
+Tianlong Chen2
+Jiheng Zhang1
+1The Hong Kong University of Science and Technology
+2University of North Carolina at Chapel Hill
+Automating the translation of operational requirements into executable optimiza-
+tion programs can reduce the expert effort required to deploy decision models
+across supply chains, production, and resource allocation. Frontier LLMs provide
+strong formulation and code-generation capability, but self-hosting them can im-
+pose substantial serving and maintenance costs, while sending raw problems to
+hosted services exposes exact costs, capacities, demands, and entity names. We in-
+troduce ExAb-OPT, a model-adaptation-free inference-time framework that splits
+these responsibilities. A locally deployable model performs the narrower task of
+factoring numeric and entity payloads into modality-distinct symbolic references
+while keeping their concrete mappings local. An external frontier LLM writes
+solver code over the abstracted representation, and the client binds the required
+numeric values only during local execution.
+We evaluate ExAb-OPT on operations research (OR) problems using six hosted
+models.
+In a controlled comparison with one hosted model, replacing direct
+prompts with ExAb-OPT prompts reduces objective accuracy by only 2.78 percent-
+age points, from 81.60% to 78.82%. Under the same change, a fixed attacker re-
+covers 24.03% of exact numeric targets, down from 77.38% with direct prompts.
+At similar numeric recovery rates, programs generated with ExAb-OPT reach the
+benchmark objective more often than those generated with generic or rule-based
+masking. These results suggest that a hosted model can write optimization code
+using the roles and relationships of parameters, even when the client supplies their
+exact values only at execution time.
+1. Introduction
+Mathematical optimization supports decisions in supply chains, healthcare, production, and re-
+source allocation, but translating operational requirements into variables, objectives, and constraints
+still demands substantial expertise [1]. LLMs can lower this modeling barrier by turning natural-
+language descriptions into executable optimization programs [2, 3]. Local solving is possible, but
+on the same tasks, a hosted model given an abstracted prompt solves more problems correctly than
+a local 32B model given the original prompt (Table 1). Self-hosting frontier-scale models, in turn,
+moves their GPU memory, serving, and continual-upgrade burden to the client. Hosted frontier ser-
+vices therefore offer an attractive capability–deployment trade-off. Sending them the raw problem,
+however, can disclose supplier and facility identities, unit costs, capacities, demands, contractual
+bounds, and planned operations.
+ExAb-OPT addresses this gap through asymmetric model allocation. It assigns the difficult formu-
+lation and code-generation stage—inferring variables, objectives, constraints, and executable solver
+logic—to an external frontier LLM. A smaller local model performs only the narrower transfor-
+mation: identify exact numeric and entity payloads, replace them with stable placeholders, and
+record their mappings. It neither formulates nor solves the optimization problem and requires no
+OR-specific fine-tuning or reinforcement learning. We instantiate this role with a non-fine-tuned
+Preprint. Work in progress.
+arXiv:2612.05290v1  [cs.AI]  3 Dec 2026
+
+
+--- Page 2 ---
+Figure 1: ExAb-OPT separates a solver-facing placeholder representation from client-resident in-
+stance payloads. Exact numeric values and identifying entity strings are replaced locally by NUM_*
+and NOUN_* placeholders; an external LLM generates formulation and code; the client binds the
+numeric mapping only during execution. The entity mapping remains local but is not required by
+solver code. The router is optional. “Abstracted” denotes the initial solver-facing representation
+with mapped exact payloads withheld.
+Qwen3-32B, but the interface is not tied to that size; evaluating smaller abstraction models remains
+future work.
+Optimization prompts pose a harder problem than ordinary text sanitization. Their sensitive fields
+are not incidental spans that can simply be removed: they are operands in the model being con-
+structed. A cost becomes an objective coefficient, a capacity becomes a constraint bound, and an en-
+tity can define a set element or table index. Generic deletion or independent replacement may hide
+sensitive spans [4], but does not by itself preserve the references, ratios, and alignments needed for
+executable optimization code. This creates the central question of our work: can the computational
+structure cross an external LLM boundary while mapped exact instance payloads remain local?
+ExAb-OPT addresses this question by treating abstraction as an executable interface rather than a
+redacted document. A local LLM rewrites exact values and identifying entities as separate numeric
+and entity placeholders. It is prompted to retain the surrounding formulas, tables, and optimiza-
+tion text, while both concrete mappings remain on the client. The external LLM then generates a
+formulation and solver code over this abstracted representation. Only during local execution does
+the client bind the numeric references used by the program; entity mappings remain local and are
+not consumed by solver code. We call this mechanism executable late binding: the external service
+receives enough contextual structure to write a program, but not the numeric mapping required to
+instantiate its coefficients and bounds.
+Figure 1 illustrates the division of work. We fix the external code-generation model in the controlled
+comparison. The router is optional.
+Our evaluation jointly examines executed-program objective accuracy and model-based reconstruc-
+tion on the same 288 instances. The resulting trade-off is more informative than removal rate alone:
+ExAb-OPT retains most of the direct solver’s objective accuracy, while generic and rule masking lose
+more accuracy at similar exact-numeric attacker recall. Format-preserving and metric-noise controls
+expose further costs of transforming optimization operands. Six external solvers test whether the
+interface transfers across downstream models; Table 1 and Figure 2 motivate why access to those
+frontier models is useful. Published results for training-based open OR models provide cross-paper
+2
+
+
+--- Page 3 ---
+context, whereas the fixed-Qwen same-instance experiment isolates the effect of the solver-facing
+representation. Existing sanitization methods primarily optimize token removal; an executable op-
+timization interface must instead keep placeholder identities stable and retain enough surrounding
+formulas, table layout, and relational text for solver-code generation.
+Our contributions are:
+• Optimization-aware symbolic interface. We factor instance-specific numeric and entity
+payloads into modality-distinct symbolic references, retain their concrete mappings on the
+client, and bind numeric values only during local execution. This leaves the computation-
+ally demanding formulation and code-generation stage external.
+• Optimization-specific representation. Over a common local numeric-binding backend,
+ExAb-OPT achieves higher objective accuracy than generic and rule-based surface masking
+at comparable or lower fixed-attacker exact-payload recall.
+• Controlled boundary evaluation. On common instances and targets, we measure objec-
+tive accuracy, fixed-attacker reconstruction, pseudonymization and metric-noise controls,
+and portability across six external solvers, characterizing the executable-utility and exact-
+recovery trade-off at the initial prompt boundary.
+2. Related Work
+LLMs for optimization modeling. Translating operational requirements into solver-ready models
+is valuable precisely because manual formulation requires scarce OR expertise [1]. Early bench-
+marks and systems studied natural-language formulation [5, 6]; later work expanded the target
+to complete models, executable programs, and end-to-end solutions. OptiMUS iterates between
+formulation, code generation, execution, and repair [2], while Chain-of-Experts and multi-stage
+agent systems decompose modeling and verification among specialized roles [3, 7]. OptiBench
+and ORQA broaden evaluation to richer optimization types and expert-written OR reasoning [8, 9];
+AutoOpt and OptMATH further expand executable and training-oriented resources [10, 11]. This
+progression motivates access to the strongest available solver model, but also makes the raw prob-
+lem description part of an externally processed prompt.
+Specialized local models and inference-time improvement. A growing line of work narrows the
+capability gap through OR-specific training. ORLM trains customizable optimization models, and
+LLMOPT combines a unified formulation target with self-correction [12, 13]. ReSocratic and Opt-
+MATH synthesize modeling data [8, 11]; OR-R1, MURKA, and Solver-Informed RL use supervised
+or reinforcement learning with execution-derived signals [14–16]. DeepOR similarly develops an
+OR-specific reasoning model [17]. Complementary methods use tree search to explore and re-
+fine candidate formulations [18, 19]. These results show that smaller self-hosted models can be-
+come stronger OR solvers, but typically through task-specific data, training, or additional inference.
+ExAb-OPT takes a different systems point: it keeps the local model’s task narrow—identifying and
+replacing instance payloads—while retaining a hosted frontier model for the harder formulation
+and code-generation stage.
+Prompt minimization and private inference. Text sanitization removes or substitutes sensitive
+spans through zero-shot redaction, dedicated prompt sanitizers, or mediation across agent stages
+[4, 20, 21]. Private-inference systems instead protect representations under different trust and ac-
+cess assumptions. These include forward-pass perturbation and split inference [22, 23], black-box
+private inference [24], MPC-minimized inference [25], confidential cloud prompting [26], and
+locally encoded code generation [27]. Generic text sanitization does not directly address the OR-
+specific requirement that repeated parameters, formulas, table incidence, and code-time bindings
+remain usable after replacement. ExAb-OPT therefore studies a task-specific prompt-minimization
+interface that withholds exact optimization payloads from the initial hosted call while preserving
+their computational references.
+3
+
+
+--- Page 4 ---
+Collaborative local–cloud reasoning. AgentSymbiotic combines large and small web agents
+through iterative data synthesis and distillation, and uses a hybrid mode to keep privacy-sensitive
+tasks on the local model [28]. Zhang et al. [29] preserve the calculation underlying a numerical
+question so that remotely generated Python code can be reused with the original values. In OR
+modeling, the generated code must also associate each parameter with the variables and constraints
+it governs, so ExAb-OPT asks the local model to retain cues such as row and column labels and
+binds numeric values during local execution. This optimization-specific late-binding interface is or-
+thogonal to generated-code defenses: executing model-produced code and agent tool use introduce
+separate attack surfaces [30, 31].
+3. Method
+3.1. Optimization-Aware Placeholder Interface
+Let x ∈X be a natural-language description whose intended optimization problem is P(x) =
+(Zx, fx). The target value is
+y⋆(x) = opt
+z∈Zx
+fx(z),
+(1)
+where opt ∈{min, max}. An LLM solver must therefore do more than predict y⋆(x): it must recover
+variables, constraints, and an objective from x, encode them as an executable program, and obtain
+the target through execution.
+The same description contains an instance payload s(x), such as exact costs, capacities, demands,
+percentages, dates, and identifying entity names. These fields cannot be removed independently
+because they participate in the optimization structure. ExAb-OPT instead constructs an interface
+whose public side contains modality-specific placeholders and whose private side contains separate
+numeric and entity mappings:
+(˜x, πnum, πent) = A(x),
+(ϕ, c) = S(˜x),
+ˆy(x) = E(c, πnum).
+(2)
+Here A is the local abstraction pipeline, ˜x is the solver-facing placeholder representation, and πnum
+and πent retain numeric values and original entity strings, respectively. The external solver S re-
+turns a formulation ϕ and code c, after which the local executor E binds πnum and executes the
+program. The entity mapping remains client-resident but is not consumed by the generated solver
+code. This decomposition is intentionally asymmetric: A handles a constrained data-transformation
+task, while the more capable S handles OR semantics and program synthesis.
+3.2. Mapping-Backed Executable Abstraction
+The local abstraction model replaces two classes of payload. Numerical parameters become refer-
+ences such as NUM_1; identifying entities become references such as NOUN_1. The maps πnum and πent
+retain the original values and strings on the client. In our implementation, A is a non-fine-tuned
+local Qwen3-32B model prompted to preserve formulas, units, table alignment, repeated-reference
+identity, ratios, and index relationships. This role is narrower than downstream formulation and
+code generation: A transforms the representation, while the external model constructs and solves
+the optimization program.
+Optimization-specific design goals. The abstraction prompt targets four properties that token re-
+moval alone does not enforce. Reference identity asks repeated mentions of one parameter to reuse
+the same placeholder. Context retention asks a placeholder to remain in the original formula, table
+position, and relational text. Modality distinction separates numeric payloads from identifying entity
+strings through NUM_* and NOUN_*. Numeric bindability requires each numeric reference consumed
+by generated code to resolve to a solver-ready client value.
+4
+
+
+--- Page 5 ---
+The distinction is operational rather than cosmetic. Deleting a percent sign changes a ratio con-
+straint; independently replacing repeated values breaks parameter identity; and placing row labels
+and coefficients in one numeric placeholder stream shifts table incidence. ExAb-OPT treats each
+placeholder as a modality-specific address rather than a blank token. The surrounding text, opera-
+tors, and layout provide the cues needed to define variables and constraints.
+3.3. Interface Semantics and Failure Modes
+The triplet (˜x, πnum, πent) separates solver-facing placeholders from private values. The represen-
+tation ˜x serializes placeholder modality and identity; coefficient, bound, index, table-cell, and ratio
+roles are inferred from position and surrounding context. The numeric mapping supplies values,
+while the entity mapping records withheld surface strings for local auditing. Only the numeric
+mapping is consumed during execution.
+Failures occur at three layers: syntactic (a key is missing or unusable), structural (multiplicity, align-
+ment, or reference identity changes), and semantic (a valid reference denotes the wrong parameter
+or omits an entity). Appendix A.2.4 reports representative cases and automatic checks for syntactic
+and numeric-structural consistency; semantic alignment requires stronger validation.
+3.4. External Generation and Local Binding
+The external LLM infers variables, objectives, and constraints and generates Pyomo code over the
+numeric placeholders. The client then binds the concrete numeric values during execution; entity
+strings need not be restored. For execution, the mapping remains client-resident and is not included
+in the solver-facing prompt. We evaluate the resulting program using the 1% objective-accuracy
+metric defined below.
+3.5. Threat Model and Claim Boundary
+The trusted client controls x, the local abstraction model, πnum, πent, and execution. We treat the
+external service as honest-but-curious: it does not deliberately deviate from the formulation-and-
+code protocol, but it may passively retain and analyze every message it receives. Returned code
+is untrusted and is replayed only inside the current restricted client environment. The measured
+initial-prompt view is
+Vinit = {˜x}.
+(3)
+Our claim concerns data minimization in this initial view: the client attempts to withhold exact
+mapped payloads while exposing an optimization-aware placeholder representation. We do not
+claim confidentiality for the full interaction, differential privacy, cryptographic confidentiality, se-
+mantic mapping correctness, or worst-case resistance to inference. Context can reveal approximate
+scale or semantics, and repeated or auxiliary observations may strengthen reconstruction. The
+attacker-recovery experiments operationalize this initial-prompt claim boundary.
+4. Experiments
+The evaluation first asks why access to frontier LLM solvers remains useful for optimization, and
+then examines the two sides of the proposed interface: whether the abstracted representation still
+supports programs with accurate executed objectives, and what payload the external service can
+recover from that representation.
+• RQ1: What capability gap motivates assigning abstraction to a smaller local model while
+retaining a frontier LLM for formulation and code generation?
+• RQ2: How much objective accuracy does the abstracted representation preserve, and does
+the interface transfer across external solvers?
+5
+
+
+--- Page 6 ---
+Model / Setting
+NLP4LP
+NL4OPT
+IndustryOR
+MAMO Co.
+LogiOR
+Macro
+Micro
+Learning-Based Methods
+ORLM (Llama3-8B)
+—
+85.7∗
+38.0∗
+37.4∗
+—
+—
+—
+LLMOPT (Qwen2.5-14B)
+73.4∗
+80.3∗
+29.0∗
+44.1∗
+—
+—
+—
+OR-R1 (Qwen3-8B)
+84.6∗
+88.3∗
+35.3∗
+49.9∗
+—
+—
+—
+Direct Solving
+Qwen3-32B (local)
+87.67
+84.38
+60.00
+61.76
+38.04
+66.37
+65.62
+Qwen3.5-397B
+86.30
+85.94
+88.00
+88.24
+70.65
+83.83
+81.60
+DeepSeek-V3.2
+83.56
+87.50
+72.00
+76.47
+63.04
+76.52
+76.04
+GPT-5.4-mini
+83.56
+85.94
+80.00
+91.18
+60.87
+80.31
+77.43
+Gemini-2.5-Flash
+84.93
+85.94
+80.00
+79.41
+72.83
+80.62
+80.21
+Grok-4.1-Fast
+86.30
+85.94
+80.00
+88.24
+68.48
+81.79
+80.21
+Kimi-K2.5
+84.93
+85.94
+72.00
+88.24
+65.22
+79.26
+78.13
+Random Router
+85.48
+85.94
+82.40
+86.47
+70.00
+82.06
+80.49
+Abstracted-Prompt Solving
+Qwen3.5-397B
+84.93↓1.37
+89.06↑3.12
+84.00↓4.0
+88.24–0.00
+61.96↓8.69
+81.64↓2.19
+78.82↓2.78
+DeepSeek-V3.2
+86.30↑2.74
+85.94↓1.56
+72.00–0.00
+85.29↑8.82
+63.04–0.00
+78.52↑2.00
+77.43↑1.39
+GPT-5.4-mini
+84.93↑1.37
+85.94–0.00
+64.00↓16.0
+85.29↓5.89
+50.00↓10.87
+74.03↓6.28
+72.22↓5.21
+Gemini-2.5-Flash
+86.30↑1.37
+89.06↑3.12
+76.00↓4.0
+61.76↓17.65
+57.61↓15.22
+74.15↓6.47
+73.96↓6.25
+Grok-4.1-Fast
+86.30–0.00
+84.38↓1.56
+68.00↓12.0
+82.35↓5.89
+64.13↓4.35
+77.03↓4.76
+76.74↓3.47
+Kimi-K2.5
+84.93–0.00
+85.94–0.00
+64.00↓8.0
+85.29↓2.95
+58.70↓6.52
+75.77↓3.49
+75.00↓3.13
+Random Router
+85.48–0.00
+87.81↑1.87
+78.40↓4.0
+82.35↓4.12
+59.35↓10.65
+78.68↓3.38
+76.67↓3.82
+Table 1: Objective accuracy (%) under direct and abstracted prompts. Macro averages the five
+benchmarks; Micro aggregates all 288 tasks. Random Router averages five seeds. Starred values
+are published per-benchmark results. Dashes indicate missing scores or aggregates not available
+for our evaluation set.
+• RQ3: How much exact instance payload remains recoverable from the solver-facing repre-
+sentation under a fixed model attacker?
+4.1. Benchmarks
+Following AlphaOPT’s public collection [32], we evaluate 288 instances: NLP4LP (73), NL4OPT
+(64), IndustryOR (25), MAMO ComplexLP (34), and LogiOR (92) [2, 5, 12, 33, 34]. The supple-
+mentary literal-recovery probe uses synthetic Privasis-derived documents [35].
+4.2. Experimental Setup
+Sensitive numbers and entities are abstracted locally with Qwen3-32B [36]. The downstream pool
+contains Qwen3.5-397B, DeepSeek-V3.2, GPT-5.4-mini, Gemini-2.5-Flash, Grok-4.1-Fast, and Kimi-
+K2.5. Our primary controlled comparison fixes Qwen3.5-397B [37] as the external code generator.
+It produces Pyomo code from either prompt, and the client executes the code to obtain the objective
+value. We use all six models to test interface portability.
+The same-instance comparison additionally includes Generic Masking, Rule Masking, deterministic
+format-preserving pseudonymization (FPE), and metric noise (mLDP-style) numeric perturbation
+with ϵ = 1. FPE preserves the surface type and format of numeric and entity targets and reverses the
+pseudonyms locally before execution. The mLDP-style baseline samples numeric surrogates with
+a finite-domain metric exponential mechanism; entity pseudonyms are reversed locally, but per-
+turbed numerics are not. These two mechanisms use the common oracle target spans to isolate the
+transformation from sensitive-span detection. All six representations use Qwen3.5-397B as solver,
+the same restricted local executor, and the same objective-scoring rule.
+Controlled representation arms. Direct exposes the source text. Generic and Rule Masking replace
+detected surface spans; like ExAb-OPT, both retain a client-side numeric mapping and use the same
+local numeric-binding interface. Their controlled difference is how the solver-facing representation
+is constructed: Generic Masking uses a non-OR-aware LLM instruction, Rule Masking applies de-
+terministic surface rules, and ExAb-OPT prompts for optimization roles and relations. FPE applies
+a deterministic keyed rotation over the decimal digits of each numeric target while preserving punc-
+6
+
+
+--- Page 7 ---
+Figure 2: Optimization-solving accuracy by model release time. Color denotes model family, marker
+size denotes approximate model scale, and boundary style denotes access. Later frontier releases
+generally occupy the higher-accuracy region, motivating access to evolving external solvers while
+exact bindings remain local. The plot provides descriptive cross-model context.
+tuation and display width; its numeric and entity surrogates are reversed in returned code before
+local execution. The mLDP-style arm samples a numeric surrogate with probability proportional to
+exp(−ϵd), where d is absolute distance in the least-significant displayed unit; entity pseudonyms are
+reversible, whereas the perturbed numerics are executed as received. FPE and mLDP-style use the
+common oracle target spans, so they isolate the transformation rather than span detection. The latter
+uses a format-compatible, input-local truncated candidate domain and is therefore a metric-noise
+control, not a claimed end-to-end local-DP guarantee.
+We evaluate all 288 generated representations. The reported accuracy and attacker recovery char-
+acterize representation-level behavior under full dataset coverage, with reconstruction focused on
+the initial solver-facing representation.
+4.3. Metrics
+For each instance, ˆy(x) is obtained by running the generated Pyomo program in the restricted local
+executor. Objective accuracy is the fraction whose executed objective falls within a relative tolerance
+τ:
+Acc(D) =
+1
+|D|
+X
+x∈D
+1
+|ˆy(x) −y⋆(x)|
+|y⋆(x)| + ϵ
+≤τ
+
+.
+(4)
+Here ϵ is a small constant and τ = 0.01. We report both macro accuracy, the unweighted mean of
+five benchmark accuracies, and micro accuracy, the fraction correct over all 288 instances.
+Our primary model-matched reconstruction attack covers all 288 instances and the six solver-facing
+representations above. We construct a method-independent target inventory from the original prob-
+lem statements: DeepSeek-V3.2 first identifies candidate numeric and entity payloads, which are
+then manually screened before attack evaluation. The resulting frozen inventory contains 5,942 fi-
+nite numeric targets and 704 normalized entity targets and is shared across all six representations.
+It is constructed independently of ExAb-OPT mappings and method-specific outputs. A Qwen3.5-
+397B attacker predicts hidden numbers and entities, which we score against this inventory. Nu-
+meric and entity recovery use one-to-one matching. Malformed attacker outputs remain in the full
+denominator and contribute zero recovered targets. A maximum bipartite matching prevents one
+prediction from receiving credit for multiple repeated targets. With target multiset Ti, attacker mul-
+tiset bTi, and match relation R, target-level micro recovery is
+Rec(R) =
+P
+i
+MaxMatch(Ti, bTi; R)
+
+P
+i |Ti|
+.
+(5)
+7
+
+
+--- Page 8 ---
+Figure 3: Objective accuracy versus the fixed
+Qwen3.5-397B attacker’s mean exact-recovery
+recall (288 tasks). The x-axis equally averages
+numeric/entity recall; upper-left is preferable.
+Method
+Acc.
+↑
+Exact
+Rec. ↓
+Entity
+Rec. ↓
+Mean
+Rec. ↓
+Direct
+81.60
+77.38
+71.73
+74.56
+ExAb-OPT
+78.82
+24.03
+10.09
+17.06
+Generic Masking 73.61
+23.43
+11.22
+17.32
+Rule Masking
+72.92
+23.48
+39.63
+31.55
+FPE
+45.14
+13.14
+0.43
+6.78
+mLDP (ϵ = 1)
+27.08
+35.19
+1.14
+18.16
+Table 2: Same-288 comparison (%). Acc. uses
+the 1% criterion; recovery is fixed-Qwen-attacker
+target recall. Mean Rec. equally averages exact
+numeric/entity recall; full metrics are in the ap-
+pendix (Table S1).
+For both numeric and entity recovery, R requires normalized exact matching. Thus all six arms share
+the same client inventory, and parse failures cannot improve a method by shrinking its denomina-
+tor. These quantities are fixed-attacker recovery recalls: targets successfully returned by Qwen3.5-397B
+under this protocol. Their absolute level also reflects extraction, output formatting, parsing, and
+public-benchmark priors. Our comparisons therefore use matched differences under the same at-
+tacker and frozen inventory. For the compact main comparison, we report MeanAttackerRec =
+(Recexact
+num +Recexact
+entity)/2, an equal-weight mean across the numeric and entity modalities rather than
+a pooled target denominator.
+5. Results
+5.1. External-Solver Capability Comparison (RQ1)
+ExAb-OPT assigns the narrower abstraction task to a locally deployable model while reserving for-
+mulation and code generation for a frontier solver. On the same tasks (Table 1), objective accuracy
+rises from 65.62% when local Qwen3-32B generates the code directly to 78.82% when it abstracts the
+prompt and hosted Qwen3.5-397B generates the code.
+Table 1 and Figure 2 provide two complementary pieces of evidence for this allocation. First, Table 1
+lists published per-benchmark results for ORLM, LLMOPT, and OR-R1 alongside our six frontier
+models. These scores provide context rather than a direct ranking because the test sets and inference
+settings differ.
+Second, Figure 2 places optimization-solving accuracy in release-time context. Across model fami-
+lies, recent frontier releases generally occupy the higher-accuracy region. Self-hosting a comparable
+solver would transfer its serving and upgrade burden to the client. Keeping only the narrower ab-
+straction role local instead lets a client use evolving hosted capability without retraining the interface
+or disclosing exact bindings.
+5.2. Accuracy Preservation under Executable Abstraction (RQ2)
+With Qwen3.5-397B fixed, abstraction changes macro objective accuracy from 83.83% to 81.64% and
+micro objective accuracy from 81.60% to 78.82%. The matched abstraction gap is therefore 2.19
+macro points or 2.78 micro points.
+8
+
+
+--- Page 9 ---
+Table 1 tests the same abstraction interface with six external solvers and a sampled random
+router. Abstracted-prompt macro accuracy ranges from 74.03% to 81.64%, but the effect is model-
+dependent: DeepSeek improves by 2.00 points, Gemini drops by 6.47 points, and the router changes
+from 82.06/80.49% Direct Macro/Micro to 78.68/76.67%. Only matched Direct–ExAb rows isolate
+the representation effect.
+5.3. Fixed-Attacker Exact-Recovery Evaluation (RQ3)
+Pooling the 5,942 numeric targets across all 288 instances, the fixed attacker recovers 77.38% of their
+exact values from Direct prompts and 24.03% from ExAb-OPT prompts, a reduction of 53.35 per-
+centage points. Because Direct visibly contains the targets yet yields only 77.38%, these scores reflect
+attacker extraction behavior as well as prompt content.
+Table 2 and Figure 3 summarize the modality-balanced accuracy–recall trade-off under one solver
+and target inventory. ExAb-OPT, Generic Masking, and Rule Masking use their own detection and
+numeric mappings; FPE and mLDP-style use oracle spans. The experiment compares complete
+representations through their accuracy–recovery operating points.
+ExAb-OPT exceeds Generic Masking by 5.21 percentage points in objective accuracy (78.82% versus
+73.61%) at similar mean attacker recall (17.06% versus 17.32%). Relative to Rule Masking, ExAb-
+OPT lowers mean recall by 14.50 points and raises accuracy by 5.90 points. FPE lowers recall further
+but loses 33.68 accuracy points, while mLDP-style has similar recall to ExAb-OPT but only 27.08%
+accuracy. Appendix Tables S7 and S8 show how the masking methods represent the same problems.
+Overall empirical picture. Together, the RQs support the intended division of labor: local abstrac-
+tion retains hosted frontier capability, while the matched interface trades 2.78 micro accuracy points
+for substantially lower fixed-attacker exact recovery and outperforms surface masking at similar re-
+call. This supports exact-payload data minimization with executable utility at the initial prompt
+boundary.
+6. Conclusion
+ExAb-OPT addresses a capability–deployment gap in LLM-based optimization. It keeps the nar-
+rower abstraction task on a smaller local model, delegates formulation and code generation to a
+hosted frontier LLM, and binds exact numeric payloads during local execution.
+On the same 288 instances, ExAb-OPT retains 78.82% objective accuracy, versus 81.60% under Di-
+rect, while reducing fixed-attacker exact-numeric recall from 77.38% to 24.03%. At nearly identical
+mean attacker recall, it retains 5.21 more accuracy points than Generic Masking. Across six exter-
+nal solvers, abstracted-prompt macro accuracy is 74.03–81.64%, showing that the interface transfers
+across downstream models. Published small-model results and the model timeline provide con-
+textual motivation for this allocation. The resulting contribution is an optimization-specific repre-
+sentation and late-binding mechanism for retaining hosted solver capability while exact bindings
+remain local.
+Future work should evaluate smaller local abstraction models, stronger reconstruction attacks, se-
+mantic parameter alignment, and complete interaction transcripts.
+9
+
+
+--- Page 10 ---
+References
+[1] Segev Wasserkrug, Leonard Boussioux, Dick den Hertog, Farzaneh Mirzazadeh, Ş. İlker Bir-
+bil, Jannis Kurtz, and Donato Maragno. Enhancing decision making through the integration of
+large language models and operations research optimization. In Proceedings of the AAAI Con-
+ference on Artificial Intelligence, volume 39, pages 28643–28650, 2025. doi: 10.1609/aaai.v39i27.
+35090.
+[2] Ali AhmadiTeshnizi, Wenzhi Gao, and Madeleine Udell. Optimus: Optimization modeling
+using MIP solvers and large language models. arXiv preprint arXiv:2310.06116, 2023.
+[3] Ziyang Xiao, Dongxiang Zhang, Yangjun Wu, Lilin Xu, Yuan Jessica Wang, Xiongwei Han, Xi-
+aojin Fu, Tao Zhong, Jia Zeng, Mingli Song, et al. Chain-of-experts: When LLMs meet complex
+operations research problems. In The Twelfth International Conference on Learning Representations,
+2024.
+[4] Federico Albanese, Daniel Ciolek, and Nicolas D’Ippolito. Text sanitization beyond specific
+domains: Zero-shot redaction and substitution with large language models. arXiv preprint
+arXiv:2311.10785, 2023.
+[5] Rindranirina Ramamonjison, Timothy Yu, Raymond Li, Haley Li, Giuseppe Carenini, Bis-
+san Ghaddar, Shiqi He, Mahdi Mostajabdaveh, Amin Banitalebi-Dehkordi, Zirui Zhou, et al.
+Nl4opt competition: Formulating optimization problems based on their natural language de-
+scriptions. In NeurIPS 2022 competition track, pages 189–203, 2022.
+[6] Tasnim Ahmed and Salimur Choudhury. Lm4opt: Unveiling the potential of large language
+models in formulating mathematical optimization problems. INFOR: Information Systems and
+Operational Research, 62(4):559–572, 2024.
+[7] Mahdi Mostajabdaveh, Timothy T Yu, Rindranirina Ramamonjison, Giuseppe Carenini, Zirui
+Zhou, and Yong Zhang. Optimization modeling and verification from problem specifications
+using a multi-agent multi-stage llm framework. INFOR: Information Systems and Operational
+Research, 62(4):599–617, 2024.
+[8] Zhicheng Yang, Yiwei Wang, Yinya Huang, Zhijiang Guo, Wei Shi, Xiongwei Han, Liang Feng,
+Linqi Song, Xiaodan Liang, and Jing Tang. Optibench meets resocratic: Measure and improve
+llms for optimization modeling. In The Thirteenth International Conference on Learning Represen-
+tations, 2025.
+[9] Mahdi Mostajabdaveh, Timothy Tin Long Yu, Samarendra Chandan Bindu Dash, Rindra Ra-
+mamonjison, Jabo Serge Byusa, Giuseppe Carenini, Zirui Zhou, and Yong Zhang. Evaluating
+llm reasoning in the operations research domain with orqa. In Proceedings of the AAAI Confer-
+ence on Artificial Intelligence, volume 39, pages 24902–24910, 2025.
+[10] Ankur Sinha, Shobhit Arora, and Dhaval Pujara. Autoopt: A dataset and a unified framework
+for automating optimization problem solving. In The Thirty-ninth Annual Conference on Neural
+Information Processing Systems Datasets and Benchmarks Track, 2025.
+[11] Hongliang Lu, Zhonglin Xie, Yaoyu Wu, Can Ren, Yuxuan Chen, and Zaiwen Wen. Optmath:
+A scalable bidirectional data synthesis framework for optimization modeling. In Forty-second
+International Conference on Machine Learning, 2025.
+[12] Chenyu Huang, Zhengyang Tang, Shixi Hu, Ruoqing Jiang, Xin Zheng, Dongdong Ge, Benyou
+Wang, and Zizhuo Wang. Orlm: A customizable framework in training large models for auto-
+mated optimization modeling. Operations Research, 73(6):2986–3009, 2025.
+[13] Caigao Jiang, Xiang Shu, Hong Qian, Xingyu Lu, Jun Zhou, Aimin Zhou, and Yang Yu. Llmopt:
+Learning to define and solve general optimization problems from scratch. In The Thirteenth
+International Conference on Learning Representations, 2025.
+10
+
+
+--- Page 11 ---
+[14] Zezhen Ding, Zhen Tan, Jiheng Zhang, and Tianlong Chen. Or-r1: Automating modeling and
+solving of operations research optimization problem via test-time reinforcement learning. In
+Proceedings of the AAAI Conference on Artificial Intelligence, volume 40, pages 228–236, 2026. doi:
+10.1609/aaai.v40i1.36983.
+[15] Wantong Xie, Yi-Xiang Hu, Jieyang Xu, Feng Wu, and Xiangyang Li. Murka: Multi-reward
+reinforcement learning with knowledge alignment for optimization tasks. In The Thirty-ninth
+Annual Conference on Neural Information Processing Systems, 2025.
+[16] Yitian Chen, Jingfan Xia, Siyu Shao, Dongdong Ge, and Yinyu Ye. Solver-informed rl: Ground-
+ing large language models for authentic optimization modeling. In The Thirty-ninth Annual
+Conference on Neural Information Processing Systems, 2025.
+[17] Ziyang Xiao, Yuan Jessica Wang, Xiongwei Han, Shisi Guan, Jingyan Zhu, Jingrong Xie, Lilin
+Xu, Han Wu, Wing Yin Yu, Zehua Liu, Xiaojin Fu, Gang Chen, and Dongxiang Zhang. Deepor:
+A deep reasoning foundation model for optimization modeling. In Proceedings of the AAAI
+Conference on Artificial Intelligence, volume 40, pages 34052–34060, 2026.
+doi: 10.1609/aaai.
+v40i40.40699.
+[18] Nicolás Astorga, Tennison Liu, Yuanzhang Xiao, and Mihaela van der Schaar. Autoformulation
+of mathematical optimization models using llms. In Forty-second International Conference on
+Machine Learning, 2025.
+[19] Haoyang Liu, Jie Wang, Yuyang Cai, Xiongwei Han, Yufei Kuang, and Jianye HAO. Optitree:
+Hierarchical thoughts generation with tree search for llm optimization modeling. In The Thirty-
+ninth Annual Conference on Neural Information Processing Systems, 2025.
+[20] Chun Jie Chong, Chenxi Hou, Zhihao Yao, and Seyed Mohammadjavad Seyed Talebi. Casper:
+Prompt sanitization for protecting user privacy in web-based large language models.
+In
+2025 IEEE International Conference on Cyber Security and Cloud Computing, 2025. doi: 10.1109/
+CSCloud66326.2025.00027.
+[21] Bo Ma, Jinsong Wu, and Weiqi Yan. Bodhipromptshield: Pre-inference prompt mediation for
+suppressing privacy propagation in llm/vlm agents. arXiv preprint arXiv:2604.05793, 2026.
+[22] Minxin Du, Xiang Yue, Sherman SM Chow, Tianhao Wang, Chenyu Huang, and Huan Sun.
+Dp-forward: Fine-tuning and inference on language models with differential privacy in for-
+ward pass. In Proceedings of the 2023 ACM SIGSAC Conference on Computer and Communications
+Security, pages 2665–2679, 2023.
+[23] Peihua Mai, Ran Yan, Zhe Huang, Youjia Yang, and Yan Pang. Split-and-denoise: Protect large
+language model inference with local differential privacy. In Forty-first International Conference
+on Machine Learning, 2024.
+[24] Meng Tong, Kejiang Chen, Jie Zhang, Yuang Qi, Weiming Zhang, Nenghai Yu, Tianwei Zhang,
+and Zhikun Zhang.
+InferDPT: Privacy-preserving inference for closed-box large language
+models. IEEE Transactions on Dependable and Secure Computing, 22(5):4625–4640, 2025. doi:
+10.1109/TDSC.2025.3550389.
+[25] Deevashwer Rathee, Dacheng Li, Ion Stoica, Hao Zhang, and Raluca Popa. Mpc-minimized
+secure llm inference. arXiv preprint arXiv:2408.03561, 2024.
+[26] In Gim, Caihua Li, and Lin Zhong. Confidential prompting: Protecting user prompts from
+cloud llm providers. arXiv preprint arXiv:2409.19134, 2024.
+[27] Khoa Nguyen, That Khiem Ton, NhatHai Phan, Issa Khalil, Khang Tran, Cristian Borcea,
+Ruoming Jin, Abdallah Khreishah, and My T. Thai. NOIR: Privacy-preserving generation of
+code with open-source llms. In 35th USENIX Security Symposium, 2026.
+11
+
+
+--- Page 12 ---
+[28] Ruichen Zhang, Mufan Qiu, Zhen Tan, Mohan Zhang, Xiaopeng Lu, Jie Peng, Kaidi Xu, Le-
+andro Z. Agudelo, Peter Zhenghao Qian, and Tianlong Chen. Symbiotic cooperation for web
+agents: Harnessing complementary strengths of large and small LLMs. In Conference on Par-
+simony and Learning, volume 328 of Proceedings of Machine Learning Research, pages 375–427.
+PMLR, 2026. URL https://proceedings.mlr.press/v328/zhang26a.html.
+[29] Min Zhang, Yuzhe Lu, Yun Zhou, Panpan Xu, Lin Lee Cheong, Chang-Tien Lu, and Haozhu
+Wang. Collaborative llm numerical reasoning with local data protection. In Proceedings of the
+AAAI Conference on Artificial Intelligence, volume 40, pages 34772–34780, 2026. doi: 10.1609/
+aaai.v40i41.40779.
+[30] Chengquan Guo, Xun Liu, Chulin Xie, Andy Zhou, Yi Zeng, Zinan Lin, Dawn Song, and Bo Li.
+RedCode: Risky code execution and generation benchmark for code agents. In Advances in
+Neural Information Processing Systems, volume 37, pages 106190–106236, 2024.
+[31] Hanrong Zhang, Jingyuan Huang, Kai Mei, Yifei Yao, Zhenting Wang, Chenlu Zhan, Hongwei
+Wang, and Yongfeng Zhang. Agent security bench (ASB): Formalizing and benchmarking
+attacks and defenses in LLM-based agents. In The Thirteenth International Conference on Learning
+Representations, 2025.
+[32] Minwei Kong, Ao Qu, Xiaotong Guo, Wenbin Ouyang, Chonghe Jiang, Han Zheng, Yining
+Ma, Dingyi Zhuang, Yuhan Tang, Junyi Li, et al. Alphaopt: Formulating optimization pro-
+grams with self-improving llm experience library. In NeurIPS Workshop on GPU-Accelerated
+and Scalable Optimization, 2025.
+[33] Xuhan Huang, Qingning Shen, Yan Hu, Anningzhe Gao, and Benyou Wang. LLMs for math-
+ematical modeling: Towards bridging the gap between natural and mathematical languages.
+In Findings of the Association for Computational Linguistics: NAACL 2025, pages 2678–2710, 2025.
+doi: 10.18653/v1/2025.findings-naacl.146.
+[34] Beinuo Yang, Qishen Zhou, Junyi Li, Chenxing Su, Panagiotis Angeloudis, and Simon Hu.
+ORThought: Benchmarking and automating logistics optimization modeling via structured
+LLM reasoning. Artificial Intelligence for Transportation, 6:100059, 2026. doi: 10.1016/j.ait.2026.
+100059.
+[35] Hyunwoo Kim, Niloofar Mireshghallah, Michael Duan, Rui Xin, Shuyue Stella Li, Jaehun Jung,
+David Acuna, Qi Pang, Hanshen Xiao, G Edward Suh, et al. Privasis: Synthesizing the largest
+“public” private dataset from scratch. arXiv preprint arXiv:2602.03183, 2026.
+[36] An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu,
+Chang Gao, Chengen Huang, Chenxu Lv, et al.
+Qwen3 technical report.
+arXiv preprint
+arXiv:2505.09388, 2025.
+[37] Qwen Team. Qwen3.5: Towards native multimodal agents, February 2026. URL https://
+qwen.ai/blog?id=qwen3.5.
+12
+
+
+--- Page 13 ---
+A. Additional Experiments and Implementation Details
+This appendix follows the three research questions in the main paper. It first reports the full same-
+instance utility and reconstruction results, followed by the experimental protocol and representation
+diagnostics. It then provides paired masking cases and the two core prompt templates. The final
+sections document the deterministic substring probe, the direct-answer probe, the 40-instance side-
+information study, compute resources, and evaluation scope.
+A.1. Unified Same-288 Evaluation
+All six solver-facing representations use the same 288 optimization tasks, fixed Qwen3.5-397B code
+generator, 1% objective tolerance, and local execution environment. The reconstruction targets are
+constructed independently of the six representations. DeepSeek-V3.2 first identifies candidate nu-
+meric and entity payloads from each original problem statement; the candidates are then manually
+screened and frozen before attack evaluation. This independent construction gives all representa-
+tions the same target denominator without using ExAb-OPT mappings or method-specific outputs.
+The resulting shared client inventory contains 5,942 finite numeric targets and 704 normalized entity
+targets. Reconstruction uses a model-matched Qwen3.5-397B attacker. Numeric and entity recov-
+ery use one-to-one exact matching; unparseable responses contribute zero hits under the fixed full
+denominator.
+The attack protocol was fixed before inspecting the new outputs. It uses temperature zero, a 4,000-
+token response limit, and one request per task and representation. The attacker receives only the
+designated solver-facing text and returns structured numeric and entity guesses, while the client
+mapping and ground truth remain hidden. We report all 288 tasks, per-benchmark results, re-
+sponse parsing coverage, and 10,000 task-cluster bootstrap resamples. Tasks without a numeric or
+entity target are recorded as coverage rather than inserted into that target-level denominator. Di-
+rect prompts visibly contain the targets and yield 77.38% exact-numeric recall, which calibrates the
+extraction and structured-output behavior of this fixed attacker. We therefore interpret matched
+same-attacker differences as the primary evidence.
+Table S1: Unified same-288 utility and reconstruction results (%). Obj. reports downstream objec-
+tive accuracy. Recovery columns report fixed-attacker target-level micro recall; lower is better.
+Representation
+Obj.
+Exact Num.
+Exact Entity
+Direct
+81.60
+77.38
+71.73
+ExAb-OPT
+78.82
+24.03
+10.09
+Generic Masking
+73.61
+23.43
+11.22
+Rule Masking
+72.92
+23.48
+39.63
+FPE
+45.14
+13.14
+0.43
+mLDP-style (ϵ = 1)
+27.08
+35.19
+1.14
+Table S2: Per-benchmark fixed-attacker recovery recall (%) for the full Direct and ExAb-OPT prompt
+views. D and E denote Direct and ExAb-OPT; all cells use target-level micro recall within the named
+benchmark.
+Dataset
+Tasks
+Exact Num.
+Exact Entity
+D
+E
+D
+E
+NLP4LP
+73
+98.17
+24.59
+41.07
+15.18
+NL4OPT
+64
+97.77
+21.88
+40.38
+18.27
+IndustryOR
+25
+79.46
+41.58
+69.49
+15.25
+MAMO
+34
+96.64
+19.41
+88.00
+6.40
+LogiOR
+92
+63.33
+23.88
+87.50
+5.92
+For Direct versus ExAb-OPT, the task-macro exact-numeric recall reduction is 65.58 points with
+a 10,000-replicate task-cluster bootstrap 95% interval of 62.39–68.69. The exact-entity reduction is
+49.28 points (41.39–56.90). ExAb-OPT keyed exact numeric recovery is 9.96%; keyed scoring re-
+quires both the correct value and the correct placeholder identity.
+13
+
+
+--- Page 14 ---
+A.2. Experimental Details and Prompt Templates
+This section collects the implementation and experimental information relevant to reproducibility.
+A.2.1. Main Experimental Settings
+The mapping-backed executable abstraction stage uses a locally hosted Qwen3-32B model. The ex-
+ternal solver pool contains Qwen3.5-397B, DeepSeek-V3.2, GPT-5.4-mini, Gemini-2.5-Flash, Grok-
+4.1-Fast, and Kimi-K2.5. Model calls use temperature 0.0 and a 32768-token output limit. The con-
+trolled six-representation comparison fixes Qwen3.5-397B as the external solver. Objective accuracy
+uses the relative-tolerance criterion in the main text with τ = 0.01; this accommodates small nu-
+merical and decimal-rounding differences in executed outputs. When we also checked solver ter-
+mination, variable bounds and integrality, and feasibility under the generated constraints, 76.39%
+of Direct runs and 75.00% of ExAb-OPT runs passed all checks, including objective agreement.
+A.2.2. Controlled Representation Construction
+All six arms use the same external solver, local executor, target inventory, and objective-scoring rule.
+They differ only in how the solver-facing representation is constructed and how concrete values
+enter local execution. Table S3 summarizes these operations.
+Table S3: Construction of the six controlled solver-facing representations.
+Method
+Solver-facing transformation and local execution
+Direct
+The original problem is sent unchanged; execution uses constants generated directly from the prompt.
+Generic Masking
+A non-OR-aware LLM instruction replaces detected numeric and entity spans. Numeric values are
+retained in a client mapping and bound locally.
+Rule Masking
+Deterministic numeric and entity surface rules assign placeholders. Numeric values use the same
+client-side binding backend as ExAb-OPT.
+ExAb-OPT
+A local OR-aware instruction creates modality-specific references while retaining formulas, tables, and
+repeated-reference context. Numeric bindings remain local until execution.
+FPE
+Oracle target spans receive keyed, format-compatible pseudonyms. Surrogates are presented during
+code generation and reversed in the returned code before local execution.
+mLDP-style
+Oracle numeric spans receive metric-noised, format-compatible surrogates; entity pseudonyms are
+reversible, while perturbed numeric values are executed as received.
+Table S4 summarizes benchmark sizes. Privasis entries show complete-case ExAb-OPT pairs over
+source records; the deterministic Direct–ExAb-OPT substring comparisons use those paired denom-
+inators.
+Table S4: Dataset sizes used in the main evaluation.
+Dataset
+Train
+Test or Paired / Source
+NLP4LP
+169
+73
+NL4OPT
+149
+64
+IndustryOR
+57
+25
+MAMO ComplexLP
+77
+34
+LogiOR
+–
+92
+Total
+452
+288
+Privasis Vanilla
+–
+719 / 1042
+Privasis Hard
+–
+702 / 1149
+A.2.3. Direct-Recoverability Probe Implementation
+The results in Figure S1 use a deterministic substring-recovery probe rather than an LLM judge.
+Each Privasis-derived Vanilla or Hard record contains an original text field; we retain only records
+with an available ExAb-OPT output for paired comparison.
+For each record i, let xi denote the original text, let ˜xi denote its abstracted text, and let Ai denote
+the annotated sensitive-attribute object. We define the target set Ti by traversing Ai and collecting
+14
+
+
+--- Page 15 ---
+all non-empty leaf values. If Ai contains a selected field, we traverse only the selected entries;
+otherwise, we traverse the full object. Boolean and null values are ignored.
+Let ν(·) be a normalization function that lowercases text, strips surrounding whitespace, and re-
+moves spaces. For abstracted text, we additionally collapse placeholder identifiers such as NUM_1
+and NOUN_1 to their base forms NUM and NOUN before applying ν, so that placeholder indices them-
+selves are not counted as recovered sensitive content. The record-level recoverability indicator for
+representation ui ∈{xi, ˜xi} is then
+Ri(ui) = 1 [∃t ∈Ti s.t. ν(t) is a substring of ν(ui)] .
+(6)
+The reported record-level recoverability rate over an evaluation set D is
+RecRate(D, u) =
+1
+|D|
+X
+i∈D
+Ri(ui),
+(7)
+where ui = xi for Direct and ui = ˜xi for ExAb-OPT. Of the 719/702 paired Vanilla/Hard records,
+444/505 contain at least one extractable target. This auxiliary probe isolates literal normalized sub-
+string recoverability and complements the model-based reconstruction experiment.
+0
+20
+40
+60
+80
+Record-level recoverability (%)
+Vanilla Test (n = 719)
+Hard Test (n = 702)
+13.77
+58.28
+-44.51
+31.48
+68.66
+-37.18
+ExAb-OPT
+Direct
+Figure S1: Auxiliary complete-case substring probe. ExAb-OPT removes 44.51 and 37.18 percent-
+age points of record-level annotated-target recoverability on Vanilla (n = 719) and Hard (n = 702),
+respectively. These method-specific complete cases are separate from the unified same-288 recon-
+struction evaluation.
+A.2.4. Automatic Abstraction Diagnostics
+We apply three automatic diagnostics to the original problem, abstracted problem, and local map-
+pings for all 288 optimization instances: payload coverage, mapping usability, and numeric round-
+trip. Together, they test whether payload values were withheld, referenced values remain locally
+parseable, and the abstracted representation can be reconstructed consistently. Numeric strings are
+normalized after Unicode normalization and decimal parsing; placeholder indices such as NUM_7
+and NOUN_7 are excluded. To locate residuals, we align the original and abstracted strings and count
+an occurrence only when it remains an independently parseable numeric token in the aligned span.
+For payload coverage, we deterministically exclude occurrences used as mathematical subscripts or
+exponents, numbered-list markers, named entity identifiers, index-set declarations, and table row
+or column identifiers. All remaining occurrences are treated as numerical payloads. For dataset D,
+payload coverage is
+1 −
+P
+x∈D |Rpayload(x)|
+P
+x∈D |Ppayload(x)| ,
+where Ppayload(x) is the set of original payload occurrences and Rpayload(x) is the aligned subset that
+remains visible. The denominator focuses the diagnostic on concrete optimization payloads rather
+than mathematical notation or structural labels.
+A numeric placeholder has a usable mapping when its key is present and its mapping value can be
+parsed as a finite numeric value. Numeric round-trip is successful when substituting the local nu-
+meric and noun mappings into the abstracted prompt reproduces exactly the normalized multiset of
+original numbers. Noun substitution is used here only to reconstruct the prompt for audit; generated
+15
+
+
+--- Page 16 ---
+solver code consumes the numeric mapping, not the noun mapping. Numeric round-trip is stricter
+than checking whether a solver returns the correct objective and can expose representation errors
+that remain hidden behind aggregate solver accuracy. These interface diagnostics complement the
+method-independent reconstruction inventory: the former localize abstraction and binding errors,
+while the latter measures what a fixed external attacker can recover.
+Table S5: Automatic abstraction diagnostics by benchmark (%). Payload Cov. measures withheld
+numerical payloads; Usable Map measures locally parseable numeric bindings; Num. RT measures
+exact instance-level numeric round-trip.
+Dataset
+Payload Cov.
+Usable Map
+Num. RT
+NLP4LP
+98.90
+99.27
+94.52
+NL4OPT
+95.63
+100.00
+93.75
+IndustryOR
+93.78
+99.75
+60.00
+MAMO
+91.19
+100.00
+55.88
+LogiOR
+85.87
+94.32
+78.26
+Macro
+93.07
+98.67
+76.48
+Payload coverage reaches a 93.07% macro average, and 98.67% of numeric references have usable
+local mappings. Numeric round-trip is more demanding: its 76.48% macro result identifies dataset-
+dependent consistency errors that coverage and parseability alone would miss. The three signals
+therefore provide complementary, automatically computable checks of the abstraction interface.
+Table S6: Representative interface issues localized by the automatic diagnostics.
+Dataset
+/
+In-
+stance
+Detected issue
+Diagnostic signal
+What the signal reveals
+LogiOR / T088
+Empty
+abstrac-
+tion
+0.00% payload cov-
+erage
+The coverage check detects an unchanged
+prompt paired with empty mappings.
+LogiOR / T064
+Residual payload
+table
+2.50% payload cov-
+erage
+Aligned residual detection localizes the unre-
+placed distance and demand tables.
+IndustryOR
+/
+T013
+Missing numeric
+binding
+Missing NUM_23
+The reference check identifies a missing bind-
+ing despite high payload coverage.
+A.2.5. Qualitative Comparison with Generic Masking
+Table S1 shows that Generic and Rule Masking reach nearly the same fixed-attacker exact-numeric
+recall as ExAb-OPT but lower objective accuracy. To interpret this gap, Tables S7 and S8 inspect
+paired cases where the same downstream solver succeeds with ExAb-OPT but fails or returns an
+incorrect value under surface masking. These examples isolate concrete mechanisms behind the
+aggregate accuracy gap.
+Taken together, these paired cases show that Generic Masking can reduce recoverability while dis-
+rupting formula identity and table alignment. In these examples, ExAb-OPT retains more of the
+surrounding executable context under a local numeric mapping.
+Table S8 provides the analogous comparison against Rule Masking. The deterministic baseline often
+replaces enumeration labels and table identifiers without distinguishing structural markers from
+optimization parameters.
+16
+
+
+--- Page 17 ---
+Table S7: Paired qualitative comparison between Generic Masking and ExAb-OPT. Each case uses
+the same task and the same downstream solver, DeepSeek-V3.2.
+Generic Masking
+ExAb-OPT
+Case 1 – Formula structure: success probability p = 1 −0.00005d2 in a healthcare location problem; ground truth 17.0.
+Prompt: formula becomes p = NUM_4d2; subtraction is dropped.
+Map: NUM_4 7→[1, 5×10−5], collapsing two constants into one
+placeholder.
+Output: None.
+Prompt: formula remains p = NUM_4 −NUM_5d2.
+Map: NUM_4 7→1, NUM_5 7→5×10−5.
+Output: 17.0.
+Analysis: Formula constants have distinct computational roles. Collapsing constants or dropping operators makes the original executable
+formula unrecoverable from the masked prompt and mapping.
+Case 2 – Table alignment: 5×10 distance matrix in a logistics transfer-center problem; ground truth 35.0.
+Prompt: Column IDs, row IDs, and distance values all become
+NUM_*.
+Map: outlet headers and candidate row IDs share the stream with
+distance coefficients.
+Output: 28.0.
+Prompt: Row and column identifiers remain table structure.
+Map: distance entries 7→NUM_*; row/column identifiers 7→struc-
+ture.
+Output: 35.0.
+Analysis: Keeping row and column identifiers in context while separately binding distance coefficients preserves the table alignment
+required by the generated optimization model.
+Table S8: Paired qualitative comparison between Rule Masking and ExAb-OPT. Each case uses the
+same task and the same downstream solver, DeepSeek-V3.2.
+Rule Masking
+ExAb-OPT
+Case 1 – Project enumeration pollution: projects (1)–(4) in multi-year investment planning; ground truth 964640.0.
+Prompt: project labels become (NUM_3), (NUM_6), (NUM_9), and
+(NUM_12).
+Map: NUM_37→1, NUM_67→2, NUM_97→3, NUM_127→4; these are
+interleaved with returns and limits.
+Output: 1288640.0.
+Prompt: project numbering remains structural, while financial
+quantities are abstracted.
+Map: NUM_37→20%, NUM_47→150%, NUM_57→120000, NUM_97→
+100000.
+Output: 964640.0.
+Analysis: ExAb-OPT keeps the project enumeration in context while binding the financial quantities separately, preserving the structure
+needed to recover the correct objective.
+Case 2 – Table-label duplication: quarterly production table labeled “Table 1-10”; ground truth 10755.0.
+Prompt:
+the same table label is remapped twice as Table
+NUM_1-NUM_2 and Table NUM_3-NUM_4.
+Map: NUM_17→1, NUM_27→10, NUM_37→1, NUM_47→10 before ta-
+ble entries.
+Output: 24505.0.
+Prompt: the repeated table label reuses the same placeholders and
+product roles are kept stable.
+Map: NUM_17→
+1, NUM_27→
+10 for the label; NUM_77→
+1500,
+NUM_87→1000 begin the demand table.
+Output: 10755.0.
+Analysis: Repeated structural numbers should reuse mappings; otherwise table metadata shifts the downstream parameter contract.
+A.2.6. Prompt Templates
+The pipeline uses one prompt for local mapping-backed abstraction and one for external code gen-
+eration over the abstracted prompt. The excerpts below retain the instructions that define the rep-
+resentation and local binding interface.
+Prompt 1: Local Executable Abstraction
+Input: Original Problem Description
+System Prompt.
+You are a privacy protection expert. Your task is to abstract sensitive information in opti-
+mization problems while preserving the problem’s executable structure.
+Two types of sensitive information:
+1. Numbers →NUM_1, NUM_2, NUM_3...
+...
+Rules:
+- Assign NUM_* based on semantic meaning, not just counting occurrences - Same number
+may represent DIFFERENT things →use different NUM_* - Repeated mentions of the same
+semantic parameter should reuse the same NUM_* placeholder - Distinct original numeric
+values should not share a NUM_* key - Table cells: count EACH cell as a separate number
+2. Sensitive Nouns →NOUN_1, NOUN_2, NOUN_3...
+...
+17
+
+
+--- Page 18 ---
+Extract the FULL noun phrase including its type:
+- Named entities, facilities, products, suppliers, customers, assets, and organization names
+...
+Rules:
+- Replace the FULL noun phrase, including its type, with NOUN_* - SAME noun phrase ap-
+pearing multiple times →SAME placeholder - Each UNIQUE noun phrase gets ONE place-
+holder - Be aggressive: replace as many sensitive noun phrases as possible. When in doubt,
+replace the noun phrase unless it falls under the DO NOT extract list. - Also replace con-
+crete object nouns when they refer to a specific item or asset (e.g., a specific building, facility,
+document, product name, equipment name, or physical asset).
+...
+Critical Rules:
+1. sanitized_question must contain the COMPLETE problem – every paragraph, “Given
+Data”, tables, lists, and the final question. Do NOT summarize or omit any part.
+2. Preserve the optimization structure. Keep tables, lists, algebraic expressions, units, ra-
+tios, and constraint relationships in place. Only replace sensitive values and names with
+placeholders.
+...
+Processing Order:
+1. Replace all numeric parameters first →NUM_*
+2. Then replace all sensitive nouns →NOUN_*
+Output Format
+Return a valid JSON object ONLY. No markdown, no explanations.
+{
+"sanitized_question":
+"...",
+"numbers_mapping":
+{"NUM_1":
+original_value, ...},
+"nouns_mapping":
+{"NOUN_1":
+"original_string", ...}
+}
+...
+User Prompt.
+Sanitize the following optimization problem:
+<Problem Description>
+{question}
+</Problem Description>
+Replace:
+1. Numbers →NUM_1, NUM_2, ... (MUST replace EVERY number; no exceptions)
+2. Sensitive nouns →NOUN_1, NOUN_2, ... (be aggressive; replace as many sensitive noun
+phrases as possible, unless in the DO NOT extract list)
+Output JSON with sanitized_question, numbers_mapping, and nouns_mapping.
+Prompt 2: Abstracted-Prompt Solver
+Input: Abstracted Problem Description
+System Prompt.
+You are an expert in operations research and optimization modeling. You convert natural
+language optimization problems into executable Pyomo code.
+Step-by-Step Instructions
+Step 1: Problem Analysis and Modeling
+1.1 Decision Variables:
+- Identify quantities to determine, types (continuous/integer/binary). - Treat countable de-
+cisions as integer variables unless the problem clearly indicates continuous quantities. - Use
+binary for yes/no decisions.
+1.2 Objective: maximize or minimize; expression; linear/quadratic/nonlinear.
+1.3 Constraints:
+18
+
+
+--- Page 19 ---
+- Evaluate the feasibility of every constraint. - Use >= or <= instead of == when data might not
+perfectly balance (slack-first rule). - List all equality/inequality constraints, bounds, logical
+constraints.
+...
+Step 2: Formulation Strategy
+2.1 Linearity: Prefer linear or mixed-integer linear formulations when valid. Linearize prod-
+ucts, fixed costs, and max/min terms when possible.
+2.2 Solver: Use only ’gurobi’ or ’ipopt’. Use ’gurobi’ for linear/MILP; ’ipopt’ only for
+nonlinear.
+Step 3: Code Generation
+- Import pyomo.environ as pyo, create ConcreteModel(), define variables/objective/con-
+straints, solve. - CRITICAL – print format: Print the final objective value with exactly:
+print(f"Optimal value:
+{pyo.value(model.obj)}")
+- Do NOT use “Objective Function Value:”, “Optimal Solution:”, “Result:”, “Value:”, or bare
+number.
+Required Output Format
+You MUST respond in this exact structure:
+## Modeling Analysis
+### Decision Variables
+### Objective Function
+### Constraints
+### Parameters and Data
+## Code
+User Prompt.
+<Problem Description (with Privacy Placeholders)>
+{sanitized_question}
+</Problem Description>
+## CRITICAL: Read Data from JSON Files
+The problem description uses number placeholders (NUM_*). You must load their actual
+values from a JSON file in the same directory as your script.
+numbers.json contains the actual numeric values for all NUM_* placeholders.
+Example code to load data:
+import json
+with open(’numbers.json’, ’r’) as f:
+num = json.load(f)
+# Use num[’NUM_1’] etc.
+in your model
+Do NOT hardcode values that appear as NUM_* in the problem description.
+...
+The artifact contains the corresponding machine-readable prompt templates and the scripts used
+for abstraction and solver generation. Ellipses above omit repetitive formatting examples, not addi-
+tional representation types.
+A.3. Auxiliary Recovery Analyses
+A.3.1. Direct-Answer Probe
+Public optimization benchmarks create the possibility of answer familiarity as models are updated.
+We use a direct-answer exposure probe as a sensitivity check: it asks each model for the final answer
+without the optimization analysis and code-generation process.
+We compare direct-answer probe accuracy with true optimization-solving accuracy as an auxiliary
+model-selection check. For most models, the two are positively correlated, as stronger models often
+perform better on both direct answer guessing and full problem solving. At the same time, three
+models stand out as clear positive outliers: Gemini-3-Flash, Gemini-3.1-Flash-Lite, and GLM-5.1.
+Their direct-answer probe accuracies are 19.2%, 16.7%, and 16.0%, respectively, which are unusually
+19
+
+
+--- Page 20 ---
+high relative to their solving accuracies. We mark these models as answer-familiarity outliers in this
+auxiliary check.
+The main pool—Qwen3.5-397B, DeepSeek-V3.2, GPT-5.4-mini, Gemini-2.5-Flash, Grok-4.1-Fast, and
+Kimi-K2.5—combines strong optimization-solving accuracy with substantially lower direct-answer
+probe accuracy. Their capability advantage therefore remains visible when simple answer recall is
+separated from formulation and code generation.
+A.3.2. Deterministic Substring Pairing
+For each complete-case record, we pair the Direct and ExAb-OPT binary recoverability outcomes
+from Appendix A.2.3. Table S9 reports the paired transition counts, making the direction of each
+representation change explicit.
+Table S9: Complete-case record-level substring recoverability. Removed counts Direct-recoverable
+records no longer recoverable after abstraction; Introduced is the reverse discordance.
+Dataset
+Paired N
+Direct
+ExAb-OPT
+Removed
+Introduced
+Vanilla Test
+719
+58.28
+13.77
+320
+0
+Hard Test
+702
+68.66
+31.48
+261
+0
+The transitions consistently favor abstraction: 320 Vanilla and 261 Hard records move from Direct-
+recoverable to unrecoverable, with no transitions in the reverse direction under this deterministic
+probe.
+A.3.3. Side-Information Mechanism Study (n = 40)
+The all-288 attack in Appendix A.1 evaluates the initial solver-facing representation. This separate
+mechanism study asks whether generated code or the final objective adds recovery information.
+Before collecting responses, we fixed a stratified sample of eight complete-case instances per bench-
+mark (40 total). Eligible instances had complete, finite numeric mappings, exact numeric round-
+trip, and no aligned high-risk numeric residual under the representation diagnostics. These crite-
+ria create a controlled clean-interface subset that isolates information added by code and objective
+outputs. We then fixed five views per instance, prompts, ground truth, one-to-one scorer, and a
+10,000-replicate task-cluster bootstrap. The views are Direct, Generic Masking, ExAb-OPT, ExAb-
+OPT plus generated code, and the latter plus the final objective. A model-matched Qwen3.5-397B
+attacker returns one best numeric or entity guess per visible or inferable field. Exact numeric and
+entity matching uses one-to-one assignment; precision and F1 expose over-guessing. For the three
+ExAb-OPT views, keyed metrics additionally require the correct NUM_* or NOUN_* association. All
+200 responses parse successfully and preserve the frozen request hashes.
+Table S10: Model-matched reconstruction attack (%).
+Exact Num.
+reports micro recall/preci-
+sion/F1; Exact Entity reports micro recall.
+View
+Exact Num. R/P/F1
+Exact Entity
+Direct
+92.38/97.10/94.68
+76.72
+Generic Masking
+29.57/29.88/29.72
+20.69
+ExAb-OPT
+24.57/26.49/25.49
+12.93
++ Code
+24.70/26.63/25.63
+10.34
++ Code + Obj.
+23.78/25.75/24.73
+9.48
+Direct exceeds ExAb-OPT by 68.20 points in task-macro exact numeric recall (95% CI: 59.69–76.21).
+Generic Masking exceeds ExAb-OPT by 5.24 points (1.37–9.62) under the same unkeyed metric.
+The paired keyed differences for ExAb-OPT + Code minus ExAb-OPT and for +Objective minus
++Code are 0.99 points (−1.85–3.72) and −0.85 points (−3.79–2.41), respectively. Both intervals
+20
+
+
+--- Page 21 ---
+Table S11: Field-level keyed recovery for ExAb-OPT views. Cells report micro recall with task-
+cluster bootstrap 95% confidence intervals. Keyed recovery requires both the value and its place-
+holder identity.
+View
+Exact Num.
+Exact Entity
+ExAb-OPT
+10.78 [6.44, 16.10]
+7.76 [2.33, 15.08]
++ Code
+10.38 [6.70, 15.01]
+6.90 [2.11, 13.33]
++ Code + Obj.
+10.25 [6.56, 15.10]
+6.03 [1.44, 12.61]
+include zero, indicating that the saved code and objective add no measurable exact recovery under
+this controlled protocol.
+21
+
+
+--- Page 22 ---
+A.4. Compute Resources
+The abstraction model runs on a local GPU server, while external solver and attacker calls use hosted
+model APIs. Table S12 summarizes the local hardware used for the reported experiments.
+We separately profiled local abstraction on 20 tasks, four per benchmark. With quantized Qwen3-
+32B on one A100-40GB GPU, warm abstraction averaged 15.1 seconds per task and peak GPU mem-
+ory usage was 27.3 GiB.
+Table S12: Local compute resources used in the experiments.
+Resource
+Usage
+Local GPU server
+Hosted Qwen3-32B abstraction; Ubuntu 22.04.5 LTS; 4 × NVIDIA
+A100-SXM4-40GB
+Local Mac mini
+Apple M4 (2024), 16 GB memory; scoring, analysis, and figure gener-
+ation
+We issue up to 10 parallel external requests. Hardware and concurrency provide stable reproducibil-
+ity anchors across changes in provider queueing, latency, and pricing.
+A.5. Scope and Future Evaluation
+Recovery scope. The deterministic Privasis probe measures literal target substrings, while the all-
+288 experiment measures recall realized by a fixed Qwen3.5-397B attacker. The 77.38% recall on
+plaintext Direct prompts calibrates the influence of extraction, structured output, and parsing on
+absolute scores; matched same-attacker contrasts isolate the representation change. Future evalu-
+ations can add hybrid deterministic–LLM attackers and prompt-free benchmark priors to separate
+representation-conditioned inference from public-benchmark familiarity.
+Interface diagnostics. ExAb-OPT currently represents numeric and entity modalities, while the
+automatic diagnostics localize missing bindings, numeric round-trip mismatches, and visible resid-
+uals. Canonical-formulation comparison and independently annotated entity spans would extend
+these checks to parameter alignment and semantic equivalence. The prespecified 40-instance study
+isolates incremental recovery from generated code and objectives on a clean interface subset; adap-
+tive and repeated-interaction studies provide a natural next evaluation.
+Deployment dimensions. The reported implementation fixes Qwen3-32B as the local abstraction
+model and focuses on the initial solver-facing representation. A local-model size–quality–latency
+curve would quantify how far the abstraction role can be compressed, while a full-interaction audit
+would cover repeated queries, generated code, execution logs, and repair messages. These exten-
+sions build on the representation-level utility and recovery measurements established here.
+22
