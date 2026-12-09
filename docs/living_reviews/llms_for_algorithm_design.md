@@ -1,10 +1,69 @@
 # Living Review: LLMs for Algorithm Design
 
-**Last Updated:** 2026-12-04
+**Last Updated:** 2026-12-09
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-09 (7 papers)
+
+### [BayesianAgent: Guiding Agentic Evolution with Bayesian Optimization](https://arxiv.org/abs/2612.12718)
+
+**2026-12-08** | Mila, Université de Montréal, HEC Montréal, National Research Council of Canada, University of Ottawa, Sapient Intelligence | M=7 P=8 I=8 **MUST-READ** *discuss*
+
+*Method:* Gaussian-process surrogate over normalized expansion gains (context Matérn-3/2 kernel + root kernel + LLM-rating covariance) with joint Thompson sampling over expected child scores | *LLM role:* evaluator
+
+> BayesianAgent introduces a Gaussian-process surrogate for expansion gains in LLM evolutionary search, combining context/ancestry kernels with LLM-assessed potential and using joint Thompson sampling to choose which parent to expand. On 15 AlphaEvolve tasks it achieves the best average rank (1.96 vs 2.33 for MLEvolve), and on 22 MLE-bench Lite tasks the highest mean gold/medal rates (43.94%/69.70% vs 39.39%/57.58%), with offline replay NPV improvements over greedy (61.19% vs 53.22%). The key transferable idea is to model expected expansion gains with a correlated posterior over candidates, shared across roots and similar contexts, and sample jointly rather than select greedily. This is a useful, reusable allocation mechanism for LLM evolutionary search, though observed improvements are modest and significance testing is limited.
+
+### [LabEvolve: Evidence-Driven Program Evolution for Quantum Circuit Compilation](https://arxiv.org/abs/2612.12168)
+
+**2026-12-07** | University of Kentucky, Louisiana State University | M=8 P=8 I=8 **MUST-READ** *discuss*
+
+*Method:* Multi-role LLM program evolution: rule-based controller + LLM director (planning from profiling reports) + tool-using LLM researchers in parallel branches, with paired statistical acceptance tests and paradigm/recombination rounds | *LLM role:* evolutionary_search
+
+> Hu et al. introduce LabEvolve, an evidence-driven LLM program evolution framework that plans from profiling reports, accepts programs only via paired statistical tests, and switches to paradigm/recombination rounds when progress stalls. On QCompileBench, online bin packing, and TSP under an equal 30M cost-unit budget, LabEvolve achieves the lowest mean test loss on four of six tasks and significant gains on three, while submitting the fewest candidates and the highest test gain per candidate. The key transferable idea is the paired statistical acceptance test plus runtime/seed/family profiling, which replaces noisy mean-score comparisons and could improve sample efficiency in LLM evolutionary search. However, only one search run per framework is reported and no ablations isolate the new components, so the evidence is suggestive but not definitive. For teams building LLM evolutionary search methods, this paper is directly relevant and worth evaluating.
+
+### [Enhancing Structural Fitness Evaluation Fidelity in LLM-driven Automated Heuristic Design via Affordable Parameter Optimization](https://arxiv.org/abs/2612.11134)
+
+**2026-12-07** | City University of Hong Kong, Huawei Noah's Ark Lab | M=7 P=8 I=7 *discuss*
+
+*Method:* Online Instance Space Analysis (OISA): feature-free online coreset selection plugin using behavior matrix of heuristic-instance performance, greedy max-volume anchor selection (log-det via incremental Cholesky), agglomerative clustering with cosine distance, cluster-aware stratified centroid-nearest selection, and ARI-based online recalibration | *LLM role:* heuristic_generator
+
+> Hu et al. show that default-parameter evaluation of LLM-generated heuristics produces severe rank inversions and propose OISA, a feature-free online instance coreset method that makes in-the-loop parameter optimization affordable. On CVRP, OBP, and Lunar Lander across EoH, HSEvo, and LLaMEA-HPO, OISA reduces instance evaluation cost by 29.4-45.6% while preserving or slightly improving final heuristic quality, and it raises coreset-to-full-set rank correlation to 0.89-0.96. The key extractable idea is to build a behavior matrix from accumulated heuristic-instance feedback, greedily select a small set of anchor heuristics by maximizing log-determinant in Spearman correlation space, cluster instances, and perform cluster-aware stratified coreset selection with ARI-based online recalibration; this requires no hand-crafted instance features. It matters as a practical efficiency layer for LLM evolutionary search, though it relies on stable response metrics and redundant instances for large savings.
+
+### [ADAGE: Automated Discovery of Auto-Bidding via Blueprint Graph Evolution with a Wiki Knowledge Base](https://arxiv.org/abs/2612.10949)
+
+**2026-12-07** | CASIA, UCAS, Taobao & Tmall Group, Alibaba Group, Zhongguancun Academy | M=8 P=6 I=8 **MUST-READ** *discuss*
+
+*Method:* LLM-driven evolutionary search over blueprint graphs (meta-and-design description + computation graph DAG) with a Wiki knowledge base of linked pages (effective/failure patterns, operator insights, literature) and periodic overview document | *LLM role:* evolutionary_search
+
+> ADAGE applies LLM-driven evolutionary search to auto-bidding by evolving blueprint graphs (design description + computation graph) instead of source code, and maintains a Wiki knowledge base that links effective/failure patterns and operator insights across generations. On two auto-bidding tasks it reports 3.1% GMV improvement over a strong baseline and 28.3% MAE reduction, with an ablation showing blueprint graphs add 6.1% total GMV over code-level evolution and reduce output tokens by 42.3%; an 11-day A/B test reports +3.25% ROI and +6.67% GMV. The key transferable idea is to evolve high-level computation graphs rather than implementation code, separating design exploration from boilerplate and reducing LLM generation cost. The Wiki's lineage-linked pages and periodic overview provide a practical structured memory for evolutionary search, warm-starting exploration in unseen environments. This is directly relevant to LLM evolutionary search methods, though reproducibility is limited by no code release and the domain is auto-bidding.
+
+### [Beyond Scalar Fitness: Counterfactual Feedback for LLM-Driven Automated Heuristic Design](https://arxiv.org/abs/2612.11831)
+
+**2026-12-05** | East China University of Science and Technology | M=8 P=8 I=8 *discuss*
+
+*Method:* Counterfactual-feedback evolutionary LLM-AHD: local counterfactual interventions on offline reference solutions to measure true objective gain, filtering/ranking positive-gain divergences as diagnostics fed to LLM within LACE complementary evolution with validation-based early stopping | *LLM role:* heuristic_generator
+
+> Kang and Tang propose CF-AHD, which turns small offline reference solutions into local counterfactual interventions that rank high-gain decision divergences, feeding these as diagnostics into a LACE-style evolutionary loop for automated heuristic design. Across JSSP, CVRP/CVRPLib X, and 1D OBP, it reports 1.1-3.7 point improvements over EoH/ReEvo/LACE with fewer rounds and >2.5x sample efficiency; ablations support the causal filtering effect. The key transferable idea is to use cheap offline ground-truth solutions to generate decision-level, gain-ranked feedback instead of scalar fitness or raw text reflection. This is directly relevant to LLM evolutionary search and optimization, especially where small-scale solvers exist, though generalization to black-box problems without such solvers remains open.
+
+### [Self-Modification Without Self-Improvement? Self-Applying Improvers under Matched Budgets in LLM-Driven Algorithm Design](https://arxiv.org/abs/2612.04773)
+
+**2026-12-03** | Independent Researcher | M=7 P=7 I=6 *discuss*
+
+*Method:* Paired-block comparison of self-applying improver (R: I_{g+1}=I_g.improve(I_g)) vs stateful fixed driver (F: I_{g+1}=I_0.improve(I_g)) under identical host-enforced nested resource caps, with sealed-instance endpoint evaluation and two one-sided equivalence tests (delta=0.05) | *LLM role:* code_writer
+
+> Zhao and Ou compare self-applying improvers against a stateful fixed driver under identical nested resource caps on six IOHprofiler PBO problems, finding equivalence (R−F within ±0.05) and, with a weaker seed, a disadvantage for self-application. Results are backed by 30–36 paired blocks, pre-specified equivalence margins, sealed endpoints, and independent recomputation. The key insight is that self-modification changed code and request patterns without increasing completed evaluations or endpoint utility, and exploratory selection-noise analyses suggest apparent gains are largely noise. This matters for LLM evolutionary search because it provides a rigorous matched-budget protocol and cautions that recursive self-improvement claims need fixed-driver controls.
+
+### [SpikeRSI: Recursive Self-Improvement for Spiking Neural Network Design](https://arxiv.org/abs/2612.05516)
+
+**2026-12-03** | National University of Singapore | M=7 P=4 I=7 *discuss*
+
+*Method:* LLM agent (Codex CLI) performing sighted search over complete SNN model programs with spike-level reasoning, Pareto-front parent selection, falsifiable hypotheses, screening runs, and recursive self-improvement of the search procedure | *LLM role:* research_agent
+
+> SpikeRSI uses an LLM agent to recursively improve both complete spiking neural network programs and the search procedure that generates them, with spike-level diagnostics, falsifiable hypotheses, screening runs, and Pareto selection. It reports strong results: under hard SynOps constraints it improves initial SNN accuracy by 6.5–19.7 points across four datasets and under soft constraints reduces SynOps to 6–13% of the initial model, outperforming EoH, FunSearch, and OpenArchEvo. The key transferable insight is treating the search procedure itself as a mutable artifact that is refined when screening runs misrank candidates or design rules fail, which could be adapted to LLM evolutionary search for algorithm design. Although the domain is spiking neural networks, the procedure-level recursive self-improvement and budget allocation offer concrete ideas for sample-efficient search. Code is not released, but the empirical evidence is solid.
+
 
 #### 2026-12-04 (6 papers)
 
