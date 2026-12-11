@@ -1,0 +1,2105 @@
+--- Page 1 ---
+A Human-in-the-Loop LLM–Expert Pipeline
+for Formulating Operations Research Problems
+Framework Design and Experimental Evaluation
+with Human Time as the Primary Variable
+Silvia Alonzo
+Department of Computer, Control and Management Engineering
+Sapienza University of Rome
+silvia.alonzo@uniroma1.it
+Abstract
+The ability of Large Language Models (LLMs) to interpret natural language and generate code
+now makes part of the formulation of Operations Research problems amenable to automation.
+However, a structural limitation remains: a plausible and executable output does not guarantee that
+the mathematical model represents the original problem. This study designs and experimentally
+evaluates a hybrid LLM–expert pipeline that treats human time as a quantity to be minimized at a
+given level of accuracy, rather than as an implicit variable. The framework organizes the process into
+five stages (text enrichment, modeling and review, code generation with self-repair, independent
+programmatic validation, and learning through dual memory) and governs the transfer of control
+to the expert through explicit handoff rules derived from the error taxonomies documented in the
+literature. Five metrics make the trade-off measurable: accuracy 𝐴, human time 𝑇, efficiency
+𝐸= 𝐴/𝑇, stage-specific handoff rate 𝐻𝑠, and correction cost 𝐶.
+The evaluation uses twenty original IP and MILP problems spanning ten domains and two
+difficulty levels, each with a certified optimum, and compares seven configurations: the expert alone,
+three autonomous LLMs from different capability and cost tiers, and the three corresponding hybrid
+pipelines. The expert alone achieves 95% accuracy in 1,400 minutes; the autonomous models range
+from 30% to 100%; the hybrid pipeline brings all three configurations to 100%, with no human
+intervention for the frontier model and 50 and 120 minutes for the intermediate and economical
+models, respectively, corresponding to 3.6% and 8.6% of the human baseline. A paired ablation
+on five additional problems shows that access to accumulated corrections reduces human time by
+71.4% and handoffs by 75% at equal accuracy. An application to a real planning case, in which the
+objective, constraints, and data are not fully specified, completes the evaluation from the perspective
+of transferability. The central contribution is an explicit allocation of tasks between model and expert:
+automation handles the repetitive and verifiable part of formulation, while the expert addresses the
+points at which domain judgment is decisive. This division, operationalized through handoff rules,
+combines the speed of the former with the reliability of the latter.
+Keywords: Operations Research; Large Language Models; human-in-the-loop; automated model
+formulation; integer linear programming; hybrid intelligence.
+1
+arXiv:2612.14832v1  [math.OC]  9 Dec 2026
+
+
+--- Page 2 ---
+1
+Introduction
+The bottleneck of applied optimization is not computation but formulation. Commercial and open-source
+solvers can solve problems with thousands of variables in a few seconds and are often free or inexpensive;
+translating a situation described in words, with its ambiguities, exceptions, and implicit constraints, into a
+correct mathematical model instead requires specialized expertise that many organizations do not possess
+internally. This gap between the business problem and the model that could solve it defines the real cost
+of applied optimization.
+Large Language Models (LLMs) have made this gap appear suddenly bridgeable. Systems such as
+OptiMUS (AhmadiTeshnizi et al., 2024), Chain-of-Experts (Xiao et al., 2024), and OR-LLM-Agent
+(Zhang et al., 2025) have shown that end-to-end automation of formulation is possible, with accuracy
+levels that would have seemed unrealistic only a few years ago. Yet a documented crack remains: these
+systems may produce plausible but incorrect formulations without signaling the error. The model returns
+credible numbers, professionally formatted and accompanied by a convincing explanation, both when it
+is right and when it is wrong. A plausible but incorrect solution is operationally worse than no solution
+because it induces misplaced confidence precisely among users who are least equipped to verify it.
+In light of this evidence, both extreme positions are inadequate. The techno-optimism that sees LLMs
+as an imminent replacement for experts is contradicted by the most demanding benchmarks; dismissing
+them as unsuitable overlooks the fact that they produce correct formulations for a substantial share of
+problems in a fraction of human time. A useful division of labor rests on three complementary pillars:
+the LLM interprets natural language and produces an initial formulation, the solver guarantees rigor and
+optimality, and the expert supplies domain context and the validation that neither of the other two can
+provide alone. The operational question is therefore not “machine or human,” but where, along the chain
+from problem to solution, human intervention should occur and how much it costs.
+It is on this second term that the literature stops. Existing hybrid systems assume the presence of an
+expert but do not time their contribution; they show that collaboration works without quantifying its cost.
+Expert time, the scarcest and most expensive resource in the entire process, remains an implicit variable
+that is neither measured nor optimized.
+Research question
+The study is guided by the following question:
+Which human–LLM collaboration configuration minimizes the human time required, at a
+given level of solution accuracy, to formulate and solve Operations Research problems?
+The asymmetry of the formulation is deliberate. The aim is not to maximize accuracy at any cost, an
+already crowded field in which automated systems compete with one another, but to treat human time
+as a quantity to be minimized subject to an acceptable accuracy threshold. The rationale is economic:
+solver computation costs fractions of a second, an LLM call costs cents, whereas experts are costly and
+their time dominates any realistic budget. The adoptability of an optimization system depends less on an
+additional tenth of a percentage point of optimality than on its ability to produce reliable solutions with
+limited human intervention.
+The comparison involves three scenarios representing key points in the configuration space. In
+Scenario A, an analyst formulates and solves the problem without LLM assistance: this is the human
+baseline, with maximum time commitment. In Scenario B, three models from different capability and
+cost tiers solve the problems autonomously, without human intervention or correction cycles: this is the
+zero-human-time baseline, whose accuracy depends entirely on the model. Scenario C is the proposed
+human-in-the-loop pipeline, in which the LLM, solver, and expert collaborate according to explicit
+handoff rules designed to invoke human intervention only where needed.
+A handoff is the point within a stage at which control passes from automation to the expert; the
+handoff rule is the criterion that determines when this transfer must occur; the handoff rate measures its
+frequency.
+2
+
+
+--- Page 3 ---
+Contributions
+The study makes four contributions.
+(i) A metric framework for human–LLM collaboration. Five operational metrics make measurable
+what the literature has left implicit: accuracy (𝐴), human time (𝑇), efficiency (𝐸= 𝐴/𝑇), stage-
+specific handoff rate (𝐻𝑠), and correction cost (𝐶). Human time becomes the primary optimization
+variable, with an operational definition and a measurement protocol.
+(ii) A five-stage pipeline guided by error diagnosis. Each point of human intervention is located
+not by intuition but in correspondence with the stages in which benchmarks document the most
+frequent model failures: the failure taxonomy becomes the design principle for the handoff rules.
+(iii) A cumulative feedback mechanism for the OR domain. The dual episodic and semantic memory
+proposed by Lyu et al. (2026) for automated judges is adapted to model formulation: expert
+corrections become reusable principles for future problems sharing the same pattern.
+(iv) Validation across heterogeneous problem classes. The comparison covers twenty IP and MILP
+problems from ten domains, a paired ablation on five additional instances, and a real planning
+case. It extends evidence on human–AI complementarity beyond the single domain studied in
+prior work.
+The remainder of the paper is organized as follows. Section 2 reviews the state of the art and isolates
+the gaps addressed. Section 3 formalizes the pipeline, the handoff rules, the metrics, and the hypotheses.
+Section 4 describes the experimental protocol. Section 5 compares the seven configurations and tests
+hypotheses H1–H4. Section 6 isolates the effect of dual memory through ablation and tests H5. Section 7
+applies the pipeline to a real case. Section 8 discusses implications, limitations, and future research
+directions.
+2
+Related work and positioning
+The literature on the use of LLMs in Operations Research has developed along three parallel directions:
+a diagnostic stream, which documents where and why models fail; an architectural stream, which
+compensates for those limitations through multi-agent systems; and an empirical stream, which measures
+what happens when humans, LLMs, and solvers work together. Separately, these streams have produced
+all the ingredients of a hybrid pipeline, but none has combined them into a single operational proposal or
+placed expert time at its center.
+2.1
+Diagnostic benchmarks: from the reasoning deficit to a failure map
+NL4Opt (Ramamonjison et al., 2022a, 2022b) framed the translation from natural language to a
+mathematical model as a learning task, showing good performance by a general-purpose model on very
+small instances: slightly more than two variables and fewer than three constraints on average. ORQA
+(Mostajabdaveh et al., 2025) instead evaluates structural understanding on 1,513 instances across twenty
+domains. The best model reaches 0.772, compared with 0.93 for the human expert; the gap is particularly
+evident in questions requiring domain knowledge and model construction, and explicit step-by-step
+reasoning does not close it.
+OR-LLM-Bench (Gao et al., 2026) adopts forward engineering: it first generates a coherent
+mathematical structure, solves it with a solver, and only then produces the natural language description.
+The benchmark identifies an effective context limit, beyond which accuracy collapses because the
+model cannot preserve the logical state, and distinguishes modeling, the recognition of structure, from
+translating, the association of numerical coefficients. With numerous and dense data, the latter ability
+degrades most sharply, indicating that verification of numerical binding is a useful point for human
+intervention.
+3
+
+
+--- Page 4 ---
+ConstraintBench (Tso et al., 2026) instead evaluates direct solution generation on 200 solver-certified
+problems. The best model reaches 65% feasibility; among feasible solutions, average objective quality
+ranges from 89% to 96% of the optimum, whereas no model exceeds 30% on the joint metric. Moreover,
+every model sometimes reports an objective value different from that produced by its own decisions.
+Independent validation is therefore a structural requirement. The taxonomy of 4,314 violations reported in
+Table 1 associates each error class with the stage at which it can be intercepted and guides the placement
+of the controls in Section 3.
+Table 1: ConstraintBench failure taxonomy (Tso et al., 2026) and the pipeline stage at which each category is
+intercepted.
+Cat.
+Description
+Share
+Interception point
+1
+Structural misunderstanding
+64%
+Stage 1: text enrichment before formulation
+2
+Entity hallucination
+16%
+Stage 2: validation of the generated model
+3
+Reasoning about specific
+constraints
+14%
+Stage 2: validation of the generated model
+4
+Threshold violations
+(near-misses)
+2%
+Stage 3: automated repair
+2.2
+Agentic frameworks and the ceiling of automation
+The architectural response to the reasoning deficit has taken the form of multi-agent systems. OptiMUS
+(AhmadiTeshnizi et al., 2024) delegates formulation, code generation, and debugging to dedicated
+modules and links each constraint only to the subset of variables and parameters it concerns in order to
+contain context overflow; Chain-of-Experts (Xiao et al., 2024) assigns each phase to a different agent, at
+the cost of high coordination overhead and downstream error propagation; ORLM (Huang et al., 2025)
+follows the opposite approach by training an open-source model specifically for Operations Research,
+outperforming proprietary models on the formulation task.
+OR-LLM-Agent (Zhang et al., 2025) represents the culmination of this line of work and provides the
+architectural skeleton adopted here. A first module translates the problem into an explicit mathematical
+model through stepwise reasoning; a second converts it into Python code for the solver. Passing through
+the mathematical model before generating code is not an arbitrary choice: requesting code directly
+encourages the model to compress its reasoning and therefore make more errors. Downstream, a
+dedicated component executes the code in a protected environment and activates two nested cycles:
+self-repair intercepts execution errors and corrects the code for up to three attempts; self-verification
+returns upstream, revises the mathematical model, and regenerates the code if those attempts fail.
+On 83 problems with verified solutions, the system reaches 85.54% accuracy, compared with 77.1%
+for the same model used alone. The authors’ analysis nevertheless shows that the same architecture,
+when applied to a weak model, produces no improvement: orchestration amplifies a strong model but
+does not replace it. Above all, one question remains outside the system’s scope: what happens when it is
+wrong. An accuracy of 85% means that approximately one problem in seven is solved incorrectly, and
+users cannot know in advance whether their own problem falls within that fraction.
+2.3
+Complementarity and cumulative feedback
+Complementary team performance (Bansal et al., 2021) requires the human+AI team to outperform both
+the human and the AI used separately. Yet automated explanations may increase trust even when the
+recommendation is wrong: humans add value when they can verify, not when they are simply asked to
+trust.
+Duan, Hu, and Jiang (2025) quantify the cost of eliminating the solver: assigning the calculation
+end-to-end to an LLM rather than to a stochastic solver entails 32.1% higher costs. Baek et al. (2026),
+4
+
+
+--- Page 5 ---
+on more than one thousand instances, instead show that human+AI teams achieve higher profits than
+either humans or AI used alone: the LLM captures demand changes, the solver guarantees precision,
+and the human validates assumptions and supplies context. Both studies, however, concern inventory
+management and do not measure expert time.
+MemAlign (Lyu et al., 2026) makes feedback cumulative without retraining through dual memory:
+Semantic Memory distills generalizable principles, while Episodic Memory preserves concrete examples
+of difficult cases. The mechanism combines context-retrieved knowledge, as in retrieval-augmented
+generation (Lewis et al., 2020), with reflection on past errors, as in Reflexion (Shinn et al., 2023). This
+study adapts it to optimization model formulation: expert corrections are the sole source of principles,
+abstracted by pattern so that they can reduce the work required on future instances. Hypothesis H5 tests
+this effect.
+2.4
+Research gaps and positioning
+The literature has developed all the relevant components separately without integrating them into a single
+architecture. OR-LLM-Agent shows that automation reaches 85% accuracy but does not address the
+remaining 15%. ConstraintBench provides a failure map but does not translate it into an architecture.
+Duan and Baek show that collaboration works, but in a single domain and without measuring the cost of
+intervention. Memory mechanisms exist but were developed for other tasks. Table 2 summarizes the
+gaps and how this study addresses them.
+Table 2: Gaps in the literature and contributions of this study.
+Gap
+How it is addressed
+No framework formalizes the trade-off between accuracy
+and human time in OR pipelines.
+Five operational metrics (𝐴, 𝑇, 𝐸= 𝐴/𝑇, 𝐻𝑠, 𝐶), with
+human time as the primary optimization variable.
+The failure taxonomy exists but has not been translated
+into operational design criteria for hybrid pipelines.
+The four categories guide stage-specific handoff points
+(Table 1).
+Empirical evidence on human+AI complementarity is
+limited to a single domain.
+Extension to ten application domains through a con-
+trolled corpus of IP and MILP problems, complemented
+by a real case.
+Existing benchmarks exclude the human role and human
+time from the pipeline.
+Explicit recording of human time by stage and use as the
+primary variable in the search for the efficient frontier
+in the (𝐴,𝑇) plane.
+MemAlign’s dual memory was proposed for automated
+judges and has never been applied to OR.
+Adaptation of the mechanism to Stage 5, with the human
+expert as the sole source of principles, and evaluation
+through a paired ablation of the reduction in human
+work.
+The proposal belongs to the tradition of hybrid intelligence and human-in-the-loop systems (Deller-
+mann et al., 2019; Mosqueira-Rey et al., 2023) and, with respect to the logic for activating the expert, to
+the learning to defer paradigm, in which a system determines when to retain autonomy and when to defer
+a decision to an expert (Mozannar and Sontag, 2020).
+3
+The framework: a five-stage HITL pipeline
+3.1
+From literature gaps to design principles
+Five principles, each rooted in a finding from Section 2, guide the entire design and make the framework
+a consequence of the collected evidence rather than a set of arbitrary choices.
+5
+
+
+--- Page 6 ---
+P1. Verify, do not trust. Two apparently authoritative sources of information cannot be treated as
+proof of correctness. The first is the model output: every model occasionally reports an objective
+value different from the one actually produced by its decisions. The second is the benchmark label:
+manually annotated datasets may contain errors even in their reference solutions. Correctness
+must therefore be reconstructed from scratch by recalculating the objective and constraints on
+the original problem model. Independent validation is a structural requirement, not an optional
+addition.
+P2. Intervene at the right point. The failure taxonomy is operational rather than merely descriptive
+and provides the criterion for locating human intervention along the process.
+P3. Allocate human effort where it is most valuable. The distinction between modeling and
+translating indicates that the model captures the logical structure reasonably well but may associate
+numbers incorrectly. Expert review is therefore more valuable for focused and rapid verification
+of numerical binding than for conceptual rewriting.
+P4. Treat human time as the primary quantity. Studies on complementarity show that collaboration
+works, but they do not measure expert time, leaving unobserved the variable that determines
+whether a hybrid system is sustainable.
+P5. Make feedback cumulative. An expert correction can be abstracted into a principle that can
+be reused on future problems with the same pattern, turning the cost of human intervention into
+potentially cumulative knowledge rather than work exhausted on the current problem.
+The pipeline structure and its metrics follow from these principles. Figure 1 provides an overview.
+3.2
+The five stages
+The pipeline transforms a natural-language description into a verified solution. It builds on the core
+of OR-LLM-Agent, namely mathematical modeling, coding, and execution with automatic repair, and
+adds controls and human interventions at critical points. In each of the four operational stages, a gate
+determines whether the output may proceed. The expert therefore does not review every response, but
+intervenes only when automation cannot resolve an anomaly or when a precautionary rule requires
+review.
+Stage 1: text enrichment.
+The first stage acts before formulation and prevents structural misunder-
+standing, which accounts for 64% of violations. This error often arises when the text leaves implicit what
+a domain expert would take for granted. The gate verifies that entities, data, objective, and operating
+rules are identified, understandable, and coherent. Implicit but unambiguous elements are made explicit
+automatically and the check is repeated. If required information is missing or an interpretive choice
+is needed, a preventive handoff asks the expert to clarify the issue before formulation. In this way,
+ambiguity does not propagate to the model and code, where it would be more costly to correct.
+Stage 2: modeling and expert review.
+The LLM translates the description into an explicit model,
+defining sets, parameters, variables, objective, and constraints before generating code. Separating the
+two steps prevents direct program generation from compressing the reasoning and concealing omissions.
+The gate applies a completeness and traceability checklist: every requirement must have a representation,
+every symbol a definition, and coefficients and indices must be traceable to the data. The check primarily
+intercepts invented entities (16%) and omitted or misinterpreted constraints (14%). If an inconsistency
+emerges, the LLM first regenerates only the affected part; if the check still fails, the expert corrects the
+formulation before coding. Stage 2 also receives precautionary reviews following self-repair on difficult
+problems.
+Stage 3: coding and self-repair.
+The model is translated into Python/Gurobi and executed in a
+protected environment. Self-repair uses verifiable interpreter or solver errors to correct the code for up to
+6
+
+
+--- Page 7 ---
+Problem description
+in natural language
+Stage 1 Text enrichment
+Entities, data, objective, and rules made ex-
+plicit before formulation
+G1
+Stage 2 Modeling
+Sets, parameters, variables, objective, and
+constraints; traceability checklist
+G2
+Stage 3 Coding and self-repair
+Python/Gurobi code in a protected environ-
+ment; up to three automatic repairs
+G3
+Stage 4 Independent validation
+Validator separate from the generator: feasi-
+bility and objective recalculated
+G4
+Verified solution
+EXPERT
+clarifies,
+corrects,
+or approves
+passed
+passed
+passed
+passed
+preventive handoff
+preventive handoff
+corrective handoff
+corrective or review handoff
+Stage 5 Feedback and dual memory
+Episodic Memory: the corrected example,
+labeled by domain and error type. Semantic
+Memory: the principle abstracted from the
+correction and retrieved for subsequent prob-
+lems with the same pattern
+recorded corrections
+retrieved
+principles
+Figure 1: The five-stage HITL pipeline. The automated flow proceeds along the left column; after each stage, a
+gate determines whether to continue or transfer control to the expert, with the handoff type shown on the arrow.
+Stage 5 records corrections and returns them to the understanding and modeling stages.
+three attempts (Madaan et al., 2023). The loop therefore does not rely solely on the LLM’s judgment: it
+restarts when an execution error occurs and stops when the code runs. If the code remains unexecutable, a
+corrective handoff is triggered at Stage 3. If the solver returns INFEASIBLE, UNBOUNDED, or no solution,
+self-verification instead returns to the formulation and, if necessary, to the expert in Stage 2. The same
+loop handles Category 4 near-miss violations (2%), namely small and localized deviations from budget
+or capacity thresholds, reserving human time for cases that cannot be closed automatically.
+An additional precautionary review is applied to high-difficulty problems. If a solution passes Stage
+4 only after one or more self-repair cycles, it is returned to Stage 2 before final acceptance. The expert
+compares the formulation and code with the problem statement and may approve the output unchanged or
+correct it. In both cases, the intervention counts as human time and a handoff; only an actual modification
+constitutes correction cost.
+7
+
+
+--- Page 8 ---
+Stage 4: independent validation.
+Even when the code runs and the solver returns a solution, the
+output is not accepted without verification. A programmatic validator separate from the generative
+model reads the raw decision values, checks domains, integrality, and constraints, and recalculates the
+objective using the original coefficients. It therefore assumes neither the value reported by the LLM
+nor the OPTIMAL status to be correct, because that status concerns the constructed model and does not
+guarantee consistency with the original problem statement. In the benchmark, the recalculated value
+is also compared with the certified optimum within 𝜀= 0.1%. In real cases without ground truth,
+the validator can establish feasibility and objective consistency. The solver certifies optimality only
+with respect to the agreed model, whose correspondence with the operational problem remains the
+responsibility of the expert and the organization.
+The check produces three outcomes. If only the reported value is incorrect, it is corrected automatically
+without a handoff. If a decision violates a requirement or the gap exceeds the threshold, the gate rejects
+the output and the diagnosis is used to attribute the cause to the formulation (Stage 2) or the code (Stage
+3). The expert corrects the affected point and returns control to the pipeline. If all checks are passed, the
+output is accepted without intervention. This separation prevents the formulator from also being the sole
+judge and makes silent errors explicit and manageable (Zheng et al., 2023).
+Stage 5: feedback and dual memory.
+The fifth stage makes the expert’s contribution cumulative.
+Specific corrections, such as a coefficient associated incorrectly in a particular instance, feed Episodic
+Memory as examples labeled by domain and error. Corrections that reflect a generalizable pattern are
+abstracted into principles in Semantic Memory, organized according to Table 1. For future problems,
+the pipeline retrieves the relevant content and inserts it into the model context, with the aim of preventing
+the error from recurring or reducing the work required to correct it. Memory guides generation but does
+not certify the solution, which must still pass the preceding gates.
+3.3
+Handoff points and rules
+The distinctive feature of the framework is that the transfer of control between machine and expert is
+governed by explicit rules rather than improvisation. At each stage, the prescribed automated action
+is attempted first. A handoff is triggered only if the condition remains unresolved or the precautionary
+review rule applies. After the intervention, control returns to the pipeline, which reruns the gates.
+The rules distinguish three handoff types that differ in activation time and effect on the metrics.
+Preventive handoffs occur in Stages 1 and 2 before execution and correct the text or formulation.
+Corrective handoffs are activated by the checks in Stages 3 and 4 and are directed to Stage 2 or Stage 3
+according to the diagnosed cause. Review handoffs are precautionary and may end with simple approval.
+They therefore contribute to human time and the handoff rate, but to correction cost only when they
+produce an actual modification. Table 3 reports the complete correspondence between detected condition,
+gate, and intervention.
+The rules pursue two design goals. The first is to intercept errors as early as possible: structural
+misunderstanding, entity hallucination, and reasoning about specific constraints together account for 94%
+of violations and justify the preventive gates in Stages 1 and 2. This does not mean that the expert must
+review every output: intervention occurs only when automatic clarification or regeneration does not pass
+the gate. The second goal is to reduce handoffs over time. As Semantic Memory accumulates principles,
+recurring errors can be prevented before they require a new intervention.
+3.4
+The five metrics
+Accuracy 𝐴is the proportion of problems whose solution is correct, namely feasible and no more than
+𝜀away from the certified optimum. Let 𝑧𝑝be the verified objective value for problem 𝑝and 𝑧∗
+𝑝the
+8
+
+
+--- Page 9 ---
+Table 3: Handoff rules: correspondence between detected condition, gate, and intervention.
+Detected condition
+Gate and stage
+Automated action and handoff rule
+Ambiguity, omission, or structural misunderstanding
+(64%)
+Stage 1: enrichment
+Automatic clarification or enrichment; preventive hand-
+off if ambiguity remains.
+Nonexistent entity or requirement without a counter-
+part (16%)
+Stage 2: modeling
+Guided regeneration of the inconsistent part; preventive
+handoff if the mapping remains incomplete.
+Missing specific constraint or untraceable coefficient
+(14%)
+Stage 2: modeling
+Targeted regeneration; preventive handoff if the incon-
+sistency is not resolved.
+Python, gurobipy, or solver error; near miss (2%)
+Stage 3: coding and
+self-repair
+Up to three self-repair cycles; corrective handoff to
+Stage 3 if the code remains unexecutable.
+INFEASIBLE, UNBOUNDED, or no-solution outcome
+Stage 3 →Stage 2
+Self-verification of the formulation; corrective handoff
+to Stage 2 if the cause is not resolved.
+Inconsistent reported value, but feasible and optimal
+decisions
+Stage 4: validation
+Recalculation and automatic correction of the value;
+no handoff.
+Infeasible decisions or verified gap > 𝜀
+Stage 4: validation
+Corrective handoff; return to Stage 2 or 3 according to
+the identified cause.
+Difficult problem validated after at least one self-repair
+Stage 4 →Stage 2
+Review handoff: approval or correction before accep-
+tance.
+Recurring pattern after a correction
+Stage 5: dual memory
+Error and correction are recorded; the principle is
+reused in subsequent problems.
+certified optimum. The relative gap is defined as
+𝑔𝑝=
+|𝑧𝑝−𝑧∗
+𝑝|
+|𝑧∗𝑝|
+,
+correct𝑝=
+{︄
+1
+if feasible and 𝑔𝑝≤𝜀,
+0
+otherwise,
+𝐴= 1
+𝑁
+𝑁
+∑︁
+𝑝=1
+correct𝑝,
+(1)
+with 𝜀= 0.1%, consistently with OR-LLM-Agent and ConstraintBench, so that the results are comparable
+with the literature. The gap is defined in absolute value and applies to both minimization and maximization
+problems.
+Human time 𝑇is the total active work time that the expert devotes to a problem, summed across
+stages and timed. Let 𝑇𝑝,𝑠be the time spent on problem 𝑝at stage 𝑠:
+𝑇𝑝=
+∑︁
+𝑠
+𝑇𝑝,𝑠,
+𝑇=
+𝑁
+∑︁
+𝑝=1
+𝑇𝑝.
+(2)
+This is the quantity that the study seeks to minimize at equal accuracy, and precisely what previous
+studies on complementarity had not measured.
+Efficiency 𝐸= 𝐴/𝑇combines the two quantities in a single index, accuracy per unit of human time,
+and is to be maximized. It is undefined when 𝑇= 0: configurations with zero human time are therefore
+reported separately through accuracy, machine time, and API cost, without assigning them an artificial
+efficiency value.
+The handoff rate 𝐻𝑠is, for each stage 𝑠, the proportion of problems in which that stage transfers
+control to the expert at least once:
+𝐻𝑠= 𝑛𝑠
+𝑁,
+(3)
+where 𝑛𝑠is the number of problems in which at least one handoff directs the intervention to stage 𝑠.
+Multiple interventions at the same stage on the same problem are counted only once. The total number
+of handoffs and the duration of each intervention are nevertheless recorded separately, because two
+configurations may involve the expert on the same number of problems but require different amounts of
+time. The results distinguish preventive, corrective, and review handoffs, because the same number of
+transfers may correspond either to actual corrections or to simple approvals.
+Correction cost 𝐶is the active work time needed to transform an incorrect output into a solution
+that passes validation. Reviews ending with simple approval contribute to human time and the handoff
+9
+
+
+--- Page 10 ---
+rate, but not to correction cost. The cost is observed at two levels: the instance cost, namely the time
+spent correcting the current problem; and the pattern-related cost, namely the time devoted to an error
+category divided by the number of subsequent problems on which memory reuses the same correction,
+avoiding or shortening a new intervention. If a learned principle is successfully applied to multiple
+problems, the average correction cost progressively decreases.
+3.5
+Research hypotheses
+Each metric corresponds to a testable hypothesis.
+H1. Accuracy.
+The hybrid pipeline recovers the accuracy lost by pure automation: Scenario C is significantly
+more accurate than the LLM alone and reaches at least the level of the expert alone. This is the
+expected complementarity in terms of correctness.
+H2. Human time.
+The pipeline reaches accuracy no lower than that of the expert alone while using a fraction of the
+expert’s time. This is the core of the study.
+H3. Efficiency.
+At equal accuracy, the pipeline is more efficient than the expert alone if it achieves a comparable
+result with less human time. Scenario B is not included in the ratio 𝐸= 𝐴/𝑇and is compared
+separately.
+H4. Handoff.
+Human intervention is concentrated in the stages responsible for most errors, and the handoff
+rate decreases as memory accumulates.
+H5. Correction cost.
+Correction cost decreases over time, not because the system sees more examples, but because
+specific corrections are abstracted into principles reusable on problems that share the same
+pattern.
+4
+Experimental protocol
+The design combines two levels of evidence. The first is a controlled benchmark of twenty integer and
+mixed-integer programming problems with complete descriptions, explicit data, and certified optima. It
+supports a quantitative comparison of seven configurations and, in a second phase, an ablation of the
+memory mechanism. The second is a real application case whose starting point is not a closed problem
+statement but an incomplete operational description. The distinction is substantial: in the benchmark
+problems, the difficulty lies in correctly translating a known specification; in the real case, it also lies in
+constructing that specification.
+4.1
+Evaluation corpus
+The corpus comprises twenty original deterministic problems, ten of medium and ten of high difficulty.
+All instances belong to integer linear programming and contain at least one binary or integer variable;
+purely continuous formulations are excluded. This choice focuses the experiment on problems in which
+decisions are indivisible, such as opening a facility, selecting a project, activating a supplier, or assigning
+a shift, and in which a logical error may radically alter the solution.
+The instances are organized into ten domain pairs: each medium problem M𝑗is matched with
+a high-difficulty problem H𝑗that retains the application context but introduces a richer structure,
+including more variables and constraints, couplings across periods or products, shared capacities, logical
+relationships, and resilience requirements. The comparison therefore does not confound difficulty
+10
+
+
+--- Page 11 ---
+with domain: within each area, it is possible to observe how performance changes as the density of
+relationships that must remain coherent increases (Table 4).
+Table 4: The ten domain pairs and the increase in complexity from the medium- to the high-difficulty block.
+#
+Domain
+Medium problem (M)
+Extension in the high-difficulty problem (H)
+01
+Facility location
+Binary opening and assignment
+Splittable flows, minimum loads, emissions, and geo-
+graphic constraints
+02
+Production
+One period, setups, and integer lots
+Four periods, inventories, balances, and shared setups
+03
+Workforce
+Assignment to six shifts
+Full week, skills, rest, and rolling windows
+04
+Transportation
+Fleet composition
+Fleet shared across routes and route-level activations
+05
+Portfolio
+Budget, dependencies, and incompatibilities
+Three budgets, risk, and synergies to linearize
+06
+Scheduling
+Assignment to parallel machines
+Sequencing, precedence, tardiness, and big-M disjunc-
+tions
+07
+Procurement
+One item, quality, and emissions
+Three components, multisourcing, risk, and shared
+capacity
+08
+Covering
+Set covering with double coverage
+Capacitated location, assignment, and backup
+09
+Inventory
+One product and fixed ordering costs
+Three products, six periods, setups, and continuous
+overtime
+10
+Networks
+One integer flow
+Two products and shared arc capacities
+Difficulty is not defined by solver time, which remains negligible at this scale, but by formulation
+difficulty. Medium problems have a median of 11 variables and 11.5 constraints, whereas high-difficulty
+problems have 42 variables and 54.5 constraints. The increase concerns mainly logical and intertemporal
+relationships, which Section 2 identifies as fragile for language models. Overall, the corpus contains 546
+variables and 654 constraints: seven purely binary problems, one with only general integer variables, ten
+combining binary and integer variables, and two MILPs with both discrete and continuous variables.
+4.2
+Problem statements, ground truth, and contamination control
+Each problem statement presents the context, data, and a uniform task: define the mathematical model,
+generate Python/Gurobi code, and report status, objective, and nonzero decisions. This reduces prompt
+variability across domains.
+The ground truth, kept separate from the problem statements, contains the model, domains, optimum,
+and at least one certified solution. HiGHS and Gurobi returned the same optimum for every problem,
+with zero maximum violation within the adopted precision.
+A response is correct if it is feasible for the original problem and reaches the optimum, even when
+its decision vector differs from the archived one. Many instances have alternative optima, so requiring
+equality with a single solution would classify equivalent decisions as errors. The validator therefore
+checks the constraints and recalculates the objective from the original coefficients rather than comparing
+vectors literally.
+No actor receives the ground truth: the optimum and validator remain separate. Prompts contain no
+solved examples, outputs are not passed between models, and each session starts without history, except
+for the retrieval prescribed by dual memory.
+4.3
+Language models and technology stack
+The three models cover different capacity and cost tiers (Table 5) to observe how the value of collaboration
+changes with the base model, not to construct a general ranking.
+Table 5: Language models included in the protocol.
+Tier
+Model
+Role in the design
+Frontier
+GPT-5.6 Sol
+High-capacity reference for reasoning and code
+Intermediate
+Claude Sonnet 5
+Trade-off among capability, speed, and cost
+Economy
+DeepSeek V4 Flash
+Low-cost model used to measure the value of HITL
+11
+
+
+--- Page 12 ---
+Requests are sent through APIs rather than chat interfaces, excluding web access, code execution, and
+prior histories. The script records every response, restricts routing to the official providers, and disables
+fallbacks, keeping model version and configuration verifiable.
+The models receive the same task, high reasoning, and a maximum of 24,000 tokens in Scenarios
+B and C. The ablation uses 64,000 tokens in both conditions because a preliminary test on the densest
+instances produced four consecutive truncations at 24,000 tokens and one first-attempt completion
+at 64,000. Internal comparisons therefore use equal limits, whereas the two experiments are not
+comparable on this dimension. For every execution, model, provider, timestamp, prompt, response,
+tokens, latency, and cost are retained. Code is executed separately with Python 3.11 and Gurobi 13.0.2
+(Gurobi Optimization, 2025), without certified solutions and with a 300-second limit that was never
+reached.
+4.4
+The seven configurations and experimental sequence
+The three scenarios share the problem statement and solver; what changes is who constructs and controls
+the formulation. The seven configurations comprise one human reference, three autonomous systems,
+and three hybrid systems.
+In Scenario A, the expert performs the entire process without LLM outputs. In Scenario B, each
+LLM autonomously generates the formulation and code without feedback, human intervention, or repair.
+In Scenario C, the LLM and solver operate within the pipeline; the expert intervenes only on handoff,
+and every correction updates the memory.
+Each hybrid configuration starts with an empty memory that is separate for each model. Actual
+corrections feed Episodic Memory and, when generalizable, Semantic Memory. Simple approvals count
+as time and handoffs but do not update memory.
+The sequence first observes the autonomous models, then constructs the human reference, and finally
+evaluates the pipeline. Although the B outputs are produced before A, they remain hidden from the
+expert. The handoff rules are then frozen. The hybrid configurations follow the same predetermined and
+balanced order, with an interval after A to reduce immediate recall.
+In B, each problem-model pair has three independent replications: the first run is the primary
+comparison, while the others measure variability. A and C have a single execution to avoid confounding
+the system with human memory. The design comprises 180 autonomous executions, 20 expert-only
+solutions, and 60 hybrid executions.
+4.5
+Metric measurement
+Accuracy is not equivalent to successful code execution. For each output, the protocol separately records
+the pass rate, equal to one when the program terminates and the solver returns an interpretable status, and
+solution correctness. A solution is correct only if it satisfies domains and constraints within numerical
+tolerance and if the recalculated objective value lies within 𝜀= 0.1% of the certified optimum. To
+account for rounding, a constraint is considered satisfied when any violation is no greater than 𝜏= 10−6,
+while an integer variable is accepted when its distance from the nearest integer is no greater than
+𝜏𝐼= 10−5.
+Human time measures only the expert’s active time. In Scenario A it includes reading, formulation,
+coding, correction, and verification. In Scenario C it starts when the system performs a handoff and stops
+when the expert returns control to the pipeline. Provider waiting time, solver execution, file loading, and
+nonoperational breaks are excluded. For each intervention, the protocol records problem, model, stage,
+handoff type, action performed (correction or approval), detected error, and duration.
+4.6
+Design of the dual-memory ablation
+Hypothesis H5 does not merely require the pipeline to remember a previously seen case: it requires a
+specific correction to be abstracted into a reusable principle and to reduce human cost on new problems
+12
+
+
+--- Page 13 ---
+that share the same pattern. Because memory is progressively updated in Scenario C alongside all other
+mechanisms, the trend observed across the twenty problems cannot causally attribute any improvement
+to memory. A comparison in which memory is the only difference between conditions is therefore
+necessary.
+The design introduces a second phase with five additional problems created after the error analysis.
+Each reproduces a pattern observed in the benchmark in a context with different data and relationships.
+The problems are addressed under two paired conditions: in 𝐶mem, the pipeline can retrieve accumulated
+corrections; in 𝐶0, it operates with an empty memory. Model, prompt, solver, execution limits, handoff
+rules, and validation criterion remain unchanged, so that access to memory is the only systematic
+difference. The order of conditions is counterbalanced and recorded.
+Evidence in favor of H5 requires joint signals. At equal accuracy, 𝐶mem must reduce correction
+cost, human time, or handoff rate relative to 𝐶0. In addition, every avoided error must be traceable to a
+principle that was actually retrieved from memory. Given the small sample, a reduction is not treated as
+proof by itself: for each improvement, the system must demonstrably have reused a correction learned
+from a previous problem, distinguishing the memory effect from differences in difficulty or problem
+order.
+4.7
+Reproducibility
+Reproducibility is supported by retaining the problem statements, certified solutions, verification scripts,
+and complete experiment log. For every execution, the archive records the problem, scenario, model,
+prompt, original response, generated code, solver result, validation outcome, handoffs, and associated
+times. Every result reported in Sections 5 and 6 can therefore be traced to the specific execution that
+generated it.
+This material is publicly available at https://github.com/silviaalonzo/pipeline-hitl-ricerca-operativa:
+problems, certified solutions, experiment code, and complete execution traces. Repeating the calls does
+not necessarily return the same responses because they depend on the version served by the provider.
+Certification of the optima and validation of the solutions, which depend only on the solver, remain fully
+repeatable.
+5
+Controlled benchmark results
+The analysis follows the logical order of the protocol. It begins with Scenario B because the autonomous
+baseline shows which capabilities are already available without human intervention and where automation
+stops. It then constructs the expert-only reference, freezes the handoff rules on the basis of both results,
+and finally evaluates Scenario C.
+5.1
+Integrity of the collected data
+Scenario B comprises 180 independent requests: twenty problems for three LLMs and three replications,
+executed by alternating models and difficulty. Each response is autonomous and contains no self-repair:
+the model receives neither the solution, execution results, nor validation. Metadata and raw text were
+archived; two temporary transport errors required an unchanged repetition of the call.
+Because models use different names for the same decision, a deterministic alias normalization,
+specific to each problem statement and uniform across replications, modifies only variable names without
+altering values, code, or decisions.
+Recertification starts from the raw files: for the 133 executable outputs, it reconstructs the decisions,
+verifies feasibility, and recalculates the objective. Three outputs initially rejected were found to be
+equivalent and correct under Section 4; no operational value was modified.
+13
+
+
+--- Page 14 ---
+5.2
+Scenario B: performance of autonomous models
+Table 6 separates technical execution from correctness. The primary indicator is first-run accuracy;
+accuracy across all 60 executions instead describes model stability and does not replace the primary
+comparison.
+Table 6: Executability and accuracy of the three models in Scenario B.
+Model
+Pass rate
+Primary accuracy
+Accuracy
+Accuracy if
+(60 runs)
+run 1 (95% CI)
+(60 runs)
+executable
+GPT-5.6 Sol
+60/60 (100.0%)
+20/20 (100.0%) [83.9; 100.0]
+60/60 (100.0%)
+100.0%
+Claude Sonnet 5
+55/60 (91.7%)
+18/20 (90.0%) [69.9; 97.2]
+55/60 (91.7%)
+100.0%
+DeepSeek V4 Flash
+18/60 (30.0%)
+6/20 (30.0%) [14.5; 51.9]
+18/60 (30.0%)
+100.0%
+Brackets report the 95% confidence interval for the proportion (Wilson method).
+In the primary run, GPT solves 20 problems, Claude 18, and DeepSeek 6. Across the sixty trials per
+model, the numbers of successes are 60, 55, and 18, respectively. Every executable output matches the
+certified optimum: the 47 failures are truncations or execution errors, not silently incorrect solutions.
+Pass rate and accuracy therefore coincide in the sample, although they remain conceptually distinct. The
+result, limited to complete synthetic problem statements of modest scale, shows the observed maximum
+for the frontier model and substantial room for improvement for the other two.
+Effect of difficulty.
+Difficulty does not affect the three tiers in the same way (Table 7). GPT-5.6 Sol
+maintains 100% in both blocks. Claude Sonnet 5 solves all medium trials but falls to 83.3% in the
+high-difficulty block. DeepSeek V4 Flash falls from 56.7% to 3.3%: only one of thirty difficult runs
+produces a complete and correct output.
+DeepSeek does not produce an incorrect formulation, but often does not complete it: in 42 of 60
+trials it exhausts the 24,000-token limit, 40 times before producing code. In the adopted configuration,
+DeepSeek is therefore not reliable as an end-to-end system; this outcome must nevertheless be interpreted
+in light of the applied token limit.
+Table 7: Accuracy by difficulty level (60 executions per model).
+Model
+Medium difficulty (30 runs)
+High difficulty (30 runs)
+Change
+GPT-5.6 Sol
+30/30 (100.0%)
+30/30 (100.0%)
+0.0 pp
+Claude Sonnet 5
+30/30 (100.0%)
+25/30 (83.3%)
+−16.7 pp
+DeepSeek V4 Flash
+17/30 (56.7%)
+1/30 (3.3%)
+−53.3 pp
+Stability across replications.
+The aggregate percentages across the three replications are nearly
+identical (Table 8): GPT achieves 20 successes in each, Claude varies between 18 and 19, and DeepSeek
+remains at 6 in all three. Replication does not alter the ranking and does not suggest that the result
+depends on a single favorable draw.
+Table 8: Accuracy by replication and problem-level stability.
+Model
+Run 1
+Run 2
+Run 3
+Solved at least
+Solved in
+once out of 3
+all runs
+GPT-5.6 Sol
+20/20
+20/20
+20/20
+20/20 (100%)
+20/20
+Claude Sonnet 5
+18/20
+19/20
+18/20
+19/20 (95%)
+18/20
+DeepSeek V4 Flash
+6/20
+6/20
+6/20
+8/20 (40%)
+5/20
+14
+
+
+--- Page 15 ---
+At the problem level, GPT is always correct on twenty instances, Claude on eighteen, and DeepSeek
+on five. DeepSeek is variable on three and always fails on twelve. Failures are therefore concentrated in
+specific families. Three-attempt coverage, equal to 20, 19, and 8 problems, remains descriptive: selecting
+the best attempt after the fact would favor B over A and C.
+Machine time, tokens, and API cost.
+GPT is the most expensive but always correct. Claude costs on
+average 29% of GPT and has the lowest median latency. DeepSeek is the least expensive but also the
+slowest and least operational, with an average of 23,237 tokens and 70% of trials ending before code is
+produced (Table 9).
+Table 9: Inference resources and cost of the autonomous baseline (60 executions per model).
+Model
+Median latency
+Mean
+Mean cost
+Total
+Cost per
+[IQR], s
+tokens
+per run, $
+cost, $
+correct, $
+GPT-5.6 Sol
+139.3 [91.4; 180.4]
+8,435
+0.2350
+14.101
+0.2350
+Claude Sonnet 5
+40.8 [31.7; 79.2]
+7,752
+0.0686
+4.115
+0.0748
+DeepSeek V4 Flash
+221.1 [193.3; 245.2]
+23,237
+0.00631
+0.379
+0.0210
+The three profiles create different expectations. With GPT, controls must preserve 100% without
+unnecessary handoffs. With Claude, selective intervention can close a small number of errors. With
+DeepSeek, low API cost may be transferred into human work. Collaboration must therefore justify expert
+time through a measurable improvement.
+5.3
+Scenario A: the expert-only reference
+Scenario A measures the expert without assistance: the B outputs and certified optima remain inaccessible
+during the trial. For each instance, reading, formulation, coding, and verification are performed and
+timed separately; ground truth is used only afterward.
+H04 and H07 show two opposite errors. In the former, an omitted coefficient makes the model
+infeasible and is corrected in five minutes. In the latter, an incomplete formulation produces working code
+and an apparently optimal solution. All models terminate with OPTIMAL status, but validation lowers
+accuracy to 19/20 (95%): even for the expert, executability and correctness do not coincide (Table 10).
+Table 10: Scenario A results by difficulty level.
+Group
+Problems
+Pass rate
+Correct
+Accuracy
+Human time
+Mean time
+Medium
+10
+10/10
+10/10
+100.0%
+540 min
+54 min
+High
+10
+10/10
+9/10
+90.0%
+860 min
+86 min
+Total
+20
+20/20
+19/20
+95.0%
+1,400 min
+70 min
+Nature of the only error.
+H07 requires each of three components to be purchased from at least two
+suppliers, with a minimum lot of ten units per selected supplier. The model instead allows a supplier to
+be counted without purchasing any units, so two components are actually served by a single source. The
+solver returns OPTIMAL with a cost of 2,090, below the correct optimum of 2,160, because it faithfully
+optimizes a model that represents the requirement incompletely. Only comparison between the decisions
+and the problem statement reveals the error.
+Human time and efficiency.
+The twenty problems require 1,400 minutes, or 70 per instance: 𝐸𝐴=
+0.000679, equal to 0.814 correct solutions per hour. The mean rises from 54 minutes for medium
+15
+
+
+--- Page 16 ---
+M01
+M02
+M03
+M04
+M05
+M06
+M07
+M08
+M09
+M10
+H01
+H02
+H03
+H04
+H05
+H06
+H07
+H08
+H09
+H10
+0
+20
+40
+60
+80
+100
+120
+Medium difficulty
+(mean 54 min, dashed line)
+High difficulty
+(mean 86 min, dash-dot line)
+H07: only incorrect outcome
+45
+55
+60
+45
+45
+60
+55
+50
+65
+60
+70
+80
+75
+80
+65
+95
+95
+105
+85
+110
+Problem
+Human time (min)
+Figure 2: Human time spent by the expert on the twenty problems in Scenario A; dashed lines indicate the group
+mean.
+problems to 86 for high-difficulty problems. H07, at 110 minutes, is the most expensive and the only
+incorrect case (Figure 2).
+Formulation and coding account for 815 minutes (58.2%): the main cost is translation into an
+executable model, not optimization, which requires only 0.1406 seconds overall. Final verification, 265
+minutes, checked consistency among code, written model, and solver outcome, but not systematically
+between decisions and the problem statement. H07 shows the structural limitation of reviewing one’s own
+interpretation. Stage 4 separates the two roles and checks requirements and feasibility. In the benchmark
+it also has access to the certified optimum, which is absent in Scenario A. The conditions are therefore
+not comparable on the gap, but they are comparable on requirement verification.
+5.4
+Error diagnosis and freezing of the rules
+Errors from A and B are diagnosed before Scenario C and translated into common rules, which are then
+frozen for all hybrid configurations.
+Of the 47 failures in B, 43 (91.5%) do not produce complete code and four (8.5%) stop during
+execution. All 133 outputs that reach the solver pass validation (Table 11).
+Table 11: Nature of the 47 failures observed in the 180 Scenario B executions.
+Model
+Truncated output
+Execution
+Executable but
+Total
+or no code
+error
+incorrect
+GPT-5.6 Sol
+0
+0
+0
+0
+Claude Sonnet 5
+1
+4
+0
+5
+DeepSeek V4 Flash
+42
+0
+0
+42
+Total
+43 (91.5%)
+4 (8.5%)
+0
+47
+The 43 incomplete outputs, 42 from DeepSeek and one from Claude, reach the limit before code.
+The four execution errors are instead localizable; recurrence on H10 across all three replications indicates
+a coding pattern suitable for self-repair. Scenario A adds H04, a visible Stage 3 error, and H07, a Stage 2
+error that can be detected by comparing the solution with the requirements. Validation therefore remains
+necessary even though all 133 executable autonomous outputs are correct.
+Stage 1 produces no errors because the problem statements are complete. The 43 truncations
+instead precede the solution and add an operational class relevant to economy models to the taxonomy:
+interrupted generation. To avoid a full review of every output, C applies identical and frozen gates
+(Table 12): the expert intervenes only if correction does not converge, validation fails, or precautionary
+16
+
+
+--- Page 17 ---
+review is triggered.
+Table 12: Gates and handoff rules applied in Scenario C, frozen before the hybrid trials and identical for the three
+models.
+Detected condition
+Automated action
+Handoff
+Missing data, ambiguous entities, or contra-
+dictory requirements
+Automatic enrichment of the description and
+new check
+Preventive at Stage 1 if ambiguity remains
+Incomplete formulation, undefined symbols,
+or requirement without a corresponding con-
+straint
+Guided regeneration of only the inconsistent
+part
+Preventive at Stage 2 if the check continues
+to fail
+Truncated response or no extractable code
+New concise request limited to code; maxi-
+mum three cycles
+Corrective at Stage 3 after the third failure
+Python, gurobipy, or solver error
+Traceback and code returned to the model;
+maximum three cycles
+Corrective at Stage 3 if the code remains
+unexecutable
+INFEASIBLE, UNBOUNDED, or no-solution
+model
+Self-verification of the formulation and new
+code generation
+Corrective at Stage 2 if the outcome is not
+resolved
+Infeasible solution or gap above 0.1%
+Objective recalculation and localization of
+violated requirements
+Corrective, activated at Stage 4; intervention
+at Stage 2 or 3 according to the cause
+Feasible solution with gap ≤0.1%, obtained
+on the first attempt
+Acceptance of the solution and recording of
+the outcome
+None
+Difficult problem with a valid solution ob-
+tained after at least one self-repair
+Human assurance review before final accep-
+tance
+Review at Stage 2: approval or correction
+Unlike B replications, self-repair cycles use the preceding error and involve the expert only after the
+third failure. Stage 4 diagnoses without correcting: it returns formulation errors to Stage 2 and coding
+errors to Stage 3.
+Corrections then feed Episodic and Semantic Memory, initially empty and separate for each LLM.
+Thresholds and cycles are identical, enabling measurement of the total cost of repairs, handoffs, and
+human time for each model.
+5.5
+Scenario C: the hybrid pipeline
+All sixty hybrid trials reach a feasible and optimal solution, 20/20 for each model, but through different
+paths: GPT requires no repairs, Claude activates five repairs and three handoffs, and DeepSeek activates
+twenty-three repairs and eight handoffs (Table 13).
+Table 13: Final results of the three hybrid configurations.
+Model
+Correct
+Repairs
+Handoffs (rate)
+Human time
+Mean corr. cost
+GPT-5.6 Sol
+20/20 (100%)
+0
+0 (0%)
+0 min
+n.a.
+Claude Sonnet 5
+20/20 (100%)
+5
+3 (15%)
+50 min
+16.7 min
+DeepSeek V4 Flash
+20/20 (100%)
+23
+8 (40%)
+120 min
+17.0 min
+The expert intervenes in eleven trials (18.3%). Claude requires three corrections and 50 minutes.
+DeepSeek requires five corrections (85 minutes) and three approvals without changes (35 minutes). Mean
+correction cost excludes the latter reviews.
+The eight transfers to Stage 2 are reviews following self-repair, five with correction and three with
+approval. The three Stage 3 transfers are corrective. No preventive handoffs emerge because the problem
+statements are complete. Ten of the eleven interventions concern difficult problems: the rate rises from
+3.3% to 33.3%.
+The distribution follows the baseline (Figure 3): GPT activates no interventions, two of Claude’s
+three handoffs correspond to its primary errors, and all eight DeepSeek handoffs correspond to previous
+failures. The gates therefore concentrate control on the most fragile instances.
+17
+
+
+--- Page 18 ---
+Table 14: Distribution of handoffs by stage and intervention type.
+Model
+Stage 2
+Stage 3
+Corrections
+Approvals
+Corr. time
+Review time
+GPT-5.6 Sol
+0
+0
+0
+0
+0 min
+0 min
+Claude Sonnet 5
+3 (15%)
+0
+3
+0
+50 min
+0 min
+DeepSeek V4 Flash
+5 (25%)
+3 (15%)
+5
+3
+85 min
+35 min
+Total
+8 (13.3%)
+3 (5.0%)
+8
+3
+135 min
+35 min
+GPT maintains 100% with zero human time. Claude recovers two problems in 50 minutes, and
+DeepSeek recovers fourteen in 120 minutes. Both the benefit and the human cost therefore rise as initial
+reliability decreases. With DeepSeek, five repairs avoid a handoff and three require only approval. API
+costs and human time remain separate because no hourly rate is defined.
+GPT-5.6 Sol
+Claude Sonnet 5
+DeepSeek V4 Flash
+0
+20
+40
+60
+80
+100
+100
+90
+30
+100
+100
+100
+Accuracy (%)
+Scenario B
+Scenario C
+GPT-5.6 Sol
+Claude Sonnet 5
+DeepSeek V4 Flash
+0
+20
+40
+60
+80
+100
+120
+0
+50
+120
+Human time in Scenario C (min)
+Figure 3: Accuracy in Scenarios B and C and human time required by the three hybrid configurations.
+Evolution of dual memory.
+GPT accumulates no content. Claude records three episodes and principles
+and retrieves them on three problems. DeepSeek records five and consults memory on fourteen problems,
+for eighteen retrievals (Table 15). The mechanism is therefore actually used.
+Table 15: Memory growth and retrieval across the sequence of twenty problems.
+Model
+Epis./sem. entries
+Problems with
+Handoffs
+Handoffs
+Human time
+retrieval
+1–10
+11–20
+1–10 / 11–20
+GPT-5.6 Sol
+0 / 0
+0
+0
+0
+0 / 0 min
+Claude Sonnet 5
+3 / 3
+3
+0
+3
+0 / 50 min
+DeepSeek V4 Flash
+5 / 5
+14
+3
+5
+50 / 70 min
+The sequence does not isolate the memory effect (Figure 4): the problems are different, and handoffs
+do not decrease in the second half. H5 therefore remains open and is tested in Section 6.
+5.6
+Overall comparison and assessment of H1–H4
+Table 16 brings together the seven configurations. For B it considers the primary run, and for C it also
+includes repairs. Efficiency is undefined when human time is zero.
+C reaches 100% with all models and also corrects H07. Claude and DeepSeek reduce A’s 1,400
+minutes to 50 and 120, respectively, while GPT requires no intervention. The gates therefore remain
+inactive when unnecessary and recover the errors of less reliable models. Efficiency rises from 0.814
+correct solutions per hour for A to 24.0 for Claude and 10.0 for DeepSeek, increases of 29.5 and 12.3
+times. For GPT, the ratio is undefined because 𝑇= 0.
+18
+
+
+--- Page 19 ---
+0
+1
+2
+3
+4
+5
+Principles in
+Semantic Memory
+Claude Sonnet 5
+DeepSeek V4 Flash
+Handoff - Claude Sonnet 5
+Handoff - DeepSeek V4 Flash
+M10
+H03
+M07
+H02
+M01
+H05
+M09
+H08
+M02
+H06
+M05
+H07
+M04
+H09
+M06
+H01
+M03
+H04
+M08
+H10
+0
+20
+40
+60
+80
+100
+120
+Problem (sequence order)
+Cumulative human
+time (min)
+Figure 4: Growth of Semantic Memory and cumulative human time across the sequence of twenty problems;
+points indicate handoffs.
+Table 16: Comparison of the seven experimental configurations.
+Configuration
+Correct
+Accuracy
+Human time
+𝑇red. vs A
+Correct/hour
+API cost
+A: expert only
+19/20
+95%
+1,400 min
+n.a.
+0.814
+n.a.
+B: GPT
+20/20
+100%
+0 min
+n.a.
+n.a.
+$ 4.541
+B: Claude
+18/20
+90%
+0 min
+n.a.
+n.a.
+$ 1.089
+B: DeepSeek
+6/20
+30%
+0 min
+n.a.
+n.a.
+$ 0.127
+C: GPT
+20/20
+100%
+0 min
+100.0%
+n.a.
+$ 1.657
+C: Claude
+20/20
+100%
+50 min
+96.4%
+24.0
+$ 1.038
+C: DeepSeek
+20/20
+100%
+120 min
+91.4%
+10.0
+$ 0.635
+Table 17: Assessment of hypotheses H1–H4 on the controlled corpus.
+Hypothesis
+Outcome
+Observed evidence
+H1. Accuracy
+Model-dependent support
+C maintains GPT at 100%, raises Claude from 90% to 100%,
+and DeepSeek from 30% to 100%.
+H2. Human time
+Supported
+At equal or higher accuracy, C reduces 𝑇by 96.4% with
+Claude and 91.4% with DeepSeek; GPT requires no handoff.
+H3. Efficiency
+Supported for configurations
+with 𝑇> 0
+Efficiency increases 29.5 times with Claude and 12.3 times
+with DeepSeek; for GPT, 𝐴/𝑇is undefined.
+H4. Handoff
+Partially supported
+Eight of eleven handoffs (72.7%) fall in Stages 1–2, all in
+Stage 2; no temporal decrease in interventions emerges across
+the twenty problems.
+19
+
+
+--- Page 20 ---
+H1 depends on the model: the margin is large for DeepSeek, small for Claude, and zero for GPT,
+which is already at 100%. H2 is supported by all configurations, and H3 by those with 𝑇> 0. H4 is
+supported in its spatial component: 72.7% of handoffs fall in Stages 1–2, entirely in Stage 2 within this
+corpus. The temporal component and H5 require the ablation.
+Selection of the final configuration.
+All hybrid configurations reach 100%. Because the primary
+criterion is minimizing human time, GPT-5.6 Sol is selected for the real case in Section 7.
+6
+Dual-memory ablation and assessment of H5
+In Scenario C, dual memory operates together with all other pipeline components, so the results in
+Section 5 do not isolate its specific contribution. Moreover, the fact that handoffs do not progressively
+decrease is not sufficient to conclude that memory is ineffective: the twenty problems differ in domain
+and structure, and a stored correction can provide an advantage only when the same error type recurs.
+Establishing whether correction reuse truly reduces human work therefore requires a comparison in
+which the presence of memory is the only difference between the observed conditions.
+The ablation uses the memory built by the DeepSeek V4 Flash configuration. This choice serves an
+experimental purpose and does not alter the selection of GPT-5.6 Sol for the real case. DeepSeek is the
+only model that produced five actual corrections and five distinct semantic principles across the twenty
+problems, making it possible to associate each principle with a new problem and test transfer beyond the
+originating instance.
+6.1
+From observed patterns to five new problems
+The five additional problems were constructed after Scenario C was completed. Each reproduces a single
+structural core that emerged from a correction, but changes the application context, data, and ancillary
+relationships. The model therefore cannot merely repeat the previous solution, but must recognize the
+general rule and apply it to a different formulation (Table 18). The five original corrections required 85
+minutes of human work: two emerged in Stage 2 during formulation review and three in Stage 3 after
+automatic cycles had failed to produce complete code.
+Table 18: From Scenario C corrections to the patterns used to test transfer.
+Origin
+Observed error or correction
+Stored principle
+New problem
+H03 · Stage 2
+20 min
+An individual requirement was represented as
+an aggregate limit.
+Impose a separate constraint for each subject
+when the requirement is individual.
+L01 · Routes and
+mixed fleet
+H02 · Stage 3
+20 min
+The output did not contain complete code; the
+correction reconstructed balances and setups.
+Make initial inventory, interperiod balances, and
+minimum–maximum links between production
+and setup explicit.
+L02 · Production
+and inventory
+H07 · Stage 2
+20 min
+The representation of available pairs and links
+between quantities and activations was inade-
+quate.
+Create variables only for allowed pairs and link
+quantity, use of the pair, and resource activation.
+L03 · Qualified
+plants
+H09 · Stage 3
+15 min
+The output did not contain complete code; the
+correction reconstructed balances, setups, and
+overtime.
+Link periods through balances; make overtime
+limited and costly; link lots to setups.
+L04 · Multi-product
+production
+M03 · Stage 3
+10 min
+The output did not contain complete code; the
+correction represented unavailability and cover-
+age.
+Explicitly exclude prohibited pairs and impose
+separate coverage for each activity.
+L05 · Inspectors
+and audits
+All new instances are high difficulty (Table 19) and require formulation of the mathematical model,
+generation of Python/Gurobi code, and reporting of nonzero decisions. The problem statements given
+to the model contain only text and data. The originating problem, associated principle, and certified
+solution remain separate and are not included in the prompt.
+20
+
+
+--- Page 21 ---
+Table 19: Characteristics of the five additional instances.
+ID
+Context and class
+Size
+Tested pattern
+L01
+Urban distribution with a mixed
+fleet, binary IP
+136 var. · 43 constr.
+optimum 394
+Individual long-route limits for each electric
+vehicle
+L02
+Multi-period production and
+inventory, integer MILP
+72 var. · 94 constr.
+optimum 8,134.8
+Initial inventory, intertemporal balances, and
+production–setup link
+L03
+Sourcing from qualified
+suppliers, integer MILP
+74 var. · 134 constr.
+optimum 2,770
+Allowed pairs and links among quantity, use,
+and activation
+L04
+Multi-product production with
+overtime, integer MILP
+102 var. · 126 constr.
+optimum 9,077.6
+Balances by product and period, setups, and
+overtime capacity
+L05
+Assignment of inspectors to
+audits, binary IP
+190 var. · 83 constr.
+optimum 371
+Prohibited combinations and exact coverage
+of each audit
+For each instance, the reference optimum was computed and recertified with Gurobi. Before the
+experiments, each problem was also checked to ensure that it could genuinely test the associated principle.
+A deliberately incorrect version of the model was built by omitting the fundamental constraint, and the
+resulting solution either violated the problem statement or differed from the certified optimum. This
+preliminary check shows that the problem can in fact distinguish correct from incorrect application of the
+stored principle.
+6.2
+Conditions 𝐶mem and 𝐶0
+𝐶mem uses a frozen copy of DeepSeek’s memory: five episodes without the complete formulation or
+optimum, and five concise principles whose retrieved identifiers are recorded in the log. 𝐶0 instead
+declares that no previous corrections exist. Memories remain fixed: new interventions are recorded but
+not reused, thereby isolating the effect of previously accumulated knowledge.
+Two replications per problem and condition produce twenty observations. The condition order is
+alternated in the first replication and reversed in the second, and every execution uses a new session.
+Because the instances are difficult, a solution obtained after self-repair is returned to Stage 2 for review.
+The intervention counts as human time, but as correction cost only if it changes the formulation or code.
+Validation, attempts, handoffs, human time, and actual corrections are recorded. Tokens, latency,
+and API cost are secondary. The comparison is both aggregate and problem-specific.
+6.3
+Results
+Both conditions reach 100% accuracy, with ten correct solutions out of ten. Memory therefore does not
+change final result quality, but reduces the work needed to obtain it (Table 20).
+Table 20: Aggregate results for the two conditions (5 problems × 2 replications).
+Condition
+Accuracy
+Repairs
+Handoffs
+Human time
+Correction cost
+𝐶0
+10/10 (100%)
+4
+4
+70 min
+0 min
+𝐶mem
+10/10 (100%)
+1
+1
+20 min
+0 min
+Change
+0 pp
+−75%
+−75%
+−71.4%
+n.a.
+At equal accuracy, 𝐶mem reduces human time from 70 to 20 minutes (−71.4%) and both repairs and
+handoffs from four to one (−75%). API calls, cost, and latency also decrease, but remain secondary
+measures. The measured times concern reviews rather than corrections: in all five handoffs, automation
+21
+
+
+--- Page 22 ---
+had already produced a correct solution and the expert approved it unchanged. Correction cost is therefore
+zero in both conditions; what decreases is the human verification load.
+Effects on individual problems.
+The benefit is not uniform (Table 21). For L01 it appears in both
+replications and eliminates 30 minutes. For L02 and L05 it appears in one of two replications, saving 20
+minutes per problem. L03 remains neutral because neither condition requires intervention.
+Table 21: Ablation outcome by problem (two replications per condition). Time is expressed in minutes of active
+expert work.
+Handoffs
+Human time
+Difference
+Replications with benefit
+ID
+𝐶0
+𝐶mem
+𝐶0
+𝐶mem
+L01
+2
+0
+30
+0
+−30
+2 out of 2
+L02
+1
+0
+20
+0
+−20
+1 out of 2
+L03
+0
+0
+0
+0
+0
+no errors in either
+L04
+0
+1
+0
+20
++20
+technical truncation
+L05
+1
+0
+20
+0
+−20
+1 out of 2
+Total
+4
+1
+70
+20
+−50
+4 pairs out of 10
+For L04, by contrast, one 𝐶mem response is truncated before the code. The next attempt reaches
+the optimum but requires the prescribed 20-minute review. The intervention therefore results from
+truncation, not from an error introduced by memory.
+6.4
+Assessment of H5
+H5 receives partial support. At equal accuracy, memory reduces human time, repairs, and handoffs. The
+more restrictive formulation of the hypothesis concerning correction cost is not confirmed, because no
+execution required an actual human modification. Memory reduces the review load, not, as far as can be
+observed here, the time needed to correct an error. The benefit is also concentrated: it appears in four of
+ten pairs, while in five both conditions solve the problem on the first attempt and in the only unfavorable
+pair the intervention results from output truncation. Memory must therefore be evaluated over the entire
+sequence, not by expecting improvement on every call.
+The boundaries of the result are clear: five synthetic problems, two replications each, one LLM, one
+expert, and a frozen memory containing five principles. This isolates the reuse effect but says nothing
+about retrieval from much larger and more heterogeneous archives. Within these limits, two implications
+remain. An expert correction does not exhaust its value on the problem in which it originates, and stored
+principles guide the model without certifying the solution, as the L04 truncation shows. Independent
+validation and gates therefore remain essential even when memory is available.
+7
+Application to a real planning case
+The benchmark starts from complete problem statements. The application case instead starts from an oral
+description of a need in which hard requirements, preferences, uncertain data, and missing information
+have not yet been separated.1 The LLM must propose an initial architecture without inventing data, while
+making assumptions, gaps, and questions for the expert explicit.
+As Table 22 summarizes, the case is not part of the quantitative comparison. It tests pipeline
+transferability when the specification must be constructed jointly with the organization.
+1The case was proposed by an unnamed partner organization that did not transfer its data. The model is therefore parametric
+and contains no confidential information.
+22
+
+
+--- Page 23 ---
+Table 22: Methodological difference between benchmark problems and the real application case.
+Dimension
+Benchmark problems
+Real case
+Initial text
+Complete and controlled
+Operational, potentially incomplete or am-
+biguous
+LLM task
+Translate a known specification
+Make requirements explicit and propose a
+formulation
+Ground truth
+Certified optimum and known model
+Not available in advance
+Validation
+Feasibility and gap relative to the optimum
+Technical validation on a synthetic sample;
+no quantitative comparison possible
+Role in the study
+Quantitative comparison of the three scenar-
+ios
+Application-level assessment of the final
+pipeline
+7.1
+The problem
+The case concerns a group that acquires and coordinates small enterprises specializing in the installation,
+maintenance, and repair of technical systems, including electrical, plumbing, lifting, and automation
+systems. Planning in these organizations still depends largely on the tacit knowledge of owners and more
+experienced employees. Management systems make some information available, but the knowledge
+required to decide whom to send, when, and with which resources is not collected in a single structured
+system.
+The problem is to build and update the intervention calendar by choosing, for each job, the team, day,
+and starting time. The decision must simultaneously consider technician skills and availability, vehicles
+and equipment, access windows, distances and travel times, weather conditions, precedence relations,
+urgency, customer preferences, and organizational compatibility. The desired horizon is four weeks, but
+the plan must be updated frequently: appointments close to execution should be protected, while the
+more distant portion can be recalculated when requests, absences, weather, or traffic change.
+The pipeline first translates this need into distinct decision elements, separating what must be decided
+from what constrains the decision and what merely guides it (Table 23). In the controlled benchmark, this
+step had already been performed by the problem statement; here it is the most delicate part of the work.
+Table 23: Translation of the operational need into decision elements.
+Area
+Relevant information
+Role in the plan
+Interventions
+Type, duration, priority, due date, mandatory
+status, location
+Determine what to schedule and with what
+urgency
+Technicians and
+teams
+Skills, availability, company affiliation, com-
+patibility, and preferences
+Identify technically and organizationally
+suitable teams
+Resources and
+context
+Vehicles, equipment, access, weather, traffic,
+and travel times
+Exclude infeasible assignments and compare
+the remaining ones
+Plan continuity
+Previous calendar, frozen appointments, and
+manager reviews
+Update the plan without unnecessarily
+changing existing commitments
+The expected output is not a simple list of appointments. The system must collect and check the
+data, build the optimization model, have the solver solve it, and return a readable calendar, any excluded
+interventions, the main reasons, and the decisions requiring manager confirmation. In the absence of
+organizational data, the work develops this structure in parametric form and verifies its operation only on
+a synthetic sample.
+23
+
+
+--- Page 24 ---
+7.2
+The two compared modes
+The comparison concerns two ways of using the same model, GPT-5.6 Sol, selected in Section 5. They
+differ only in the construction process. Inputs were kept separate to prevent the corrections produced in
+Scenario C from contaminating Scenario B, and Scenario C starts again from the original inputs without
+using the autonomous report as a basis.
+In Scenario B, the model received only the meeting recording, the supplied transcript, an automatic
+control transcript, and the requirement to produce an agent capable of collecting relevant data and
+optimizing scheduling. The expert’s separate notes were not included, and no comment on formulation
+quality was provided. The model autonomously generated a report and a parametric Python/Gurobi
+prototype, accompanied by the data schema and a synthetic sample.
+In Scenario C, the same materials were supplemented by notes collected during the meeting and
+processed through the framework’s five stages. Stage 1 reconstructed an evidence matrix, distinguishing
+facts that emerged from the conversation from choices still requiring confirmation. Because the business
+language did not separate hard constraints, preferences, and forecast data, the gate activated a preventive
+handoff, the first observed in the entire study, and the expert clarified these categories before mathematical
+formulation.
+In Stage 2, the expert verified the model, corrected ambiguities, and separated the
+implementable core from possible future extensions.
+Stages 3 and 4 turned the formulation into a usable prototype and subjected it to independent
+validation. The validator reconstructs the calendar from raw decisions, checks the constraints, and
+recalculates the objective without accepting the value reported by the scheduler. Stage 5 records the
+introduced corrections and separately retains reusable principles only after confirmation.
+Human review produced four focused but substantial changes, all linked to requirements that the
+conversation left implicit.
+(a) Team-level preference. In the initial formulation, customer preference was assigned only to the
+technician with the highest score, making the composition of the rest of the team irrelevant. The
+review redefined it as the mean over the entire assigned team. This changes the objective function
+and would not emerge from any feasibility check.
+(b) Frozen appointments made mandatory. Commitments already communicated to the customer were
+strongly penalized but not binding. They were moved among the hard requirements because a plan
+that reschedules a confirmed appointment is operationally unusable regardless of its cost.
+(c) Persistence of human decisions. Approvals, rejections, changes, and revocations were made
+persistent across successive executions, so that a new run cannot silently erase or re-propose a
+still-valid managerial decision.
+(d) Explicit decision queue. A separate list was added for choices that the model cannot make
+autonomously, so that the manager knows not only what the system has decided but also what
+remains to be decided.
+The first two changes concern the mathematical formulation and correspond to typical Stage 2
+interventions. The last two instead concern how the model fits into the decision process and would have
+no counterpart in a controlled benchmark, where there is no manager who approves, rejects, or revokes.
+7.3
+Mathematical formulation
+The model is a candidate-based binary problem. For each intervention, it generates feasible combinations
+of team, day, and time, from which the solver makes simultaneous selections.
+Sets and feasible candidates.
+Let 𝐽be the interventions, 𝐾the teams, 𝐷the days, 𝑆the time slots, and
+𝑇, 𝑅, and 𝐺the technicians, resources, and skills, respectively. For each intervention 𝑗, a candidate is
+the tuple
+𝑐= (𝑘, 𝑑, 𝑠),
+𝑘∈𝐾, 𝑑∈𝐷, 𝑠∈𝑆,
+(4)
+24
+
+
+--- Page 25 ---
+and belongs to 𝐶𝑗only if it satisfies hard requirements: horizon and access windows, duration, team
+size and skills, availability of technicians and resources, intercompany policies, weather, reachability,
+frozen appointments, and managerial decisions. Let 𝐴= {( 𝑗, 𝑐) : 𝑗∈𝐽, 𝑐∈𝐶𝑗} denote the possible
+assignments, 𝐸the incompatible pairs, and 𝑃the precedences. This preprocessing reduces the model
+and leaves the solver with the global coordination of alternatives that compete for people or resources.
+Parameters.
+For each 𝑗, define priority 𝑝𝑗, mandatory status 𝑚𝑗, buffered duration 𝑞𝑗, release date
+𝑟𝑗, due date due𝑗, and latest date 𝑙𝑗. For each ( 𝑗, 𝑐), 𝐿𝑗𝑐measures lateness, 𝑉𝑗𝑐and 𝑊𝑗𝑐are proxies
+for travel and weather risk, 𝐹𝑗𝑐and 𝐻𝑗𝑐penalize preference and team incompatibility, 𝑋𝑗𝑐indicates
+an intercompany team, and 𝐵𝑗𝑐a change from the previous plan. Nonnegative weights 𝛼express
+the organization’s priorities. Let 𝑇𝑘(𝑐) be the technicians on the team and 𝑓𝑗𝑡∈[0, 1] the customer’s
+preference for technician 𝑡. The revision defines
+𝐹𝑗𝑐= 1 −
+∑︁
+𝑡∈𝑇𝑘(𝑐) 𝑓𝑗𝑡
+|𝑇𝑘(𝑐)|
+.
+(5)
+A team that is preferred on average therefore receives a lower cost. If preferences are not used, 𝐹𝑗𝑐= 0.
+Decision variables.
+𝑥𝑗𝑐∈{0, 1}
+∀𝑗∈𝐽, 𝑐∈𝐶𝑗,
+𝑢𝑗∈{0, 1}
+∀𝑗∈𝐽.
+(6)
+𝑥𝑗𝑐selects combination 𝑐for intervention 𝑗; 𝑢𝑗indicates that a deferrable intervention remains outside
+the calendar.
+Objective function.
+Define each candidate’s cost as
+𝜔𝑗𝑐= 𝛼𝐿𝐿𝑗𝑐+ 𝛼𝑉𝑉𝑗𝑐+ 𝛼𝑊𝑊𝑗𝑐+ 𝛼𝐹𝐹𝑗𝑐+ 𝛼𝐻𝐻𝑗𝑐+ 𝛼𝑋𝑋𝑗𝑐+ 𝛼𝐵𝐵𝑗𝑐,
+(7)
+and minimize
+min 𝑍=
+∑︁
+𝑗∈𝐽
+(︁𝛼𝑈+ 𝛼𝑃𝑝𝑗
+)︁𝑢𝑗+
+∑︁
+𝑗∈𝐽
+∑︁
+𝑐∈𝐶𝑗
+𝜔𝑗𝑐𝑥𝑗𝑐.
+(8)
+The first sum penalizes unassigned interventions, especially high-priority ones. The second compares
+candidates in terms of timeliness, travel, weather, compatibility, preferences, and stability.
+Hard
+requirements remain outside the objective and cannot be compensated.
+Constraints.
+Each intervention is scheduled once or declared unscheduled:
+∑︁
+𝑐∈𝐶𝑗
+𝑥𝑗𝑐+ 𝑢𝑗= 1
+∀𝑗∈𝐽.
+(9)
+For mandatory interventions 𝐽𝑀and frozen interventions 𝐽𝐹, the second option is prohibited:
+𝑢𝑗= 0
+∀𝑗∈𝐽𝑀∪𝐽𝐹.
+(10)
+For frozen appointments, the generator retains only the approved combination and removes rejected ones,
+making human decisions persistent.
+𝐸collects assignments that share technicians or resources and overlap, or that do not allow sufficient
+travel time:
+𝑥𝑗𝑐+ 𝑥𝑖𝑐′ ≤1
+∀(︁( 𝑗, 𝑐), (𝑖, 𝑐′))︁∈𝐸.
+(11)
+The constraint concerns specific alternatives, leaving other teams or times available. If 𝑖must precede 𝑗,
+the successor can be selected only together with the predecessor:
+𝑢𝑖≤𝑢𝑗
+∀(𝑖, 𝑗) ∈𝑃.
+(12)
+Pairs that violate the required temporal separation are added to 𝐸. If a mandatory intervention cannot be
+scheduled, the model does not relax the requirements but reports infeasibility.
+25
+
+
+--- Page 26 ---
+Calendar updating.
+The rolling horizon produces up to four weeks of plans, freezes the portion close
+to execution, and recalculates the later portion when requests, absences, urgency, weather, or traffic
+change. The penalty 𝐵𝑗𝑐limits marginally advantageous changes. The optimum applies to the data
+and weights of a single execution. 𝑉𝑗𝑐approximates the base-intervention-base trip, and the prototype
+does not solve a complete routing problem. Finally, the weights require calibration and approval by the
+organization.
+7.4
+What the case shows and does not show
+Because the organization did not transfer its data, both proposals remained parametric: no quantitative
+comparison between Scenario B and Scenario C was performed on this case, and any empirical
+superiority of the hybrid pipeline in a real context therefore remains unverified. What the case documents
+is the point of expert intervention: the four implicit requirements listed above emerged through the
+preventive handoff in Stage 1, the first observed in the study. When the specification is not given but must
+be constructed, human intervention moves upstream of formulation, where the controlled benchmark
+could not observe it.
+8
+Discussion
+8.1
+Answer to the research question
+On the examined corpus, Scenario C reaches 100% accuracy with all three models, outperforming the
+expert alone (95%) and two of the three autonomous baselines, while using at most 8.6% of the human
+time of the manual reference. The result does not identify one universally best configuration. It shows
+that the pipeline can remain automated when the checks are passed and involve the expert only when the
+intervention can change the outcome. With the less capable models, it recovers errors using 3.6% and
+8.6% of manual time. The advantage of hybrid intelligence therefore derives from the selective division
+of labor, not merely from the coexistence of person and technology (Dellermann et al., 2019).
+The 100% achieved by the frontier model shows that the expert need not always intervene. The
+silent error in H07 and the failures of the other models nevertheless show that a single source of
+judgment is insufficient. The pipeline adapts control to observed fragility (Raisch and Krakowski, 2021).
+A hybrid system should therefore be evaluated through human time and the proportion of solutions
+that pass independent validation, not only through the price of calls, consistently with Shneiderman’s
+Human-Centered AI perspective (2020).
+8.2
+Limitations
+The results must be interpreted within the boundaries of the experimental design, and six limitations
+should be stated explicitly.
+Corpus. The twenty problems are synthetic and designed to be verifiable, but are smaller and more
+explicit than many industrial applications. The absence of preventive handoffs in the benchmark follows
+precisely from the completeness of the problem statements, not from the absence of the corresponding
+rule, as the real case later showed.
+Single expert. Human time is measured for one person and may reflect that person’s experience,
+working pace, and progressive learning. The precautions adopted, namely time recorded separately by
+intervention and stage, an interval between Scenario A and Scenario C, and random order of the hybrid
+configurations, reduce the learning effect but cannot eliminate it.
+Construction of Scenario C. Handoff rules were defined after analyzing errors made on the same
+twenty problems subsequently used to evaluate the hybrid pipeline. The benchmark results therefore
+constitute an internal evaluation of the framework.
+Output ceiling. In Scenarios B and C, the protocol sets a 24,000-token output limit for every response,
+identical across the three models to make the results comparable. The constraint does not affect them
+26
+
+
+--- Page 27 ---
+equally: GPT-5.6 Sol never reaches it, Claude Sonnet 5 reaches it twice in sixty runs and only once fails
+to deliver code as a result, while DeepSeek V4 Flash reaches it forty-two times.
+For DeepSeek, the sets of failures and truncations coincide, because all forty-two failures are
+truncations and none is an incorrect formulation. The result therefore also measures the available budget
+rather than model capability alone. With a higher ceiling, some failures would not have occurred, at the
+price of greater cost per call.
+Model evolution. The observed values remain tied to the versions available during the experiment
+and do not constitute a permanent ranking. Exact identifiers, configurations, dates of every call, and
+original responses were retained precisely to make any future change interpretable.
+Ablation and application case. The ablation concerns five problems, two replications, one model,
+and a frozen snapshot of five principles. It shows that reusing relevant corrections can reduce review
+work, but does not evaluate retrieval quality when the archive contains many heterogeneous experiences.
+The application case, in turn, involved no quantitative comparison because the organization did not
+transfer its data. Pipeline transferability to a real context is therefore documented at the process level
+rather than the performance level.
+8.3
+Future work
+A first direction is to replicate the comparison on larger corpora, industrial-scale problems, multiple
+experts, and additional model families, measuring not only mean time but also variability among analysts,
+decision quality under incomplete information, and the economic cost of avoided errors. A prospective
+field study could compare, over a defined period, the plan produced by the pipeline with the ordinary
+process, filling the gap left by the application case presented here.
+A second direction concerns dual memory. Longer sequences would make it possible to observe
+whether the benefit persists as the number of principles grows, compare retrieval strategies, and introduce
+procedures for updating or retiring rules that are no longer valid. Memory should also preserve the
+provenance, scope, and approval of each principle, turning it into governed knowledge rather than a
+simple archive of instructions.
+A third direction concerns gate calibration. In this study, gates were fixed once and applied identically
+to all three models. Thresholds, the maximum number of self-repair cycles, and the scope of precautionary
+review are actually design parameters, and the results suggest that their optimal values depend on the
+model tier. With the frontier model, the three-cycle limit was never reached, whereas with the economy
+model twenty-three repairs avoided nine human interventions on fourteen errors. A dedicated study
+could estimate when another automated cycle ceases to be worthwhile relative to an immediate handoff,
+turning a fixed rule into an adaptive policy.
+A fourth direction is to extend the framework beyond integer and mixed-integer programming.
+Independent validation in Stage 4 rests on the ability to reconstruct feasibility and the objective value
+deterministically from raw decisions. Determining whether and how this property is preserved in
+stochastic, nonlinear, or multiobjective optimization, where feasibility may be probabilistic and the
+optimum nonunique, is necessary before transferring the pipeline to those problem classes.
+9
+Conclusions
+Morris (1967) described modeling as an art grounded in experience and the ability to recognize analogies
+among problems. The advent of LLMs does not make that diagnosis obsolete: it accelerates production
+of a first formulation but does not eliminate the need to understand what the model represents, verify
+what the solver solves, and assume responsibility for the decision. Expertise does not disappear; the
+point at which it is used changes.
+This study designed and evaluated a hybrid LLM–expert pipeline that treats human time as the
+primary variable, brought all three examined configurations to 100% accuracy using a fraction of the
+time required by manual modeling, and showed through ablation that reusing accumulated corrections
+27
+
+
+--- Page 28 ---
+further reduces the review load. The advantage therefore does not lie in always adding an expert to the
+process, but in building a process that knows when to call the expert, what to ask, and how to preserve
+the value of the intervention: the machine automates what can be verified, while the expert safeguards
+what requires understanding, responsibility, and judgment.
+References
+AhmadiTeshnizi, A., Gao, W., and Udell, M. (2024). OptiMUS: Scalable Optimization Modeling with (MI)LP
+Solvers and Large Language Models. Proceedings of the 41st International Conference on Machine Learning
+(ICML 2024), PMLR 235, 577–596. https://proceedings.mlr.press/v235/ahmaditeshnizi24a.html
+Baek, J., Fu, Y., Ma, W., and Peng, T. (2026). AI Agents for Inventory Control: Human–LLM–OR Complementarity.
+arXiv:2602.12631. https://arxiv.org/abs/2602.12631
+Bansal, G., Wu, T., Zhou, J., Fok, R., Nushi, B., Kamar, E., Ribeiro, M. T., and Weld, D. S. (2021). Does the
+Whole Exceed its Parts? The Effect of AI Explanations on Complementary Team Performance. Proceedings
+of the 2021 CHI Conference on Human Factors in Computing Systems (CHI ’21), art. 81, 1–16. https:
+//doi.org/10.1145/3411764.3445717
+Dellermann, D., Ebel, P., Söllner, M., and Leimeister, J. M. (2019). Hybrid Intelligence. Business & Information
+Systems Engineering, 61(5), 637–643. https://doi.org/10.1007/s12599-019-00595-2
+Duan, Y., Hu, Y., and Jiang, J. (2025). Ask, Clarify, Optimize: Human–LLM Agent Collaboration for Smarter
+Inventory Control. arXiv:2601.00121. https://arxiv.org/abs/2601.00121
+Gao, Z., Ge, A., Berenbeim, A. M., Bastian, N. D., and Sala, F. (2026). OR-LLM-Bench: A Pipeline for Scalable
+and Verifiable Text-to-Optimization Synthesis. 3rd Workshop on Navigating and Addressing Data Problems
+for Foundation Models (DATA-FM), ICLR 2026. https://openreview.net/forum?id=g3fH6lKMi1
+Gurobi Optimization, LLC (2025). Gurobi Optimizer Reference Manual, version 13.0. https://docs.gurobi.com/pr
+ojects/optimizer/en/13.0/
+Huang, C., Tang, Z., Hu, S., Jiang, R., Zheng, X., Ge, D., Wang, B., and Wang, Z. (2025). ORLM: A Customizable
+Framework in Training Large Models for Automated Optimization Modeling. Operations Research, 73(6),
+2986–3009. https://doi.org/10.1287/opre.2024.1233
+Lewis, P., Perez, E., Piktus, A., Petroni, F., Karpukhin, V., et al. (2020). Retrieval-Augmented Generation for
+Knowledge-Intensive NLP Tasks. Advances in Neural Information Processing Systems 33 (NeurIPS 2020),
+9459–9474. https://arxiv.org/abs/2005.11401
+Lyu, V., Sreenivasan, K., Moorjani, S., Polyzotis, A., Havens, S., Carbin, M., Bendersky, M., Zaharia, M., and
+Chen, X. (2026). MemAlign: Building Better LLM Judges From Human Feedback With Scalable Memory.
+Databricks Engineering Blog, February 3, 2026. https://www.databricks.com/blog/memalign-building-bette
+r-llm-judges-human-feedback-scalable-memory
+Madaan, A., Tandon, N., Gupta, P., Hallinan, S., Gao, L., et al. (2023). Self-Refine: Iterative Refinement
+with Self-Feedback.
+Advances in Neural Information Processing Systems 36 (NeurIPS 2023).
+https:
+//arxiv.org/abs/2303.17651
+Morris, W. T. (1967). On the Art of Modeling. Management Science, 13(12), B-707–B-717. https://doi.org/10.1
+287/mnsc.13.12.B707
+Mosqueira-Rey, E., Hernández-Pereira, E., Alonso-Ríos, D., Bobes-Bascarán, J., and Fernández-Leal, Á. (2023).
+Human-in-the-loop machine learning: a state of the art. Artificial Intelligence Review, 56(4), 3005–3054.
+https://doi.org/10.1007/s10462-022-10246-w
+Mostajabdaveh, M., Yu, T. T. L., Dash, S. C. B., Ramamonjison, R., Byusa, J. S., Carenini, G., Zhou, Z., and Zhang,
+Y. (2025). Evaluating LLM Reasoning in the Operations Research Domain with ORQA. Proceedings of the
+AAAI Conference on Artificial Intelligence, 39(23), 24902–24910. https://doi.org/10.1609/aaai.v39i23.34673
+Mozannar, H., and Sontag, D. (2020). Consistent Estimators for Learning to Defer to an Expert. Proceedings
+of the 37th International Conference on Machine Learning (ICML 2020), PMLR 119, 7076–7087. https:
+//proceedings.mlr.press/v119/mozannar20b.html
+Raisch, S., and Krakowski, S. (2021). Artificial Intelligence and Management: The Automation–Augmentation
+28
+
+
+--- Page 29 ---
+Paradox. Academy of Management Review, 46(1), 192–210. https://doi.org/10.5465/amr.2018.0072
+Ramamonjison, R., Li, H., Yu, T., He, S., Rengan, V., Banitalebi-Dehkordi, A., Zhou, Z., and Zhang, Y. (2022a).
+Augmenting Operations Research with Auto-Formulation of Optimization Models From Problem Descriptions.
+Proceedings of the 2022 Conference on Empirical Methods in Natural Language Processing: Industry Track,
+29–62. https://doi.org/10.18653/v1/2022.emnlp-industry.4
+Ramamonjison, R., Yu, T., Li, R., Li, H., Carenini, G., Ghaddar, B., He, S., Mostajabdaveh, M., Banitalebi-Dehkordi,
+A., Zhou, Z., and Zhang, Y. (2022b). NL4Opt Competition: Formulating Optimization Problems Based on
+Their Natural Language Descriptions. Proceedings of the NeurIPS 2022 Competitions Track, PMLR 220,
+189–203. https://proceedings.mlr.press/v220/ramamonjison23a.html
+Shinn, N., Cassano, F., Gopinath, A., Narasimhan, K., and Yao, S. (2023). Reflexion: Language Agents with
+Verbal Reinforcement Learning. Advances in Neural Information Processing Systems 36 (NeurIPS 2023).
+https://arxiv.org/abs/2303.11366
+Shneiderman, B. (2020). Human-Centered Artificial Intelligence: Reliable, Safe & Trustworthy. International
+Journal of Human–Computer Interaction, 36(6), 495–504. https://doi.org/10.1080/10447318.2020.1741118
+Tso, J., Schmittou, P., Huynh, Q., and Hutchins, J. (2026). ConstraintBench: Benchmarking LLM Constraint
+Reasoning on Direct Optimization. arXiv:2602.22465. https://arxiv.org/abs/2602.22465
+Wei, J., Wang, X., Schuurmans, D., Bosma, M., Ichter, B., et al. (2022). Chain-of-Thought Prompting Elicits
+Reasoning in Large Language Models. Advances in Neural Information Processing Systems 35 (NeurIPS
+2022), 24824–24837. https://arxiv.org/abs/2201.11903
+Xiao, Z., Zhang, D., Wu, Y., Xu, L., Wang, Y., Han, X., Fu, X., Zhong, T., Zeng, J., Song, M., and Chen, G. (2024).
+Chain-of-Experts: When LLMs Meet Complex Operations Research Problems. The Twelfth International
+Conference on Learning Representations (ICLR 2024). https://openreview.net/forum?id=HobyL1B9CZ
+Zhang, B., Luo, P., Yang, G., Soong, B.-H., and Yuen, C. (2025). OR-LLM-Agent: Automating Modeling and
+Solving of Operations Research Optimization Problems with Reasoning LLM. arXiv:2503.10009. https:
+//arxiv.org/abs/2503.10009
+Zheng, L., Chiang, W.-L., Sheng, Y., Zhuang, S., Wu, Z., et al. (2023). Judging LLM-as-a-Judge with MT-Bench
+and Chatbot Arena. Advances in Neural Information Processing Systems 36 (NeurIPS 2023), Datasets and
+Benchmarks Track. https://arxiv.org/abs/2306.05685
+29
