@@ -1,10 +1,37 @@
 # Living Review: OR for Generative AI
 
-**Last Updated:** 2026-12-09
+**Last Updated:** 2026-12-11
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-11 (3 papers)
+
+### [SALT: Fail-Fast Session Admission for Prefix-Cached LLM Serving under Overload](https://arxiv.org/abs/2612.11196)
+
+**2026-12-07** | Harbin Institute of Technology | M=7 P=8 I=7 *discuss*
+
+*Method:* Fail-fast session-level admission gateway with online life-table lifetime-average KV footprint estimation plus Gaussian equivalent-capacity window sizing | *LLM role:* none
+
+> SALT is a session-level admission gateway for prefix-cached LLM serving that rejects new sessions at first request under overload instead of parking them, and sizes the active session window using an online life table of lifetime-average KV footprint plus Gaussian margin. On 23 paired GPU runs, SALT never collapsed versus 22 collapses for default vLLM, with 6.7x higher goodput after overload and 2.5-3.4x more on-time sessions than parking; results are backed by 95% confidence intervals and simulator validation. The key insight is that fail-fast admission confines overload after-effects to admitted sessions and avoids gateway backlog, while budgeting sessions at lifetime-average footprints enables tuning-free windows. This matters for OR/queueing approaches to LLM serving capacity allocation, but not for LLM evolutionary search.
+
+### [Throughput optimal batching of tokens for LLM Inference](https://arxiv.org/abs/2612.08824)
+
+**2026-12-05** | Indian Institute of Science, University of Warwick, IBM Research | M=7 P=8 I=7 *discuss*
+
+*Method:* Linear program over nominal prefill-decode actions with affine composition-dependent iteration-time model; optimal LP solution yields stationary randomized (i.i.d. sampled) batch-composition policy composed with work-conserving FCFS token assignment | *LLM role:* none
+
+> Mohanty et al. formulate single-GPU LLM inference scheduling with chunked prefill as a linear program that chooses the prefill/decode batch composition to maximize the supportable Poisson arrival rate, using an affine composition-dependent execution-time model calibrated on vLLM. They prove throughput optimality under geometric token-length assumptions via a stationary randomized policy composed with work-conserving FCFS assignment, and report 28-50% increases in maximum sustainable arrival rate over vLLM's default decode-prioritized scheduler on A100 with Qwen3-8B and Granite-3.3-8B models. The key insight is that hybrid prefill/decode batches have higher marginal execution cost than pure batches, so work-conserving policies that fill the token budget can be suboptimal; the optimal batch split is workload-dependent and can be precomputed offline. This matters for LLM serving scheduling as a principled alternative to heuristic batching, though the fixed offline split, geometric distribution assumption, and omitted attention/KV-cache costs limit immediate production use.
+
+### [Joint KV Cache Scheduling and Resource Allocation for Collaborative LLM Inference in Wireless Edge Networks](https://arxiv.org/abs/2612.16402)
+
+**2026-12-10** | Zhejiang University, Singapore University of Technology and Design, Beijing Institute of Technology, Northwest A&F University | M=6 P=7 I=6 
+
+*Method:* QoS-aware greedy alternating optimization (QGAO): priority-sorted greedy client admission with convex subproblem resource allocation (bisection for computing rate, alternating power/bandwidth updates) | *LLM role:* none
+
+> Li et al. formulate joint KV-cache sharing and resource allocation in wireless edge networks as a QoS-aware mixed-integer problem, and propose a greedy alternating optimization algorithm (QGAO) that admits clients by estimated net utility and optimizes power, bandwidth, and computing rate via convex subproblems. On OpenBookQA with up to 20 clients, QGAO improves joint utility by up to 11.76% over heuristic baselines and matches exhaustive enumeration with up to 113x lower runtime, though no variance/significance tests are reported. The key transferable idea is the service-age fairness term: weighting clients by consecutive rounds without assistance converts long-term fairness into a per-round selection score, which could be adapted to scheduler design for LLM serving or resource allocation. Overall, this is useful but incremental for LLM inference resource allocation; it does not advance LLM evolutionary search or multi-agent optimization.
+
 
 #### 2026-12-09 (2 papers)
 

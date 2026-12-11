@@ -1,10 +1,21 @@
 # Living Review: Generative AI for OR
 
-**Last Updated:** 2026-12-04
+**Last Updated:** 2026-12-11
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-11 (1 papers)
+
+### [A Human in the Loop LLM Expert Pipeline for Formulating Operations Research Problems](https://arxiv.org/abs/2612.14832)
+
+**2026-12-09** | Sapienza University of Rome | M=5 P=7 I=6 
+
+*Method:* Five-stage human-in-the-loop pipeline (text enrichment, LLM modeling + review, Python/Gurobi code generation with self-repair, independent programmatic validator, dual episodic/semantic memory) with explicit handoff rules derived from error taxonomy | *LLM role:* heuristic_generator
+
+> Alonzo presents a five-stage LLM-expert pipeline for translating natural language operations research problems into IP/MILP models, with handoff rules derived from the ConstraintBench error taxonomy and dual episodic/semantic memory. On 20 synthetic problems across ten domains, the hybrid pipeline reaches 100% accuracy for three LLMs, reducing expert time from 1,400 minutes to at most 120 minutes; a paired ablation finds access to accumulated corrections cuts review time by 71.4%. The numbers are internally consistent but the evaluation is small, synthetic, and the handoff rules were tuned on the same problems used for evaluation. The key transferable idea is treating expert time as a measurable optimization variable and using stage-specific handoff rules plus independent programmatic validation to concentrate human effort where LLM formulation is fragile. This is relevant to automated OR formulation and evaluation but not to LLM evolutionary search.
+
 
 #### 2026-12-04 (1 papers)
 
