@@ -1,0 +1,3690 @@
+--- Page 1 ---
+PhysCoder: Monocular Video-to-Simulation via Agentic Algorithm Discovery
+David Fox1,∗
+Kevin Qinghong Lin2
+Raul Santos-Rodriguez3,4,1
+Mauro Comi1
+Philip Torr2
+Mengyue Yang1
+1University of Bristol
+2University of Oxford
+3University of Valencia
+4Valencian Foundation for Excellence in Research
+∗Corresponding author: david.k.fox@bristol.ac.uk
+Project page: https://davidfox-66.github.io/PhysCoder
+Low-level visual features Z
+masks
+depth
+meshes
+cameras
+PhysCoder
+a coding agent writes a reconstruction algorithm
+reconstruct.py
+Z = rescale.normalise(load_Z())
+statics, camera = surfaces.fit(Z)
+poses = pose.track(Z, b, ...)
+refined = vis_ref_glob.refine(Z, ...)
+shapes = collision.shape(Z, ...)
+fit = dynamics.fit(Z, shapes, ...)
++ # refit each group of balls apart
++ gs = dynamics.groups(Z, shapes, ...)
++ for s0 in (0.25, 0.2, 0.1, 0.06):
++
+parts = [dynamics.fit(..., start=fit,
++
+bodies=g, sigma0=s0) for g in gs]
++
+fit = dynamics.merge(gs, parts)
+submit(fit)
+t = 0.5 s
+t = 1 s
+t = 1.5 s
+t = 2 s
+video V
+PhysCoder’s simulation
+run
+IoU 0.82
+gap 5.3 px
+IoU 0.88
+gap 3.0 px
+IoU 0.90
+gap 2.6 px
+IoU 0.88
+gap 3.5 px
+Z
+render
+Σ
+compare with Z
+e = 0.85
+e, f
+Figure 1. PhysCoder converts a monocular video into a physics simulation by refining a reconstruction algorithm for that video. A
+coding agent edits the algorithm, runs it, and compares the simulation with the video’s low-level features (top: video; bottom: simulation;
+middle: per-frame comparison, summed into the score e). Here, the agent refits the dynamics of each group of interacting balls on its own
+before jointly refining them, in a coarse to fine approach.
+Abstract
+Converting real monocular videos into physically grounded
+simulations offers a scalable way to create realistic
+environments for physical AI. The task is challenging,
+requiring the estimation of interdependent geometry, object
+poses, camera parameters and latent physical properties
+across scenes with diverse objects, occlusions and camera
+motion. Hand-designed pipelines are numerically precise
+but fail to generalise across scenes, whereas agentic
+approaches can flexibly adapt to individual videos but
+struggle to set numerical scene values directly, limiting
+their precision. We propose PhysCoder, a learnable agent
+that casts video-to-simulation as the iterative refinement
+of a reconstruction algorithm by an off-the-shelf coding
+agent. PhysCoder features two key innovations: (i) Search
+over algorithms (rather than scene parameters), where
+instead of guessing scene parameters directly, the agent
+reconfigures, composes and writes numerical methods
+that fit all scene values to low-level visual features (depth
+maps and cameras, with the masks and meshes of ob-
+jects and surfaces); and (ii) Numerical feedback, which
+compares rendered simulations with these features for
+every object and frame alongside step-level diagnostics,
+enabling the agent to identify reconstruction errors and
+refine the corresponding numerical algorithms without
+relying on a VLM to perceive subtle visual differences.
+On a new testbed of 100 synthetic rigid-body videos
+from CLEVRER, Physion++ and PhysInOne, covering
+multi-object collisions, motion-revealed physical properties
+and diverse everyday scenes, PhysCoder outperforms
+both its hand-designed initial algorithm and an agent
+that sets scene values directly from the video, across all
+evaluated metrics, reducing position error by 42% and
+object-scale error by 10% relative to the former, and by
+2.6× and 2.9× relative to the latter. Code is available at
+https://github.com/davidfox-66/PhysCoder.
+1
+arXiv:2612.16566v1  [cs.CV]  10 Dec 2026
+
+
+--- Page 2 ---
+1. Introduction
+Understanding the physical world from visual spatial ob-
+servations requires more than reconstructing its appearance
+and geometry: it also requires capturing how objects move,
+interact, and evolve over time. Physics-based simulations
+provide an explicit and executable representation of such
+dynamics, enabling intelligent systems to learn and be eval-
+uated through controlled physical interactions [23]. By ex-
+posing the underlying physical states and parameters, these
+environments also support applications ranging from causal
+representation learning [1] and policy evaluation [32] to
+spatial and physical reasoning in vision-language models
+[40]. However, constructing simulations that faithfully re-
+produce observed real-world scenes remains a largely man-
+ual process, requiring the reconstruction of scene geometry,
+object motion, and physical properties. This makes physi-
+cally grounded simulation environments expensive to create
+and difficult to scale across diverse scenarios.
+Automating the construction of physical simulations
+from real-world observations offers a promising way to
+overcome this bottleneck.
+Existing approaches have ex-
+plored RGB-D [18], multi-view [55], and monocular videos
+[7]. Among these, monocular video is particularly attrac-
+tive, since it requires no specialised hardware to capture
+and is widely available in large quantities online. We refer
+to this setting, a special case of real-to-sim, as monocular
+video-to-simulation. Automating this conversion is difficult
+for several reasons. (i) Interdependent estimation. Recon-
+structing a physically consistent scene requires estimating
+object geometry, motion, camera parameters, and physical
+properties, which are tightly coupled. (ii) Partial observ-
+ability. Important quantities such as mass, friction, and oc-
+cluded geometry cannot be directly observed and must in-
+stead be inferred from incomplete visual evidence and phys-
+ical interactions. (iii) Scene diversity. Videos vary consid-
+erably in their objects, geometry, occlusions, and physical
+interactions, leading to different sources of ambiguity and
+numerical difficulty.
+Recent advances in vision foundation models have made
+it possible to automate many components of this reconstruc-
+tion process, including scene geometry and camera esti-
+mation [31, 51], mesh completion [57], object segmenta-
+tion [5], and pose tracking [54]. Existing approaches dif-
+fer in how they combine these components into a simu-
+lation. Hand-designed pipelines integrate pretrained mod-
+els with numerical estimation and test-time optimisation
+[7, 17], fitting scene parameters accurately, but their estima-
+tion methods are chosen, ordered and configured in advance
+and cannot adapt to the challenges of individual videos.
+Agentic approaches, in contrast, combine the reasoning and
+coding abilities of VLMs with 3D reconstruction models
+such as SAM3D [8] to construct scenes directly in software
+such as Blender or physics simulators [6, 61]. While these
+agents adapt to each video, their numerical estimates rely on
+language-model proposals or predefined optimisation pro-
+cedures, limiting the precision required for accurate simu-
+lation [20, 36].
+To combine the adaptability of agents with the precision
+of numerical optimisation, we present PhysCoder, a frame-
+work for monocular video-to-simulation in which an off-
+the-shelf coding agent refines the reconstruction algorithm
+rather than directly proposing scene parameters. PhysCoder
+couples two components in an iterative loop. (i) Search
+over algorithms. The reconstruction algorithm is repre-
+sented as a structured computation graph built from a library
+of editable numerical methods, which the agent can recon-
+figure, compose or rewrite. The numerical methods then
+fit all scene values to low-level visual features: depth maps
+and cameras, together with the masks and meshes of the ob-
+jects and static surfaces. This separates high-level algorithm
+design, performed by the agent, from precise numerical es-
+timation, performed by the methods. (ii) Numerical feed-
+back. Algorithm-level adaptation requires feedback that re-
+veals not only whether a reconstruction is inaccurate, but
+also where the estimation process failed. PhysCoder there-
+fore simulates and renders each reconstructed scene and
+compares the result with the same visual features for every
+object and frame, while each step of the algorithm reports
+intermediate diagnostics. Guided by these signals, the agent
+identifies the step responsible for an error and revises it in
+the next iteration, with a persistent memory supporting the
+reuse of intermediate results. Our contributions are below.
+• We formulate monocular video-to-simulation as per-
+video reconstruction algorithm search, where a coding
+agent adapts the numerical procedures used to infer scene
+parameters, rather than directly proposing the scene itself.
+• We introduce PhysCoder, a framework that combines
+editable numerical methods with fine-grained numerical
+feedback, enabling an off-the-shelf coding agent to iter-
+atively refine the algorithms that compute scene parame-
+ters, rather than directly modifying their values.
+• We establish a benchmark of 100 synthetic rigid-body
+videos from existing datasets, and demonstrate the effec-
+tiveness of algorithm-level adaptation through compar-
+isons with a fixed reconstruction pipeline and agents that
+directly construct simulation scenes.
+2. Related Work
+3D and 4D reconstruction algorithms.
+Early methods
+recover physical properties by fitting learned simulators
+or renderers to video [24, 55, 56], and Heiden et al. [18]
+identify articulated rigid-body dynamics through a differen-
+tiable simulator and renderer. More recent pipelines build
+2
+
+
+--- Page 3 ---
+on pre-trained models. One Video One World [7] recon-
+structs geometry, camera and object poses with test-time
+optimisation, without connecting the result to a simulator.
+PhysMind [59] fits physical parameters to tracks from a
+fixed sequence of segmentation, mesh reconstruction and
+pose tracking, and ∆ynamics [26] fine-tunes a VLM to
+write a simulator configuration from optical flow, which
+CMA-ES [14] then refines. Each of these approaches fixes
+its procedure in advance and applies it in the same way to
+every video. In contrast, our method uses a coding agent
+to adaptively build reconstruction algorithms for individual
+videos.
+Agentic 3D and 4D reconstruction.
+Language-model
+agents instead adapt to each input, typically by writing the
+scene as a program and revising it from rendered results.
+Following early agents that generate Blender scenes from
+text [21, 22, 34], VIGA [61] reconstructs scenes from im-
+ages through a write–render–compare loop, while Thinking
+in Blender [15] uses a staged workflow, and CADSmith [4]
+checks generated CAD code against exact geometric mea-
+surements.
+From video, Agentic Real2Sim [6] converts
+robot episodes into MuJoCo [46] scenes with a fixed se-
+quence of agents, while Vid2Sid [41] and LLMPhy [9] have
+a language model propose physical parameters, guided re-
+spectively by a VLM’s comparison of simulated and real
+videos and by trajectory error. Code as Worlds [50] re-
+vises executable worlds against depth, masks and tracks. In
+all of these, the program’s numbers are the scene’s num-
+bers, whereas PhysCoder writes algorithms that compute
+the scene from observations of the video.
+Agents with optimisation tools.
+Some agents pair a lan-
+guage model’s semantic reasoning with numerical optimis-
+ers. The Scientific Generative Agent [35] fits the param-
+eters of constitutive laws it writes as code with a differ-
+entiable simulator, G-Sim [20] calibrates simulators pro-
+posed by a language model with gradient-free optimisa-
+tion and simulation-based inference, and AgentSTAR [36]
+has a VLM bound the search regions of a pose optimiser.
+These agents apply fixed optimisation strategies, whereas
+PhysCoder builds a complete reconstruction algorithm for
+each video.
+Agentic algorithm search.
+Language model agents also
+search over programs guided by numerical rewards. Fun-
+Search [44] and AlphaEvolve [38] evolve programs scored
+by an automatic evaluator, and autoresearch [27] applies
+this loop to a language model’s training code, as our imple-
+mentation does. Other agents compose pipelines of models
+or tools for each task [25, 48]. We apply this formulation to
+monocular video-to-simulation, where the agent composes,
+configures and writes numerical methods to build a recon-
+struction algorithm for each video.
+3. Task definition
+Reconstructing
+physically
+grounded
+simulations
+from
+monocular videos requires estimating interdependent scene
+and physical parameters under incomplete observations and
+diverse scene dynamics. We formulate this task as an in-
+verse reconstruction problem that relates scene parameters
+to the observed video through simulation and rendering. To
+address the difficulty of jointly estimating these parameters
+with a fixed numerical procedure, we further formulate re-
+construction as a search over algorithms that can adapt their
+estimation strategies to individual videos.
+Monocular video-to-simulation.
+Given a monocular
+video V = {vt}t∈Tobs, our goal is to reconstruct a phys-
+ical scene S and camera parameters C, such that a given
+rigid-body simulator F and renderer R reproduce the ob-
+served video. The scene S = (B, G, x0, β) consists of a set
+of rigid bodies B, each characterised by its geometry, scale,
+and physical properties such as mass and friction, and a set
+of static surfaces G, such as floors and platforms, with their
+geometry and material properties. It also includes the bod-
+ies’ initial states x0 and global simulation parameters β,
+such as gravity. The camera C = {Kt, [Rc
+t | pc
+t]}t∈Tobs con-
+sists of intrinsics and extrinsics for each frame. The sim-
+ulator advances the bodies from their initial states, giving
+xt = F(x0; B, G, β, t), and the renderer draws the scene
+in that state from the camera’s viewpoint at time t, giving
+predicted frames defined below
+ˆvt(S, C) = R
+(︁
+B, G, xt; Kt, [Rc
+t | pc
+t]
+)︁
+,
+t ∈Tobs.
+Section A describes the scene, camera, simulator and ren-
+derer in detail. Our goal is to find the reconstruction which
+best explains the video under a per-frame loss L,
+ˆS, ˆC = arg min
+S,C
+∑︂
+t∈Tobs
+L
+(︁
+vt, ˆvt(S, C)
+)︁
+.
+(1)
+Reconstruction algorithm search.
+Solving (1) by opti-
+mising over all components simultaneously is intractable: a
+scene mixes discrete components, such as the number and
+identity of the objects, with thousands of continuous ones,
+such as their geometry, poses and materials, while contact
+makes the objective poorly suited to gradients, even with
+differentiable simulators [2]. Luckily, the problem has a hi-
+erarchical structure that splits it into smaller sub-problems.
+For example, an object’s scale can be estimated from a sin-
+gle frame, its pose in each frame once its scale is known,
+and its initial state and materials through the simulator once
+its geometry and trajectory are fixed, while objects that do
+not interact can be handled separately. Approaches to this
+task therefore take the form of modular reconstruction al-
+gorithms A [7, 18], which map low-level visual features
+Z extracted from the video, such as depth maps, cameras,
+3
+
+
+--- Page 4 ---
+Input Z
+frames vt
+masks mj
+t
+depth Dt
+meshes
+˜
+Mj
+x
+y
+z
+cameras ˜Kt , [˜Rc
+t | ˜pc
+t ]
+Algorithm A
+from A0
+edited
+added
+submit
+scale
+pose
+depth weight 1 →0.1
+joint
+refinement
+collision dynamics, per group
+Evaluator E
+simulate with F,
+render with R,
+compare with Z
+f, t = 0.48 s
+IoU gap, px
+cube 1
+0.68
+2.7
+cube 2
+0.00
+85.3
+Memory E
+IoU
+obj 1
+depth error
+mask depth pair
+surf
+before
+after
+joint refinement loss terms
+loss
+dynamics loss per iteration
+A0, 0.16
+best, 0.47
+e per submission
+e, f
+PhysCoder
+Agent π: edits and reruns A from A0
+1
+Plan: read E, form a
+hypothesis
+obj 1's depth map
+looks unreliable
+2
+Edit settings, methods,
+nodes
+pose: obj 1 depth
+weight 1 -> 0.1
+3
+Run from the first
+changed node
+from obj 1's pose;
+reuse the rest
+read
+run A
+Best scene
+ˆS, ˆC, e = 0.47
+t = 0.5 s
+t = 1 s
+t = 2 s
+Output
+Figure 2. PhysCoder refines a reconstruction algorithm by planning, editing and running it. The algorithm A is a graph of library
+methods applied to Z (grey: as in A0; blue: edited; dashed: added), and the memory E stores node diagnostics and submission feedback.
+Here, a high depth error for object 1 leads the agent to lower its depth weight and rerun from its pose node, reusing the other results.
+segmentation masks and object meshes, to a reconstruction
+( ˆS, ˆC) = A(Z) by combining methods that each solve one
+sub-problem through estimation or test-time optimisation.
+We therefore choose the algorithm separately for each
+video, by restating (1) as a search over a space of recon-
+struction algorithms ˜
+A,
+A⋆= arg min
+A∈˜
+A
+∑︂
+t∈Tobs
+L
+(︁
+vt, ˆvt(A(Z))
+)︁
+.
+(2)
+4. PhysCoder
+PhysCoder is a coding agent that solves Equation (2) for a
+single video. It takes the video V and the low-level visual
+features Z extracted from it, and returns a reconstruction
+( ˆS, ˆC) from an algorithm it has refined for that video, with
+every value of the scene set by a method fitted to Z rather
+than by the language model.
+To support this search, we build a harness framework
+around a general-purpose coding agent π, consisting of four
+core components: (i) a library of numerical methods A
+for the sub-problems of Section 3, which the agent may
+edit or extend (Section 4.1); (ii) a structured represen-
+tation of reconstruction algorithms as computation graphs
+whose nodes apply these methods (Section 4.2); (iii) fine-
+grained numerical feedback E, which compares a simu-
+lated and rendered reconstruction with Z for each object in
+each frame (Section 4.3); and (iv) memory E, kept by the
+harness, of every node’s outputs and diagnostics and every
+submission’s feedback (Section 4.4). The agent works with
+these in a loop of planning, editing and running, starting
+from a simple, general-purpose algorithm A0 (Section 4.5).
+Low-level visual features.
+The agent is given low-level
+visual features of the video, computed in advance,
+Z =
+(︂{︁˜
+Mj, mj}︁
+j∈B∪G,
+{︁
+Dt, ˜Kt, [ ˜Rc
+t | ˜pc
+t]
+}︁
+t∈Tobs
+)︂
+.
+(3)
+It gives each rigid body and static surface j ∈B ∪G a
+binary mask mj
+t ∈{0, 1}H×W in each frame and an un-
+scaled mesh ˜
+Mj, and each frame a depth map Dt ∈RH×W
+>0
+and a camera estimate ˜C. These can be estimated by pre-
+trained vision models [5, 31, 51, 57]; Section 5 describes
+the sources we use.
+4.1. Library of methods
+Each method Ai ∈A solves a sub-problem. It reads inputs
+Zin
+i , drawn from Z and the outputs of other methods, and
+returns outputs and diagnostics,
+(Zout
+i , Di) = Ai
+(︁
+Zin
+i ; ϕi
+)︁
+,
+with hyperparameters ϕi. The diagnostics, such as the con-
+vergence of a loss curve or a fit quality metric, help locate
+weak points in the algorithm. Our initial library covers the
+sub-problems below, detailed in Section B.
+Static surfaces.
+Fits planar patches Hj to the depth points
+inside the masks of each static surface j ∈G; the ground
+fixes the world frame.
+Object scale and pose.
+Estimates each object’s isotropic
+scale ˜si and its pose at an anchor frame from its mesh ˜
+Mi,
+minimising with CMA-ES a pixel loss Lpix on its mask and
+depth [47], and then tracks its pose (˜pi
+t, ˜qi
+t) outward to ev-
+ery frame t ∈T i
+vis where it is seen.
+4
+
+
+--- Page 5 ---
+Joint visual refinement.
+Refines all poses, scales and
+camera jointly, by gradient descent through a differentiable
+renderer [30] that accounts for objects occluding one an-
+other.
+Pose extrapolation.
+Estimates each body’s pose in the
+frames T i
+occ where it is hidden or out of view.
+Collision geometry.
+Estimates the geometry Mi
+col with
+which the simulator collides each body: either a primitive
+(a sphere, cube or cylinder) or a convex decomposition of
+its mesh [53].
+Gravity and scale.
+Estimates the direction of gravity ˆg ∈
+S2, by default the ground’s normal, and, since the scale of
+Z is unknown, the scene’s metric scale from objects falling
+freely in the masks; the scene is then rescaled to metres.
+Dynamics.
+Estimates the bodies’ initial states xi
+0 and the
+material parameters by single shooting: CMA-ES simulates
+each candidate from t = 0 with F, renders it with R, and
+minimises Lpix plus a distance to the refined poses.
+4.2. Structured representation of reconstruction al-
+gorithms
+We represent a reconstruction algorithm A as a directed
+acyclic graph (Fig. 2), in which each node n applies a
+method Ai(n) ∈A, with hyperparameters ϕn, to the out-
+puts of its parents pa(n),
+(Zn, Dn) = Ai(n)
+(︁
+{Zm}m∈pa(n); ϕn
+)︁
+.
+The graph ends in a submission node, which assembles
+( ˆS, ˆC) and passes it to the evaluator E. The set of such
+graphs is the space of algorithms ˜
+A searched by the agent.
+In our implementation, the graph is a Python program in
+which each node is a function call.
+4.3. Fine-grained numerical feedback
+The evaluation E simulates a proposed reconstruction with
+F, renders it with R and compares the result with Z,
+E( ˆS, ˆC) = (e, f),
+f ∈R|B∪G|×|Tobs|×df .
+For each object in each frame, moving or static, f records
+df metrics: the mask IoU, the centroids and bounding boxes
+of the rendered and observed masks, the depth error, in-
+terpenetration with other objects, and the object’s lowest
+point above the ground. These show which object departs
+from the video, when, and how; for example, the gap be-
+tween centroids gives the direction of an error even when
+the masks do not overlap. The score e is the mean mask
+IoU in the frames where an object is observed or rendered,
+taken over the moving objects and over the static ones and
+weighted equally, a proxy for the objective of (2) built from
+Z. Because the feedback is numerical, the agent doesn’t
+need to rely on a VLM to perceive small differences be-
+tween rendered and input images.
+4.4. Memory
+The harness keeps a memory of the optimisation,
+E =
+{︁
+V, Z
+}︁
+∪
+{︁
+(Zn, Dn)
+}︁
+n ∪
+{︁
+(Ak, ek, fk)
+}︁
+k,
+holding the outputs and diagnostics of every node that has
+run, and the algorithm and feedback of every submission k.
+The memory serves two purposes. When the algorithm is
+run again, a node whose method, hyperparameters and in-
+puts are unchanged reuses its stored outputs, so an edit re-
+computes only the nodes it affects. The agent can also read
+any node’s outputs and diagnostics from any run, and com-
+pare submissions, to find where in the algorithm a problem
+arises, without carrying intermediate results in its context.
+4.5. The agent loop
+Initialisation.
+The session starts from the initial algo-
+rithm A0, which applies the methods of Section 4.1 in turn.
+It first fits the static surfaces. Then it estimates the scale
+and pose of each object. These estimates are refined jointly
+across all objects, after which each object’s missing poses
+are extrapolated and its collision geometry is estimated. Fi-
+nally, once gravity and the scene’s scale have been found, a
+single fit recovers the dynamics of all objects jointly (Sec-
+tion B). Starting from a complete algorithm lets the agent
+begin with the precision of a hand-designed pipeline, and
+spend its effort where a particular video departs from it. The
+harness runs and submits A0 before the agent acts, so that
+E already holds its nodes’ outputs and its feedback.
+Policy.
+The agent is given instructions describing the task
+and its rules, a documented interface to F, R, E and Z for
+writing new methods, and a recommended workflow. At
+each step t, it reasons over these instructions and its earlier
+actions and observations, and takes an action.
+Actions.
+The agent can take any standard coding-agent
+action, such as running shell commands, reading and editing
+files, or viewing images. Our harness adds two actions on
+the algorithm, EDIT and RUN. EDIT changes the algorithm,
+At+1 = EDIT(At), by changing a node’s hyperparameters,
+rewriting or adding a method, or adding or removing nodes.
+RUN executes it up to a chosen node n,
+(ot, Et+1) = RUN(At, n; Et),
+recomputing only the nodes that have changed, or that de-
+pend on one that has. A short summary ot joins the agent’s
+context, while the full results are stored in Et+1. If n is the
+submission node, E scores the reconstruction, which is kept
+as a submission. F, R and E are fixed, and the instructions
+require every value of the final reconstruction to come from
+a node that fits it to Z, which keeps the search one over
+algorithms rather than scenes.
+5
+
+
+--- Page 6 ---
+0
+15
+30 min
+0.6×
+0.8×
+1×
+Position RMSE / A0 ↓
+74/96 better
+0
+15
+30 min
+0.8×
+1×
+Depth RMSE / A0 ↓
+68/96 better
+0
+15
+30 min
+0.8×
+1×
+Velocity RMSE / A0 ↓
+74/96 better
+0
+15
+30 min
+0.6×
+0.8×
+1×
+Chamfer distance / A0 ↓
+76/96 better
+0
+15
+30 min
+0
++0.08
++0.16
+Mask IoU − A0 ↑
+97/100 better
+A0 (same video)
+PhysInOne
+CLEVRER
+Physion++
+Figure 3. Over a session, PhysCoder improves on A0 on most videos, and most in 3D on CLEVRER. The best-scoring submission so
+far at each minute, against A0 on the same video: errors as a ratio (logarithmic axes, below 1 is better), mask IoU as a difference. Lines
+are medians per dataset; each panel counts the videos on which the returned result outperforms A0.
+0.00
+0.25
+0.50
+e −e(A0)
+0.25×
+0.5×
+1×
+2×
+Position RMSE / A0 ↓
+0.00
+0.25
+0.50
+e −e(A0)
+0.25×
+0.5×
+1×
+2×
+Chamfer distance / A0 ↓
+PhysInOne
+CLEVRER
+Physion++
+Figure 4. The gain in score predicts the gain in 3D accuracy on
+every dataset. One dot per evaluation video: the gain in e from
+A0 to the returned submission, against the ratio of position RMSE
+(left) and Chamfer distance (right) to A0’s. Spearman’s ρ is −0.56
+to −0.62 for every dataset and metric.
+Suggested workflow and termination.
+The instruc-
+tions recommend, without enforcing, a cycle of planning
+(analysing A, its outputs, diagnostics and score, and hy-
+pothesising an improvement), editing A accordingly, and
+running it to check the result, checking each node’s out-
+puts before those that depend on it. The session ends when
+the agent stops or a wall-clock limit T is reached, and re-
+turns the highest-scoring submission, which therefore never
+scores below A0 under e.
+5. Experiments
+5.1. Setup
+Datasets.
+We
+evaluate
+on
+100
+synthetic
+videos
+split evenly between three datasets:
+CLEVRER (33
+videos) [60], Physion++ (33 videos) [49] and PhysInOne
+(34 videos) [63].
+CLEVRER tests chains of collisions
+Single objects, 3D
+Pairs
+2D
+Method
+Pos. ↓Depth ↓Vel. ↓Scale ↓Chamfer ↓Coll. F1 ↑Mask IoU ↑
+A0, run once
+1.72
+0.78
+2.65
+0.119
+1.13
+0.50
+0.44
+Video-only agent
+2.60
+1.10
+2.50
+0.313
+1.94
+0.50
+0.22
+PhysCoder
+0.99
+0.50
+1.76
+0.107
+0.56
+0.67
+0.62
+Table 1. PhysCoder improves on A0 in every metric. Medians
+over the 100 evaluation videos (A0 found no result on three); best
+in bold. Errors are in object sizes (per second for velocity) and
+scale is a relative error. Section F.1 breaks the results down by
+dataset.
+between simple objects on a flat floor, some entering
+partway through the clip. Physion++ varies mass, friction
+and restitution across six rigid-body scenarios, so that these
+properties are revealed only by the motion.
+PhysInOne
+covers everyday objects with realistic shapes and textures
+in diverse backgrounds, from which we use videos of
+purely rigid motion (Section D).
+Protocol.
+The low-level features Z are estimated from the
+video alone (Section C). A Qwen3.8 Flash-Next [42] agent
+lists the assets the simulation needs, which SAM 3 [5] seg-
+ments and tracks; SAM 3D [8] generates candidate meshes
+for each object, of which the agent picks one; and VGGT-
+Omega [52] estimates non-metric depth and cameras. The
+video-only agent receives only the frames and the same
+meshes. Each method has one session per video, limited
+to 30 minutes, uses Qwen3.8 Flash-Next, and returns the
+submission with the highest score e.
+Metrics.
+We score the returned reconstruction over the
+moving objects that Z contains, matched to the ground truth
+by mask overlap. As a monocular video fixes the scene only
+up to scale, we first align it through the cameras with one
+fitted scale factor (Section F.1). Lengths are then measured
+in units of each object’s size, as pose estimation measures
+6
+
+
+--- Page 7 ---
+Input
+t = 0 s
+t = 0.2 s
+t = 2 s
+A0
+PhysCoder
+Video-only
+t = 0 s
+t = 1 s
+t = 2 s
+PhysInOne, sample 1
+PhysInOne, sample 2
+Figure 5. PhysCoder keeps the moving objects near their true masks, while A0 misjudges their size or lets them drift, and the
+video-only agent misplaces them. Two PhysInOne videos at three times, one method per row. In sample 1, both objects have rolled under
+the board’s edge by 2 s. Figures 12 and 13 show further scenes.
+Single objects, 3D
+Pairs
+2D
+Cost
+Method
+Pos. ↓Depth ↓Vel. ↓Scale ↓Chamfer ↓Coll. F1 ↑Mask IoU ↑Min. ↓Tok./sub. (M) ↓
+w/o A, structure
+2.04
+0.88
+3.84
+0.327
+1.38
+0.17
+0.44
+23.4
+0.48
+w/o A
+3.11
+1.59
+5.49
+0.650
+3.00
+0.00
+0.26
+30.0
+1.12
+w/o E, f
+1.34
+0.62
+3.57
+0.209
+1.04
+0.40
+0.43
+30.0
+0.66
+w/o f
+1.15
+0.45
+3.27
+0.218
+0.86
+0.31
+0.54
+19.4
+0.79
+w/o E
+1.10
+0.71
+3.14
+0.204
+0.78
+0.25
+0.51
+19.1
+1.00
+PhysCoder
+1.10
+0.63
+3.28
+0.163
+0.72
+0.22
+0.56
+8.9
+0.54
+Table 2. Without the library, accuracy is lowest on every metric; without the memory or feedback, the search is slower. Medians
+over the 34 PhysInOne evaluation videos (31 with true collisions); best in bold, runner-up underlined. Min.: median time, in minutes, until
+the best score so far reaches a per-video target score (Section E). Tok./sub.: median tokens per submission, in millions.
+errors in object diameters [58], so that scenes of different
+sizes count alike. For single objects, we report the RMSE
+over the rollout of position, of its component along the cam-
+era’s axis (depth) and of velocity, and the relative error of
+each object’s scale. To include shape and orientation, we
+report the Chamfer distance [11] between each object’s true
+and reconstructed surfaces, which counts errors of pose and
+of the generated shape alike. For pairs of objects, collision
+F1 matches simulated collisions to true ones by the pair of
+objects involved. For appearance, we report the IoU of ren-
+dered and true masks (see Section E).
+7
+
+
+--- Page 8 ---
+5.2. Comparison with baselines
+The initial algorithm A0, run once, represents a hand-
+designed pipeline; as it is also where a session of PhysCoder
+starts, comparing the two measures what the session adds.
+The video-only agent searches over scenes instead: given
+the frames and the generated meshes, but no score or feed-
+back, it writes the scene itself and compares its renders with
+the video to choose which proposal to return.
+Searching over scenes.
+The video-only agent trails both
+methods that start from Z (Tab. 1). Its position RMSE of
+2.60 object sizes compares with 1.72 for A0 and 0.99 for
+PhysCoder, and its mask IoU of 0.22 is about a third of
+PhysCoder’s 0.62, as its objects often sit away from where
+the video shows them (Fig. 5).
+Improvement over A0.
+Over a session, PhysCoder im-
+proves on A0 on most videos (Fig. 3): position on 74 of 100,
+depth on 68, velocity on 74, Chamfer distance on 76 and
+mask IoU on 97. The gains are largest in 3D on CLEVRER,
+where the median position error falls to 0.63 of A0’s and the
+Chamfer distance to 0.61. On PhysInOne and Physion++,
+the median position error falls to 0.84 and 0.70 of A0’s, and
+the Chamfer distance to 0.72 and 0.75. Because e compares
+masks in 2D, the returned submission can be worse in 3D:
+position RMSE is worse than A0’s on 22 of 100 videos, but
+mask IoU on only 3.
+The score as a proxy.
+PhysCoder never sees the true
+scene, so its only evidence of improvement during a ses-
+sion is e, computed from Z. On every dataset, videos with a
+larger gain in e also gain more in 3D (Fig. 4): Spearman’s ρ
+with the ratio of position RMSE to A0’s is −0.61 on PhysI-
+nOne, −0.56 on CLEVRER and −0.59 on Physion++, and
+−0.59 to −0.62 for Chamfer distance. A higher e marks a
+better 3D scene, though the relation is moderate.
+5.3. Ablations
+Table 2 removes one part of the harness at a time. Without
+the library, the structure and the memory (w/o A, structure),
+the agent writes the reconstruction (S, C) itself, though its
+scripts may still call the simulator, renderer and score. w/o
+A has no A0 and writes every method itself. w/o E keeps
+no record of earlier runs and reuses no results, so each run
+recomputes every node and reports only in its output. w/o f
+returns only the score e, without the per-object feedback or
+the nodes’ diagnostics, and w/o E, f removes both.
+Library and structure.
+Of all the ablations, removing the
+library reduces accuracy the most. Writing every method in
+a 30-minute session, w/o A ends with the largest errors of
+any row, a position RMSE of 3.11 object sizes, a collision
+F1 of 0 and a mask IoU of 0.26. Writing the scene directly
+performs better: w/o A, structure fits the scene’s values to
+the score by trial and error, and works well on videos with
+few, simple objects. Its errors, however, remain well above
+PhysCoder’s, with a position RMSE of 2.04 to PhysCoder’s
+1.10, and it takes a median of 23.4 minutes to reach the
+common target, where PhysCoder takes 8.9, while spending
+more than twice as many tokens per session, 12.5M where
+PhysCoder spends 5.3M.
+Memory and feedback.
+Removing the memory, the feed-
+back or both leaves position RMSE between 1.10 and 1.34,
+level with or close to PhysCoder’s 1.10, and improves col-
+lision F1, as two of these agents also do velocity. These
+agents, however, raise the Chamfer distance from 0.72 to
+between 0.78 and 1.04, lower mask IoU from 0.56 to be-
+tween 0.43 and 0.54, and slow the search: they need 19 to
+30 minutes to reach the common target, where PhysCoder
+needs 8.9. The memory and feedback thus make the search
+faster and each attempt cheaper: an edit reruns only what it
+changes, and the feedback shows which object and frames
+to fix, so PhysCoder spends a median of 0.54M tokens per
+submission, where these agents spend 0.66M to 1.00M.
+6. Limitations
+Our work is a first step towards general-purpose agentic
+algorithm discovery, and it has several limitations in its
+current form. We evaluate on synthetic rigid-body scenes
+only; real-world videos, articulated or deformable bod-
+ies and more complex environments remain open.
+The
+score measures visual agreement, which does not guarantee
+physically correct or uniquely identifiable scene properties.
+PhysCoder also inherits the errors of the pre-trained models
+that estimate Z: an object the front end misses cannot be
+reconstructed, and estimated depth and generated meshes
+bound the precision of the fitted scene. Finally, performance
+depends on the underlying coding agent, the initial algo-
+rithm, the library of methods and the computational budget,
+and more work is needed to assess robustness across agents.
+7. Conclusion
+In this work, we introduced PhysCoder, which casts monoc-
+ular video-to-simulation as a search over reconstruction al-
+gorithms rather than over scenes. By pairing a coding agent,
+which designs the algorithm for each video, with numeri-
+cal methods that fit every scene value to low-level visual
+features, PhysCoder combines the adaptability of agents
+with the precision of numerical estimation. We verify the
+efficacy of this approach on a testbed of 100 synthetic
+rigid-body videos, where PhysCoder outperforms a hand-
+designed pipeline and a video-only agent on every metric,
+cutting position error by 42% and 2.6× respectively.
+PhysCoder is agnostic to the agent and the vision mod-
+els it uses for low-level features, so improvements in mul-
+timodal agents will yield better algorithm design, and
+8
+
+
+--- Page 9 ---
+improvements in segmentation, geometry and mesh gen-
+eration will yield more precise features for those algo-
+rithms to fit.
+More accurate video-to-simulation would,
+in turn, make the abundance of everyday video a scalable
+source of simulation-ready scenes, for evaluating and train-
+ing robot policies, supervising the physical reasoning of
+vision-language models, and training feed-forward models
+of physical scenes. Our results suggest that letting agents
+design algorithms, rather than set values, is a promising di-
+rection toward simulations that are both adaptive and pre-
+cise.
+References
+[1] Ossama Ahmed, Frederik Tr¨auble, Anirudh Goyal, Alexan-
+der Neitz, Yoshua Bengio, Bernhard Sch¨olkopf, Manuel
+W¨uthrich, and Stefan Bauer. Causalworld: A robotic manip-
+ulation benchmark for causal structure and transfer learning.
+arXiv preprint arXiv:2010.04296, 2020. 2
+[2] Rika Antonova, Jingyun Yang, Krishna Murthy Jatavallab-
+hula, and Jeannette Bohg. Rethinking optimization with dif-
+ferentiable simulation from a global perspective. In Confer-
+ence on robot learning, pages 276–286. PMLR, 2023. 3
+[3] Abner M. C. Ara´ujo and Manuel M. Oliveira.
+A robust
+statistics approach for plane detection in unorganized point
+clouds. Pattern Recognition, 100:107115, 2020. 15
+[4] Jesse Barkley, Rumi Loghmani, and Amir Barati Fari-
+mani.
+CADSmith:
+Multi-Agent CAD Generation with
+Programmatic Geometric Validation.
+arXiv preprint
+arXiv:2603.26512, 2026. 3
+[5] Nicolas Carion, Laura Gustafson, Yuan-Ting Hu, Shoubhik
+Debnath, Ronghang Hu, Didac Suris Coll-Vinent, Chaitanya
+Ryali, Kalyan Vasudev Alwala, Haitham Khedr, Andrew
+Huang, et al. Sam 3: Segment anything with concepts. In
+International conference on learning representations, pages
+138846–138923, 2026. 2, 4, 6, 20
+[6] Guanxiong Chen, Qianjun Xia, Jiawei Peng, Heng Zhang,
+Pengyu Jing, Bole Ma, Justin Qian, Yixian Cheng, Ziyi
+Jiao, Bingyang Zhou, Yiduo Qu, Luoxin Ye, et al. Agen-
+tic Real2Sim: Physics-based World Modeling with Vision-
+Language Agents. arXiv preprint arXiv:2607.19190, 2026.
+2, 3, 36
+[7] Junhao Chen, Boran Zhang, Mingjin Chen, Henghaofan
+Zhang, Saining Zhang, Congcong Zhu, Hao Zhao, Ruqi
+Huang, Zhihao Li, and Yufei Wang. One video, one world:
+Turning monocular video into physical 4d scenes.
+arXiv
+preprint arXiv:2606.31388, 2026. 2, 3
+[8] Xingyu Chen, Fu-Jen Chu, Pierre Gleize, Kevin J Liang,
+Alexander Sax, Hao Tang, Weiyao Wang, Michelle Guo,
+Thibaut Hardin, Xiang Li, et al.
+Sam 3d: 3dfy anything
+in images.
+In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 7220–
+7232, 2026. 2, 6, 20
+[9] Anoop Cherian, Radu Corcodel, Siddarth Jain, and Diego
+Romeres.
+LLMPhy: Parameter-Identifiable Physical Rea-
+soning Combining Large Language Models and Physics En-
+gines. arXiv preprint arXiv:2411.08027, 2024. 3
+[10] Rishabh Dabral, Soshi Shimada, Arjun Jain, Christian
+Theobalt, and Vladislav Golyanik. Gravity-aware monoc-
+ular 3D human-object reconstruction.
+In Proceedings of
+the IEEE/CVF International Conference on Computer Vision
+(ICCV), 2021. 17
+[11] Haoqiang Fan, Hao Su, and Leonidas J. Guibas. A point set
+generation network for 3D object reconstruction from a sin-
+gle image. In Proceedings of the IEEE Conference on Com-
+puter Vision and Pattern Recognition (CVPR), pages 605–
+613, 2017. 7
+[12] Martin A. Fischler and Robert C. Bolles. Random sample
+consensus: a paradigm for model fitting with applications to
+image analysis and automated cartography. Communications
+of the ACM, 24(6):381–395, 1981. 15
+[13] Chuang Gan, Jeremy Schwartz, Seth Alter, Damian Mrowca,
+Martin Schrimpf, James Traer, Julian De Freitas, Jonas Ku-
+bilius, Abhishek Bhandwaldar, Nick Haber, et al. Threed-
+world: A platform for interactive multi-modal physical sim-
+ulation. arXiv preprint arXiv:2007.04954, 2020. 23
+[14] Nikolaus Hansen and Andreas Ostermeier. Completely de-
+randomized self-adaptation in evolution strategies. Evolu-
+tionary computation, 9(2):159–195, 2001. 3, 15
+[15] Guangzhao He, Rundong Luo, Wei-Chiu Ma, and Hadar
+Averbuch-Elor.
+Thinking in Blender: Staged Executable
+Inverse Graphics with Vision-Language Models.
+arXiv
+preprint arXiv:2606.02580, 2026. 3
+[16] Xusheng He, Canyang Wu, Jinrong Zhang, Weili Guan, Jian-
+long Wu, and Liqiang Nie. The 1st winner for 5th PVUW
+MeViS-Text challenge: Strong MLLMs meet SAM3 for re-
+ferring video object segmentation, 2026.
+1st place solu-
+tion for the 5th PVUW MeViS-Text Challenge (CVPR 2026
+Workshop). 19
+[17] Eric Heiden, Christopher E. Denniston, David Millard, Fabio
+Ramos, and Gaurav S. Sukhatme.
+Probabilistic Inference
+of Simulation Parameters via Parallel Differentiable Simu-
+lation. In 2022 International Conference on Robotics and
+Automation (ICRA), pages 3638–3645, 2022. 2
+[18] Eric Heiden, Ziang Liu, Vibhav Vineet, Erwin Coumans, and
+Gaurav S. Sukhatme. Inferring Articulated Rigid Body Dy-
+namics from RGBD Video. In 2022 IEEE/RSJ International
+Conference on Intelligent Robots and Systems (IROS), pages
+8383–8390, Kyoto, Japan, 2022. IEEE. 2, 3
+[19] Tobias Heimann, Bram van Ginneken, Martin A. Styner,
+et al. Comparison and evaluation of methods for liver seg-
+mentation from CT datasets. IEEE Transactions on Medical
+Imaging, 28(8):1251–1265, 2009. 25
+[20] Samuel Holt, Max Ruiz Luyten, Antonin Berthon, and Mi-
+haela Van Der Schaar. G-sim: Generative simulations with
+large language models and gradient-free calibration. arXiv
+preprint arXiv:2506.09272, 2025. 2, 3
+[21] Ziniu Hu, Ahmet Iscen, Aashi Jain, Thomas Kipf, Yisong
+Yue, David A. Ross, Cordelia Schmid, and Alireza Fathi.
+SceneCraft: An LLM Agent for Synthesizing 3D Scene as
+Blender Code. arXiv preprint arXiv:2403.01248, 2024. 3
+[22] Ian Huang, Guandao Yang, and Leonidas Guibas. Blender-
+Alchemy: Editing 3D Graphics with Vision-Language Mod-
+els. arXiv preprint arXiv:2404.17672, 2024. 3
+9
+
+
+--- Page 10 ---
+[23] Stephen James, Paul Wohlhart, Mrinal Kalakrishnan, Dmitry
+Kalashnikov, Alex Irpan, Julian Ibarz, Sergey Levine, Raia
+Hadsell, and Konstantinos Bousmalis. Sim-to-real via sim-
+to-sim: Data-efficient robotic grasping via randomized-to-
+canonical adaptation networks. In 2019 IEEE/CVF Confer-
+ence on Computer Vision and Pattern Recognition (CVPR),
+pages 12619–12629. IEEE, 2019. 2
+[24] Miguel Jaques, Michael Burke, and Timothy Hospedales.
+Physics-as-Inverse-Graphics:
+Unsupervised Physical Pa-
+rameter Estimation from Video, 2020.
+arXiv:1905.11169
+[cs.CV]. 2
+[25] Zhengyao Jiang, Dominik Schmidt, Dhruv Srikanth, Dixing
+Xu, Ian Kaplan, Deniss Jacenko, and Yuxiang Wu. AIDE:
+AI-Driven Exploration in the Space of Code. arXiv preprint
+arXiv:2502.13138, 2025. 3
+[26] Chia-Hsiang Kao, Cong Phuoc Huynh, Chien-Yi Wang, No-
+ranart Vesdapunt, Stefan Stojanov, Bharath Hariharan, Olek-
+sandr Obiednikov, and Ning Zhou. Dynamics: Language-
+based representation for inferring rigid-body dynamics from
+videos.
+In Proceedings of the IEEE/CVF Conference on
+Computer Vision and Pattern Recognition, pages 42364–
+42374, 2026. 3
+[27] Andrej Karpathy. autoresearch. https://github.com/
+karpathy/autoresearch, 2026. 3
+[28] Diederik P Kingma and Jimmy Ba. Adam: A method for
+stochastic optimization.
+arXiv preprint arXiv:1412.6980,
+2014. 17
+[29] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng,
+Lianmin Zheng, Cody Hao Yu, Joseph E. Gonzalez, Hao
+Zhang, and Ion Stoica. Efficient memory management for
+large language model serving with PagedAttention. In Pro-
+ceedings of the 29th Symposium on Operating Systems Prin-
+ciples (SOSP), 2023. 37
+[30] Samuli Laine, Janne Hellsten, Tero Karras, Yeongho Seol,
+Jaakko Lehtinen, and Timo Aila.
+Modular primitives for
+high-performance differentiable rendering. ACM Transac-
+tions on Graphics, 39(6), 2020. 5, 14
+[31] Yushi Lan, Yihang Luo, Fangzhou Hong, Shangchen Zhou,
+Honghua Chen, Zhaoyang Lyu, Bo Dai, Shuai Yang,
+Chen Change Loy, and Xingang Pan. Stream3r: Scalable
+sequential 3d reconstruction with causal transformer. In In-
+ternational Conference on Learning Representations, pages
+42746–42768, 2026. 2, 4
+[32] Xuanlin Li, Kyle Hsu, Jiayuan Gu, Karl Pertsch, Oier
+Mees, Homer Rich Walke, Chuyuan Fu, Ishikaa Lunawat,
+Isabel Sieh, Sean Kirmani, et al.
+Evaluating real-world
+robot manipulation policies in simulation.
+arXiv preprint
+arXiv:2405.05941, 2024. 2
+[33] Yihan Li, Yating Feng, Shengjiu Sun, Jianing Chen, Hao
+Ren, Bowen Yang, Weisheng Xu, Qiwei Wu, Hui Cheng,
+and Renjing Xu. Agentic RSR: Real-to-Sim-to-Real through
+Scene Reconstruction and Execution-Grounded Robot Poli-
+cies. arXiv preprint arXiv:2610.10479, 2026. 36
+[34] Sining Lu, Guan Chen, Nam Anh Dinh, Itai Lang, Ari Holtz-
+man, and Rana Hanocka. LL3M: Large Language 3D Mod-
+elers. arXiv preprint arXiv:2508.08228, 2025. 3
+[35] Pingchuan Ma, Tsun-Hsuan Wang, Minghao Guo, Zhiqing
+Sun, Joshua B Tenenbaum, Daniela Rus, Chuang Gan, and
+Wojciech Matusik. Llm and simulation as bilevel optimiz-
+ers: A new paradigm to advance physical scientific discov-
+ery. arXiv preprint arXiv:2405.09783, 2024. 3
+[36] Kirill Mazur, Nikita Karaev, Matthew Chang, Jitendra Malik,
+Nur Muhammad Shafiullah, et al. Agentstar: Agentic shape
+tracking and reconstruction from monocular videos. arXiv
+preprint arXiv:2609.24487, 2026. 2, 3, 37
+[37] George L. Nemhauser, Laurence A. Wolsey, and Marshall L.
+Fisher. An analysis of approximations for maximizing sub-
+modular set functions I. Mathematical Programming, 14(1):
+265–294, 1978. 22
+[38] Alexander Novikov, Ngˆan V˜u, Marvin Eisenberger, Emilien
+Dupont, Po-Sen Huang, Adam Zsolt Wagner, Sergey Shi-
+robokov, Borislav Kozlovskii, Francisco J. R. Ruiz, Abbas
+Mehrabian, M. Pawan Kumar, Abigail See, et al. AlphaE-
+volve: A coding agent for scientific and algorithmic discov-
+ery. arXiv preprint arXiv:2506.13131, 2025. 3
+[39] Fabian Pedregosa, Ga¨el Varoquaux, Alexandre Gramfort,
+Vincent Michel, Bertrand Thirion, Olivier Grisel, Mathieu
+Blondel, Peter Prettenhofer, Ron Weiss, Vincent Dubourg,
+Jake Vanderplas, Alexandre Passos, David Cournapeau,
+Matthieu Brucher, Matthieu Perrot, and ´Edouard Duches-
+nay. Scikit-learn: Machine learning in Python. Journal of
+Machine Learning Research, 12:2825–2830, 2011. 17
+[40] Mihir Prabhudesai, Aryan Satpathy, Yangmin Li, Zheyang
+Qin, Nikash Bhardwaj, Amir Zadeh, Chuan Li, Katerina
+Fragkiadaki, and Deepak Pathak. Solving physics olympiad
+via reinforcement learning on physics simulators.
+arXiv
+preprint arXiv:2604.11805, 2026. 2
+[41] Kevin Qiu, Yu Zhang, Marek Cygan, and Josie Hughes.
+Vid2Sid: Videos Can Help Close the Sim2Real Gap. arXiv
+preprint arXiv:2602.19359, 2026. 3
+[42] Zihan Qiu, Zekun Wang, Xiao Li, Yanpeng Li, Yang Xu,
+Yixuan Wang, Huaqing Zhang, Rui Men, Bochao Mao,
+Chengruidong Zhang, Fan Zhou, Hao Luo, Haofeng Huang,
+Haoran Lian, Haoyan Huang, Hongqing Chen, Jianwei
+Zhang, Jing Xu, Junjie Wang, Langshi Chen, Liangyu Wang,
+Linlang Jiang, Man Yuan, Minmin Sun, Peng Jin, Siqi
+Zhang, Siyu Wang, Xingzhang Ren, Yakai Wang, Yi Zhang,
+Yiming Dong, Yizhong Cao, Yubo Ma, Yunfei Mao, Bo
+Zheng, and Dayiheng Liu. On the design of Qwen3.8-Next
+architecture: Evaluation, efficiency, and training stability,
+2026. 6, 18, 37
+[43] Carl Edward Rasmussen and Christopher K. I. Williams.
+Gaussian Processes for Machine Learning. MIT Press, 2006.
+17
+[44] Bernardino Romera-Paredes, Mohammadamin Barekatain,
+Alexander Novikov, Matej Balog, M. Pawan Kumar, Emi-
+lien Dupont, Francisco J. R. Ruiz, Jordan S. Ellenberg, Peng-
+ming Wang, Omar Fawzi, Pushmeet Kohli, and Alhussein
+Fawzi. Mathematical discoveries from program search with
+large language models. Nature, 625:468–475, 2024. 3
+[45] Ruihong Shen, ˇZiga Kovaˇciˇc, Peter Kulits, Xingrui Wang,
+Zizhang Li, Joshua B. Tenenbaum, Alan Yuille, Jieneng
+Chen, and Jiajun Wu. 4DCodeBench: Benchmarking Agents
+on Inverse Graphics of Dynamic Scenes.
+arXiv preprint
+arXiv:2610.03715, 2026. 36
+10
+
+
+--- Page 11 ---
+[46] Emanuel Todorov, Tom Erez, and Yuval Tassa. MuJoCo: A
+physics engine for model-based control. In IEEE/RSJ In-
+ternational Conference on Intelligent Robots and Systems,
+pages 5026–5033, 2012. 3, 12
+[47] Jonathan Tremblay, Bowen Wen, Valts Blukis, Balakumar
+Sundaralingam, Stephen Tyree, and Stan Birchfield. Diff-
+DOPE: Differentiable Deep Object Pose Estimation. arXiv
+preprint arXiv:2310.00463, 2023. 4, 15
+[48] Patara Trirat,
+Wonyong Jeong,
+and Sung Ju Hwang.
+AutoML-Agent: A Multi-Agent LLM Framework for Full-
+Pipeline AutoML. In International Conference on Machine
+Learning, pages 60099–60146, 2025. 3
+[49] Hsiao-Yu Tung, Mingyu Ding, Zhenfang Chen, Daniel M
+Bear, Chuang Gan, Joshua B Tenenbaum, Daniel L K
+Yamins, Judith Fan, and Kevin A Smith. Physion++: Eval-
+uating Physical Scene Understanding that Requires Online
+Inference of Different Physical Properties. arXiv preprint
+arXiv:2306.15668, 2023. 6, 23
+[50] Hanyang Wang, Yimo Cai, Weiliang Chen, Jiawei Chi,
+Haowen Sun, Qiyu Dai, Yi-Hsin Hung, Xingzhuo Guo, Jin-
+shan Ren, Runmao Yao, Ziwei Liu, Mingsheng Long, et al.
+Code as Worlds: Agentic Discovery of Executable World
+Representations for Physical Reasoning.
+arXiv preprint
+arXiv:2608.27549, 2026. 3
+[51] Jianyuan Wang, Minghao Chen, Nikita Karaev, Andrea
+Vedaldi, Christian Rupprecht, and David Novotny.
+Vggt:
+Visual geometry grounded transformer. In 2025 IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), pages 5294–5306. IEEE, 2025. 2, 4
+[52] Jianyuan Wang, Minghao Chen, Shangzhan Zhang, Nikita
+Karaev, Johannes Sch¨onberger, Patrick Labatut, Piotr Bo-
+janowski, David Novotny, Andrea Vedaldi, and Christian
+Rupprecht.
+VGGT-Ω.
+In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition
+(CVPR), 2026. 6, 19
+[53] Xinyue Wei, Minghua Liu, Zhan Ling, and Hao Su. Ap-
+proximate Convex Decomposition for 3D Meshes with
+Collision-Aware Concavity and Tree Search. arXiv preprint
+arXiv:2205.02961, 2022. 5, 17
+[54] Bowen Wen, Wei Yang, Jan Kautz, and Stan Birchfield.
+Foundationpose: Unified 6d pose estimation and tracking
+of novel objects. In 2024 IEEE/CVF Conference on Com-
+puter Vision and Pattern Recognition (CVPR), pages 17868–
+17879. IEEE, 2024. 2
+[55] Jiajun Wu, Ilker Yildirim, Joseph J Lim, Bill Freeman, and
+Josh Tenenbaum. Galileo: Perceiving Physical Object Prop-
+erties by Integrating a Physics Engine with Deep Learning.
+In Advances in Neural Information Processing Systems. Cur-
+ran Associates, Inc., 2015. 2
+[56] Jiajun Wu, Erika Lu, Pushmeet Kohli, Bill Freeman, and
+Josh Tenenbaum.
+Learning to see physics via visual de-
+animation. Advances in neural information processing sys-
+tems, 30, 2017. 2
+[57] Tianhao Wu, Chuanxia Zheng, Frank Guan, Andrea Vedaldi,
+and Tat-Jen Cham. Amodal3r: Amodal 3d reconstruction
+from occluded 2d images. In 2025 IEEE/CVF International
+Conference on Computer Vision (ICCV), pages 9181–9193.
+IEEE, 2025. 2, 4
+[58] Yu Xiang, Tanner Schmidt, Venkatraman Narayanan, and
+Dieter Fox. PoseCNN: A convolutional neural network for
+6d object pose estimation in cluttered scenes. In Robotics:
+Science and Systems (RSS), 2018. 7
+[59] Chen Yang, Shenxiang Zeng, Haoyang Zhao, Zhouyuan
+Xu, Youquan He, Haoyu Li, Mingyi Deng, Jiansheng Fan,
+and Chen Wang.
+PhysMind: From Video to Executable
+Worlds for Training-Free Physical Reasoning. arXiv preprint
+arXiv:2608.04575, 2026. 3, 36
+[60] Kexin Yi, Chuang Gan, Yunzhu Li, Pushmeet Kohli, Jiajun
+Wu, Antonio Torralba, and Joshua B Tenenbaum. Clevrer:
+Collision events for video representation and reasoning.
+In International Conference on Learning Representations,
+2020. 6, 22
+[61] Shaofeng Yin, Jiaxin Ge, Zora Zhiruo Wang, Chenyang
+Wang, Xiuyu Li, Michael J Black, Trevor Darrell, Angjoo
+Kanazawa, and Haiwen Feng.
+Vision-as-inverse-graphics
+agent via interleaved multimodal reasoning. arXiv preprint
+arXiv:2601.11109, 2026. 2, 3
+[62] Qian-Yi Zhou, Jaesik Park, and Vladlen Koltun. Open3D:
+A modern library for 3D data processing.
+arXiv preprint
+arXiv:1801.09847, 2018. 15
+[63] Siyuan Zhou, Hejun Wang, Hu Cheng, Jinxi Li, Dong-
+sheng Wang, Junwei Jiang, Yixiao Jin, Jiayue Huang, Shiwei
+Mao, Shangjia Liu, Yafei Yang, Hongkang Song, Shenxing
+Wei, Zihui Zhang, Peng Huang, Shijie Liu, Zhengli Hao,
+Hao Li, Yitian Li, Wenqi Zhou, Zhihan Zhao, Zongqi He,
+Hongtao Wen, Shouwang Huang, Peng Yun, Bowen Cheng,
+Pok Kazaf Fu, Wai Kit Lai, Jiahao Chen, Kaiyuan Wang,
+Zhixuan Sun, Ziqi Li, Haochen Hu, Di Zhang, Chun Ho
+Yuen, Bing Wang, Zhihua Wang, Chuhang Zou, and Bo
+Yang. PhysInOne: Visual Physics Learning and Reasoning
+in One Suite, 2026. 6, 23
+11
+
+
+--- Page 12 ---
+A. The scene, camera, simulator, renderer and evaluation
+This section describes the scene S, camera C, simulator F and renderer R of Section 3 in full (Sections A.1 to A.4), and the
+evaluation E and its feedback (Section A.5). Throughout, a time-indexed quantity written without its subscript denotes the
+full trajectory, for example x = {xt}t∈T over a time grid T .
+A.1. Scene
+A scene is defined as a tuple S =
+(︁
+B, G, x0, β
+)︁
+of rigid bodies B, static surfaces G, the bodies’ initial states x0 and global
+parameters β. Table 3 lists every component.
+Rigid bodies.
+Each rigid body Bi ∈B, i = 1, ..., NB, is a tuple Bi =
+(︁
+Mi, Mi
+col, si, αi)︁
+consisting of:
+• Triangle mesh: Mi = (Vi, Fi), with vertices Vi ∈Rni
+v×3 and faces Fi ∈{1, . . . , ni
+v}ni
+f ×3, used for rendering;
+• Collision geometry: Mi
+col, with which the simulator collides the body: either a primitive (a sphere, a box or a cylinder) or
+a set of convex pieces;
+• Isotropic scale factor: si ∈R>0, which multiplies both;
+• Material parameters: αi ∈Amat ⊆Rdα, such as mass and friction (Tab. 4).
+Body states.
+The state of body i at time t is
+xi
+t =
+(︁
+pi
+t, qi
+t, vi
+t, ωi
+t
+)︁
+∈X = R3 × S3 × R3 × R3,
+where pi
+t is the body’s position and qi
+t its orientation as a unit quaternion, which together form its pose, and vi
+t and ωi
+t are
+its linear and angular velocities. The scene specifies the initial joint state needed to evolve the simulation under F,
+x0 =
+(︁
+x1
+0, . . . , xNB
+0
+)︁
+∈X NB.
+Static surfaces.
+Static surfaces, such as floors, walls and platforms, never move. Each static surface j ∈G is a tuple
+Gj =
+(︁
+Hj, αj)︁
+consisting of:
+• Geometry: Hj, given in the world frame at its real size, with which the simulator collides the bodies and which occludes
+what lies behind it when rendered, such as a plane or a mesh held still;
+• Material parameters: αj ∈Rds, the per-shape parameters of Tab. 4, such as friction and the contact’s stiffness and
+damping.
+Global parameters.
+The vector β ∈Rdβ consists of simulator parameters which are not tied to a single body. These
+include global physical parameters, such as the direction of gravity, and the simulation’s own parameters, such as its step δt.
+The step sets the uniform grid Tsim over the clip [0, T] on which the simulation runs,
+Tsim = {k δt : k ∈N, k δt ≤T},
+while frames are observed only at the times Tobs ⊂[0, T] of the input video, which are typically much sparser. An observation
+time t ∈Tobs need not fall on the simulation grid. The state xt is then interpolated between the two neighbouring steps,
+linearly for positions and velocities and by normalised linear interpolation for orientations.
+A.2. Camera
+The camera C =
+(︂
+K,
+{︁
+[Rc
+t | pc
+t]
+}︁
+t∈Tobs
+)︂
+is a pinhole camera model, consisting of a single set of intrinsics K ∈R3×3 and
+extrinsics [Rc
+t | pc
+t] ∈SE(3) for each observation t ∈Tobs.
+A.3. Simulator
+The simulator is a discrete-time flow operator F, obtained by numerically integrating the equations of motion for rigid-body
+dynamics with step δt. It advances the joint state xt of all bodies from the initial condition x0,
+xt = F
+(︁
+x0; B, G, β, t
+)︁
+,
+t ∈Tsim.
+We implement F using MuJoCo [46], with each rigid body Bi ∈B a free body and each static surface Gj ∈G fixed in the
+world. We set the friction cone to elliptic, and turn on multi-CCD, which finds several contact points between two flat faces
+in contact. The agent may change the step δt, the direction of gravity, and every material parameter in Tab. 4. Every other
+setting is left at MuJoCo’s default.
+12
+
+
+--- Page 13 ---
+Symbol
+Domain
+Meaning
+Each rigid body i ∈B
+Mi = (Vi, Fi)
+mesh
+Shape that is rendered
+Mi
+col
+primitive or convex pieces
+Shape that collides
+si
+R>0
+Scale
+αi
+Rdα
+Material parameters
+xi
+0 = (pi
+0, qi
+0, vi
+0, ωi
+0)
+X
+Initial pose and velocity
+Each static surface j ∈G
+Hj
+plane or mesh
+Geometry, held still
+αj
+Rds
+Per-shape material parameters
+The scene and the camera
+β
+Rdβ
+Global parameters, such as gravity’s direction ˆg and the step δt
+K
+R3×3
+Intrinsics
+[Rc
+t | pc
+t]
+SE(3)
+Extrinsics at observation t
+Table 3. The components of a reconstruction (S, C).
+Parameter
+Of
+Default
+Meaning
+Mass
+body
+1 kg
+Only ratios between bodies are observable
+Mass spread
+body
+(1, 1, 1)
+Second moments of the mass along the principal axes,
+relative to a uniform density
+Centre-of-mass offset
+body
+0 m
+From the shape’s centre, in body axes
+Linear damping
+body
+0 s−1
+Decay rate of the linear velocity
+Angular damping
+body
+0.05 s−1
+Decay rate of the angular velocity
+Friction
+shape
+(0.054, 0.005, 0.0001)
+Sliding, torsional and rolling; only sliding acts at contact
+dimension 3
+Contact time constant, damping ratio
+shape
+(0.05 s, 1)
+The contact’s spring and damper; a damping ratio below
+1 bounces
+Contact impedance
+shape
+(0.9, 0.95, 0.001, 0.5, 2)
+How the contact’s stiffness grows with penetration
+Margin, gap
+shape
+0 m, 0 m
+Distance at which a contact is detected, and the part of it
+where the contact is inactive
+Mixing weight, priority
+shape
+1, 0
+How the two shapes of a contact combine their parame-
+ters
+Table 4. The simulator’s material parameters α.
+A.4. Renderer
+The renderer R produces a frame ˆvt from the simulated state xt at each observed time t ∈Tobs,
+ˆvt(S, C) = R
+(︁
+B, G, xt; K, [Rc
+t | pc
+t]
+)︁
+,
+xt = F
+(︁
+x0; B, G, β, t
+)︁
+,
+t ∈Tobs.
+Our renderer’s output for frame t is a mask ˆmj
+t for each object j drawn as a mesh, moving or static, a depth map ˆDt and
+a colour image ˆIt,
+ˆvt =
+(︂{︁ˆmj
+t
+}︁
+j, ˆDt, ˆIt
+)︂
+,
+ˆmj
+t ∈[0, 1]H×W ,
+ˆDt ∈RH×W
+≥0
+,
+ˆIt ∈[0, 1]H×W ×3.
+The masks and depth take the same form as the masks mj
+t and depth Dt in Z (Eq. (3)), so that the evaluation E can compare
+them pixel by pixel (Section 4.3). The colour image ˆIt flat-shades every body and surface j in its median colour in the input
+frames vt over its masks mj
+t, and is for the agent to compare with vt. We rasterise all objects together through the pinhole
+13
+
+
+--- Page 14 ---
+camera with nvdiffrast [30], with depth testing, so that each mask holds only the visible part of its mesh. Antialiasing makes
+the masks differentiable with respect to the poses, scales and camera, which the joint visual refinement uses (Section B).
+A.5. Evaluation and feedback
+The evaluation E of Section 4.3 simulates a reconstruction once with F, from its initial states at t = 0 to the end of the
+clip, and renders it with R at every observed time through the camera for that frame. All objects are rendered together, so an
+object occluded by another in the video is occluded in the rendering too.
+Feedback table.
+The feedback f is a table with one row per object and observed frame. Table 5 lists the columns. Positions
+and pixel counts are in the input video’s pixels, and lengths in the reconstruction’s units. Figure 6 shows an excerpt from one
+session.
+Columns
+Meaning
+observation, body
+The observed frame and the object.
+obs px, drawn px
+The number of pixels in the observed mask and in the rendered one.
+iou
+The mask IoU of the rendered and the observed mask, undefined where neither
+has a pixel.
+obs cx, obs cy, drawn cx, drawn cy
+The centroids of the observed and the rendered mask.
+obs x0, . . . , obs y1, drawn x0, ..., drawn y1
+The bounding boxes of the observed and the rendered mask, as their first and
+last column and row.
+depth diff, depth abs err
+Over the pixels in both masks where the observed depth is known, the mean of
+the rendered minus the observed depth, positive where the object is rendered
+behind where it is seen, and the mean of its absolute value.
+lowest point
+The height of the object’s lowest collision point above the ground, negative
+below it.
+overlap, overlap with, overlap share
+The depth of the object’s deepest interpenetration with another object, that ob-
+ject, and the depth as a share of the smaller dimension of the thinner of the two.
+overlap held s
+How long that interpenetration lasts, in seconds. Contacts in the simulator are
+soft, so objects overlap briefly during impacts, but an overlap held much longer
+means that they have sunk into each other.
+Table 5. Columns of the feedback table, one row per object and observed frame.
+Score.
+The score e is the IoU averaged over the frames in which each object is observed or rendered, with the moving and
+the static objects weighted equally.
+observation
+body
+obs_px
+drawn_px
+iou
+...
+obs_cy
+drawn_cy
+depth_diff
+lowest_point
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+10
+o6_orange_ball
+872
+446
+0.113
+...
+337.5
+321.2
+0.384
+0.050
+...
+10
+o7_white_pegged_cube
+3715
+2835
+0.302
+...
+369.5
+351.1
+0.231
+0.178
+...
+10
+o3_smooth_pale_slab
+94506
+90751
+0.859
+...
+388.3
+380.9
+0.134
+0.009
+...
+10
+o4_wooden_chair
+10907
+9920
+0.858
+...
+31.5
+29.8
+0.246
+0.000
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+40
+o6_orange_ball
+0
+0
+NaN
+...
+NaN
+NaN
+NaN
+-0.008
+...
+40
+o7_white_pegged_cube
+0
+350
+0.000
+...
+NaN
+371.9
+NaN
+-0.034
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+...
+Figure 6. An excerpt of a feedback table from PhysInOne 10, at two frames, with some rows and columns left out. At frame 10, the ball
+and the bottle are rendered smaller than observed, higher in the image and behind where they are seen (highlighted in blue). At frame 40,
+the bottle is rendered where nothing is observed and has sunk 3.4 cm below the ground, while the ball is neither observed nor rendered
+(highlighted in orange). The static slab and chair match closely (highlighted in green).
+B. The initial library of methods
+This section details the loss functions that the methods share, the initial implementation of each method in the library A
+(Section 4.1), and how the initial algorithm A0 composes them. Each method is a starting point, which the agent may edit or
+replace.
+14
+
+
+--- Page 15 ---
+B.1. Loss functions
+Pixel loss.
+Several methods fit scene or camera parameters θ by rendering them and comparing the result with Z through
+the pixel loss, the average over a set Ωof pairs of a frame t and an object i of the mask and depth terms of Diff-DOPE [47].
+It takes one of two forms, depending on whether each object is rendered individually, as in registration, or jointly with the
+other objects, as in the joint refinement:
+• Rendered individually: the other objects are not drawn, yet they can hide object i, so the mask term leaves out the pixels
+Oi
+t where it is occluded,
+Lpix(θ; Ω) = 1
+|Ω|
+∑︂
+(t,i)∈Ω
+(︂
+λi
+m,t
+∑︂
+u/∈Oi
+t⃓⃓
+ˆmi
+t(u; θ) −mi
+t(u)⃓⃓+ λi
+d,t
+∑︂
+u
+mi
+t(u)⃓⃓ˆDt(u; θ) −Dt(u)⃓⃓
+)︂
+,
+where ˆmi
+t and ˆDt are the mask and depth rendered from θ, mi
+t and Dt those in Z, with the depth term counting only pixels
+where Dt is defined, and the weights λi
+m,t and λi
+d,t set how much the mask and depth of object i at frame t count. A pixel u
+is in Oi
+t when it lies in the observed mask mj
+t of another object j, and the observed depth there is nearer than the rendered
+depth ˆDt(u) by more than ϵ. Pixels within 2 px of a mask edge have no observed depth (Section C); for this test only, each
+takes the depth of the nearest pixel of the same mask that has one;
+• Rendered jointly: objects occlude one another through the renderer’s depth test (Section A.4), so each rendered mask
+already holds only the visible part of its object, and every pixel counts,
+Lpix(θ; Ω) = 1
+|Ω|
+∑︂
+(t,i)∈Ω
+(︂
+λi
+m,t
+∑︂
+u⃓⃓
+ˆmi
+t(u; θ) −mi
+t(u)⃓⃓+ λi
+d,t
+∑︂
+u
+mi
+t(u)⃓⃓ˆDt(u; θ) −Dt(u)⃓⃓
+)︂
+.
+We use λi
+m,t = λm/ai
+t and λi
+d,t = λd/ai
+t, with ai
+t the area of mi
+t, so that each object and frame is normalised by its own mask
+area; in a frame where object i is not observed, ai
+t is the mean of its areas over Ω. For a single frame we write Lpix(θ; t), and
+for a set of frames Lpix(θ; T ), over every object fitted.
+Pose loss.
+Lpose(θ; Ω) measures how far the poses (pi
+t, qi
+t) given by θ lie from target poses (¯pi
+t, ¯qi
+t) over the set Ωof
+frames and objects that have a target,
+Lpose(θ; Ω) = 1
+|Ω|
+∑︂
+(t,i)∈Ω
+(︂
+λi
+p,t ∥pi
+t −¯pi
+t∥2 + λi
+q,t ∠(qi
+t, ¯qi
+t)2)︂
+,
+where ∠(q, q′) is the angle between two orientations, and the weights λi
+p,t and λi
+q,t set how much the position and orientation
+of object i at frame t count. Each method that uses it sets the targets and weights.
+B.2. Methods
+Static surfaces.
+For each static surface j ∈G without a mesh, the method unprojects its masked depth into the points
+Uj = {Ut(u) : mj
+t(u) = 1}. The ground, which the front end labels (Section C), is fitted as a plane with unit normal n
+by RANSAC [12] on its points, with n facing the camera. Any other such surface becomes a thin convex prism: its plane
+is found by Open3D’s planar-patch detection [3, 62], and the convex hull of its points projected onto that plane is extruded
+by τ behind its visible face. A static object with a mesh is instead fitted like a body by the scale and pose methods, and held
+at one pose. For each surface, the method reports the share of its points that lie on the fitted plane, their RMS distance to it,
+their extent relative to all of the object’s points and its size, and, for a surface other than the ground, its tilt from the ground.
+It also reports each body’s height above the ground at the first frame where it is observed, which shows whether the ground
+lies where the objects rest on it.
+Object scale.
+Two methods set the isotropic scale ˜si of an object i:
+• Registration: the method takes as the anchor frame ti
+a the frame where mi
+t is largest, expresses the mesh in its own principal
+axes, and takes Ri
+0, the principal axes of the object’s observed points at that frame. With only object i rendered, it then
+solves
+(˜si, ˜pi
+tia, ˜qi
+tia) = arg min
+s,p,q
+Lpix
+(︁
+s, p, q; ti
+a
+)︁
+by CMA-ES [14] over (log s, p, q), from the best few of the 24 starts Ri
+0Pk, which align the two sets of principal axes in
+every order and direction, where Pk are the rotations that permute and flip the coordinate axes. A fit is accepted when its
+15
+
+
+--- Page 16 ---
+visible IoU is at least 0.85 and its depth error is at most 3% of the median depth; otherwise the search runs again with more
+restarts, from other frames for a static object, and the best fit is kept;
+• Contact rescaling: for an object declared to touch fitted geometry H at frames Tc, the method corrects the scale found by
+registration once the object has been tracked. Moving an object along the camera’s rays while scaling it by the same factor
+leaves its silhouettes unchanged, so the method chooses a single factor κ > 0 that scales the object and moves its whole
+track along the rays,
+˜si ←κ ˜si,
+˜pi
+t ←ct + κ
+(︁˜pi
+t −ct
+)︁
+for every t,
+where ct = −( ˜Rc
+t)⊤˜pc
+t is the camera’s centre at frame t in Z, such that the object touches H at the frames Tc without
+penetrating it. It scales the object’s observed depth by κ too, so that later methods compare depth consistently.
+Registration reports the scale it found and its ratio to the starting scale, the visible IoU and depth error at the anchor frame,
+whether the fit passed the acceptance test, and each restart’s starting orientation, loss and scale. Restarts that end at different
+scales with similar losses show that the view is ambiguous. Contact rescaling reports the factor κ and, at each contact frame,
+how many of the mesh’s points fall inside the mask. Both save three images of the object, at its anchor frame or at its first
+contact frame: the input frame, the frame with the fitted mesh drawn in, and a map that colours each pixel by whether the
+object is both rendered and observed there, rendered only, or observed only.
+Figure 7. The images registration saves for each object, here for two objects of PhysInOne 10 at their anchor frame. From left to right,
+they show the frame with a box around the region shown, the fitted mesh drawn in, and a map that colours each pixel green where the
+object is both rendered and observed, red where it is rendered only, and blue where it is observed only. The ball fits well, with a visible
+IoU of 0.90. The bottle’s fit fails, with its mesh placed outside the frame and its mask entirely blue, which the agent finds in the session of
+Section F.7.
+16
+
+
+--- Page 17 ---
+Object pose.
+From the anchor frame used for scale estimation, ti
+a, each object is tracked outward in both directions. At
+each t ∈T i
+vis, with t′ the previously tracked frame and only object i rendered, CMA-ES solves
+(˜pi
+t, ˜qi
+t) = arg min
+p,q
+Lpix(˜si, p, q; t) + λtrack Lpose(p, q; t),
+where the pose loss takes the pose at t′ as its target, so that it penalises large jumps between frames. The search starts from
+whichever of three guesses has the lowest loss: (i) the pose predicted from the previous frames at constant velocity, (ii) that
+prediction with its position moved to the coordinate-wise median of the object’s observed points at t, and (iii) that prediction
+shifted across the image by as much as the centroid of mi
+t moved since t′, at the same depth. A static object takes one pose,
+the coordinate-wise median of its positions and the chordal mean of its orientations over T i
+vis. The method reports, for every
+tracked frame, the visible IoU, the depth error, the loss, the angle turned since the previous frame and the guess the search
+started from, together with the mean and the worst IoU and the largest turn. It flags the runs of frames whose IoU falls below
+0.8 times the anchor frame’s, and saves the three images at the first and the worst frame of each run, for at most six frames.
+Joint visual refinement.
+Starting from the scales ˜si and poses (˜pi
+t, ˜qi
+t) found so far, and with the static surfaces fixed,
+Adam [28] solves
+min
+θ
+Lpix(θ; Ωvis) + Lpose(θ; Ωvis) + λpen
+|P|
+∑︂
+(t,a,b)∈P
+ht(a, b)2,
+θ =
+(︂{︁
+pi
+t, qi
+t
+}︁
+(t,i)∈Ωvis,
+{︁
+si}︁
+i, C
+)︂
+,
+over every object’s tracked frames, Ωvis = {(t, i) : t ∈T i
+vis}. That is, θ holds a pose for each object in each frame where it
+is tracked, one scale per object, and the camera C. The objects are rendered jointly (Section B.1). The pose loss serves as a
+continuity term between adjacent frames, with each pose’s target the same object’s pose at the previous frame. Here ht(a, b)
+is the depth of the deepest point of a inside b, and P holds every frame t with every pair of an object a and another object
+or a static surface b. The camera’s change is bounded (Tab. 6), and the parameters with the lowest loss are returned. The
+method reports the mean IoU and depth error before and after, each weighted term of the loss at the start and at the returned
+parameters, the mean step and turn of each object between adjacent frames and the deepest interpenetration, each object’s
+scale factor and IoU, and the camera’s correction.
+Pose extrapolation.
+For each body i ∈B, the method fits a Gaussian process with a Mat´ern-3/2 kernel [43] to each coor-
+dinate of its tracked positions pi
+t over t ∈T i
+vis, with scikit-learn’s default hyperparameter settings [39], fitted by maximising
+the marginal likelihood. In the remaining frames T i
+occ = Tobs \ T i
+vis, its position is the posterior mean, which extrapolates
+where the object is outside the camera’s view and fills where it is hidden, and its orientation is carried over from the nearest
+tracked frame. For each body, the method reports the frames it filled, the largest gap between a filled frame and a tracked
+one, the largest standard deviation of the posterior position at a filled frame, the fitted length scales, the IoU and depth error
+at the filled frames, and the filled frames in which the body is rendered but not observed.
+Collision geometry.
+Mi
+col is a convex decomposition of siMi by CoACD [53], whose concavity threshold sets how finely
+it splits the mesh. For efficiency, it keeps at most 32 convex pieces, each of at most 64 vertices. The method reports how
+many pieces each object has.
+Gravity and scale.
+The method takes gravity’s direction to be ˆg = −n, against the fitted ground’s normal, and fixes the
+world frame with z along −ˆg and the origin on the ground plane. For the scale, the method follows an approach similar to
+GraviCap [10]: a free fall in metres accelerates at 9.81 m/s2, so measuring a fall’s acceleration in the units of Z gives the
+factor that converts them to metres. It proceeds in three steps.
+• Free-fall segments: a run of frames [t0, t1] is a candidate fall for a body i of size ℓi when, at its tracked poses, i is farther
+than γ ℓi from every other object and the ground; the run is cut where the centroid of mi
+t reverses direction with a jump, as
+at a bounce or catch, or barely moves, as at rest, and kept if it spans at least Nfall frames;
+• Fitting: over a fall, the body’s position is modelled as a projectile,
+pi
+t = pi
+t0 + vi
+t0(t −t0) + 1
+2 a (t −t0)2,
+t ∈[t0, t1],
+with its start position, start velocity and acceleration in the units of Z. The fall is fitted twice, each time by CMA-ES,
+drawing the body along this path with its tracked orientations and scoring it on the mask term of Lpix alone. The first
+fit leaves the acceleration a unconstrained, as a test: it is kept only if ∠(a, ˆg) ≤θmax, which rules out motions driven
+by more than gravity, such as sliding down a slope. The second fit holds the acceleration along gravity, a = g ˆg, which
+17
+
+
+--- Page 18 ---
+gives gravity’s strength g. The fall is accepted if gravity alone explains the masks nearly as well as the unconstrained
+acceleration, which is checked as Lg ≤La + ηfit, with Lg and La the two fits’ losses and ηfit a tolerance;
+• Scale conversion: the world is multiplied by σ = 9.81 m/s2/ median g over the accepted falls, or by σ = 1 if there are
+none.
+The method reports the direction of gravity, the factor σ and how many falls it rests on, and for each candidate fall its frames,
+the angle between its unconstrained acceleration and ˆg, both fits’ losses, the strength g and whether the fall was accepted.
+Dynamics.
+The method fits the bodies’ initial states x0 and their free material parameters αfree by single shooting, simu-
+lating each candidate from t = 0 with F, rendering it with R and comparing it with the observations. By default, the free
+parameters are each body’s mass, its sliding friction and its contact damping ratio; since only the ratios of masses affect the
+motion, masses are taken relative to the first body’s. Every other material parameter keeps its default (Tab. 4), though the
+agent may choose to optimise any of them as well. CMA-ES solves
+min
+x0,αfree λpix Lpix(x0, αfree; Tobs) + λpose Lpose(x0, αfree; Tobs),
+where both losses are evaluated on the rollout xt = F(x0; B, G, β, t): the pixel loss on its rendering, with all objects rendered
+jointly, and the pose loss against the refined poses as targets. The method reports each body’s starting speed, the loss at the
+start and at the end of the search, the share of candidates the simulator rejected as invalid, the material values found and those
+that ended at a bound, and the best loss per generation.
+B.3. The initial algorithm
+Algorithm 1 gives A0 in terms of the methods of Section B.2, each taking the outputs of those before it, and Tab. 6 lists the
+settings it uses. Lengths are in units of the median scene depth until the gravity method rescales the world to metres. A0
+declares no contacts, so it sets every scale by registration.
+Algorithm 1 The initial algorithm A0.
+Require: low-level features Z
+Ensure: scene S and camera C
+1: divide every depth Dt and camera position by mediant,u Dt(u)
+▷the images are unchanged
+2: {Hj}j ←Asurf(Z)
+▷static surfaces
+3: for each object i, static objects first do
+4:
+(˜si, ˜pi
+tia, ˜qi
+tia) ←Ascale(Z, ˜
+Mi)
+▷registration
+5:
+{˜pi
+t, ˜qi
+t}t∈T i
+vis ←Apose(Z, ˜
+Mi, ˜si, ˜pi
+tia, ˜qi
+tia)
+▷a static object keeps one pose
+6: end for
+7: ({si, pi
+t, qi
+t}, C) ←Aref(Z, {Hj}, {˜si, ˜pi
+t, ˜qi
+t})
+▷joint visual refinement
+8: {pi
+t, qi
+t}t∈Tobs ←Aext({pi
+t, qi
+t}t∈T i
+vis) for each body i
+▷pose extrapolation
+9: Mi
+col ←Acol( ˜
+Mi, si) for each object i
+▷collision geometry
+10: (ˆg, σ) ←Agrav(Z, {Hj}, {Mi
+col, si, pi
+t, qi
+t}, C)
+▷gravity and scale
+11: multiply the world, the camera positions and every length found so far by σ
+▷to metres
+12: ({xi
+0}, αfree) ←Adyn(Z, {Hj}, {Mi
+col, si, pi
+t, qi
+t}, C, ˆg)
+▷dynamics
+13: return S, gathering the meshes, collision geometry, scales, initial states and materials of the objects, the static surfaces
+and the global parameters, and the refined camera C
+C. Low-level visual feature extraction
+This section describes how we estimate the low-level visual features of Eq. (3),
+Z =
+(︂{︁˜
+Mj, mj}︁
+j∈B∪G, ˜K,
+{︁
+Dt, [ ˜Rc
+t | ˜pc
+t]
+}︁
+t∈Tobs
+)︂
+,
+from the video alone, without access to any ground truth. Pre-trained models, none of them fine-tuned, estimate the geometry
+and cameras, identify and segment the assets of the scene, and generate and select a mesh for each object. Throughout, the
+vision-language model (VLM) is Qwen3.8 Flash-Next [42], the same model that drives the agent.
+18
+
+
+--- Page 19 ---
+Method
+Setting
+Value
+Pixel loss
+mask and depth weights λm, λd
+1, 5
+occlusion margin ϵ
+0.02
+Static surfaces
+RANSAC inlier threshold
+0.01
+prism thickness τ
+0.01
+Object scale
+CMA-ES population size
+64
+max CMA-ES generations
+60
+starts searched, of the 24
+best 4
+search range: position, scale
+half the object’s size, factor 8
+acceptance: visible IoU, depth error
+≥0.85, ≤3%
+Object pose
+CMA-ES population size
+64
+max CMA-ES generations per frame
+30
+pose loss weight λtrack
+1
+λi
+p,t, λi
+q,t
+1/(ℓi)2, 0.1
+smallest mask tracked (smaller: extrapolated)
+200 px
+Joint refinement
+max Adam steps
+500
+steps without improvement before stopping
+100
+λi
+p,t
+0.125
+λi
+q,t: orientation term’s start, relative to the mask term
+0.005
+interpenetration weight λpen
+5000
+camera bounds: shift, turn, focal length
+0.01, 0.04 rad, factor 1.15
+Pose extrapolation
+kernel
+Mat´ern-3/2
+hyperparameters
+scikit-learn defaults, fitted
+Collision geometry
+CoACD concavity threshold
+0.2
+Gravity and scale
+shortest fall Nfall, clearance γ
+5 frames, 0.05
+fit tolerance ηfit, largest tilt θmax
+0.02, 30◦
+CMA-ES population size
+64
+CMA-ES generations
+120
+Dynamics
+CMA-ES population size
+64
+CMA-ES generations
+300
+free material parameters αfree
+mass, sliding friction, damping ratio
+loss weights λpix, λpose
+1, 0.1
+λi
+p,t, λi
+q,t
+1/(ℓi)2, 1 (0 if round)
+observations rendered
+every 4th, half resolution
+loss of an invalid candidate
+106
+Table 6. The settings of A0. Lengths before the gravity method are in units of the median scene depth, and ℓi is the size of object i. Each
+is a default the agent may change.
+Geometry and cameras.
+VGGT-Omega [52] runs on all frames of the clip jointly at 512 px and gives the depth maps Dt,
+the intrinsics ˜K and the extrinsics [ ˜Rc
+t | ˜pc
+t], resampled to the input resolution and in the model’s own, unknown scale,
+together with a per-pixel depth confidence. Because estimated depth blurs across object boundaries, we remove the depth
+within 2 px of the edge of any asset’s mask.
+Assets and their masks.
+Following recent work that pairs a VLM with SAM 3 for referring video object segmentation [16],
+the assets are identified and segmented keyframe-first:
+1. Inventory: shown 16 frames spaced evenly over the clip, the VLM lists every asset the simulation needs as an individual
+instance: exactly one ground, the surface on which everything rests, and every other object, whether or not it moves. For
+19
+
+
+--- Page 20 ---
+each, it gives a short noun phrase, a one-line description that singles out this instance, and a keyframe where the asset is
+seen most fully;
+2. Grounding: SAM 3 Agent [5] segments each asset on its keyframe from its description, with the VLM proposing noun
+phrases to SAM 3 and checking the returned masks;
+3. Tracking: the SAM 3 tracker propagates each mask forwards and backwards from its keyframe, giving the masks mj
+t for
+every t ∈Tobs;
+4. Self-refinement: an empty track, or two tracks that overlap with an IoU above 0.5 over the clip, sends the asset back to the
+VLM for a more specific description and a new keyframe. The VLM also checks each track on 8 frames, with the tracked
+region outlined, for whether it covers the whole asset and nothing else, and a track that fails is segmented again. Assets
+whose tracks stay empty are discarded;
+5. Motion classification: each object is classified as dynamic if the centroid of its mask moves by more than half the square
+root of the mask’s median area from where it starts, and as static otherwise.
+Dynamic objects form B. Static objects, such as ramps, platforms and tables, join G with their mesh, and the ground joins G
+with its mask only.
+Mesh generation.
+SAM 3D Objects [8] generates each object’s mesh from a single frame, given with the object’s mask
+as its alpha channel. That frame is the one with the largest mask among those where the mask is clear of the image border
+and at most 5% of its outline is occluded; failing any, the one maximising the mask’s area times the share of its outline not
+occluded. SAM 3D’s output varies with its random seed, particularly for objects partly occluded or seen from one side, so it
+generates 10 candidate meshes per object.
+Mesh selection.
+The VLM chooses among the candidates by comparing images (Fig. 8). It is shown up to four crops of
+the object around its mask, from the generation frame and from the frames farthest from it in time where the mask covers at
+least half its generation area, together with each candidate rendered from four fixed directions. It names the candidate that
+best matches the object’s shape regardless of orientation, and that mesh, centred and scaled uniformly to fit the cube [−1, 1]3,
+becomes ˜
+Mj.
+Mesh repair.
+SAM 3D often returns thin shells, with inward-facing inner surfaces and small holes, which give a wrong
+volume and a poor convex decomposition. We fill small holes, drop closed surfaces that lie inside another, and rebuild any
+mesh that is still not closed from a voxelisation of its interior.
+Matching for evaluation.
+For evaluation only, the assets are matched one to one to the ground-truth objects by the IoU of
+their masks over the clip, requiring an IoU of at least 0.5.
+Accuracy.
+Table 7 measures the front end against the ground truth on the 286 objects that move more than 0.2 of their size
+from where they start in the 100 evaluation videos. On CLEVRER and Physion++, nearly every such object is found and
+classified dynamic. On PhysInOne, 23% are missed, all in 10 of its 34 videos. Where an object is found, its masks, mesh and
+depth are close to the truth.
+Missed objects.
+A true object counts as missed when no object of the front end matches it, that is, reaches a mask IoU of
+0.5 over the clip under a one-to-one assignment. Of the 29 moving objects missed, 27 are in PhysInOne, and Fig. 9 shows
+each video where one is missed. They fall into four kinds:
+• Merged: one object of the front end covers several true objects, so that none of them matches (17 objects). A stack of six
+boxes is found as three blocks (PhysInOne 3), a row of three books as one (22) and two spoons as one (5); a small box
+is found as part of the open box it lies in (28), and a cup as part of the stand it stands on (33). In PhysInOne 26, the four
+blocks knocked out of a wall are covered by objects that each span several blocks, classified static;
+• Not found: no object of the front end covers them (4 objects): two spoons on a perforated board (PhysInOne 15), a dark
+filing box in shadow (23), and a block in front of a stack of blocks (Physion++ 2);
+• Lost: the golf ball of PhysInOne 10 is tracked with an IoU above 0.9 for its first 18 observations, then drops into a gap
+where the image is black;
+• Brief: objects in view for only a few observations or only at the image’s edge (5 objects): three boxes of PhysInOne 27,
+each in view for 2 to 11 observations, and its ball, mostly outside the image, and the sphere of CLEVRER 12, which enters
+at a corner in the last 7 observations.
+Merging is thus the main cause: the front end segments touching groups of similar objects into fewer objects than they hold.
+The agent cannot recover a missed object, since it only sees the objects the front end gives it (Section F.5).
+20
+
+
+--- Page 21 ---
+(a) Crops of the object in frames
+(b) SAM 3D candidate meshes
+seed 0
+seed 1
+seed 2
+seed 3
+seed 4
+seed 5: selected
+seed 6
+seed 7
+seed 8
+seed 9
+Figure 8. Mesh selection for one object, a suitcase sliding down a ramp in PhysInOne 6. (a) Crops of the object in frames, with the object
+outlined and the rest of each frame dimmed. (b) SAM 3D candidate meshes, each rendered untextured from four fixed directions. The
+VLM selects seed 5.
+Moving objects (%)
+Found objects, median
+Dataset
+Objects
+Dynamic
+Static
+Missed
+Mask IoU
+Mesh F@2%
+Depth error
+CLEVRER
+120
+92
+8
+1
+0.92
+1.00
+0.13
+Physion++
+48
+92
+6
+2
+0.97
+0.78
+0.09
+PhysInOne
+118
+70
+7
+23
+0.96
+0.88
+0.28
+All
+286
+83
+7
+10
+0.94
+0.93
+0.18
+Table 7. Accuracy of the front end on the objects that move, those that move more than 0.2 of their size from where they start. Dynamic:
+found and classified dynamic. Static: found but classified static. Missed: matched to no object of the front end. Mask IoU: the track against
+the true mask over the clip. Mesh F@2%: the F-score of the selected mesh’s surface against the true one at 2% of the true mesh’s diagonal,
+after aligning both at unit size. Depth error: the median absolute error of the depth over the object’s true mask, after one scale per video, in
+object sizes.
+21
+
+
+--- Page 22 ---
+CLEVRER 12: brief
+Physion++ 2: not found
+PhysInOne 3: merged
+PhysInOne 5: merged
+PhysInOne 10: lost
+PhysInOne 15: not found
+PhysInOne 22: merged
+PhysInOne 23: not found
+PhysInOne 26: merged
+PhysInOne 27: brief
+PhysInOne 28: merged
+PhysInOne 33: merged
+Missed (truth)
+Front end
+Missed (truth)
+Front end
+each colour: one object
+striped: classified static
+Figure 9. The moving objects the front end misses, in every video where it misses one. For each video, one observation with the missed
+objects’ true masks (top), and the front end’s objects that overlap them (bottom), striped if classified static. Each object has its own colour,
+not matched between the rows. Merged: one object of the front end covers several true objects, or a true object and a static one. Not found:
+no object covers it. Lost: it is tracked, then lost. Brief: it is in view only for a few observations or at the image’s edge.
+D. Datasets
+D.1. Video selection
+Each dataset contributes to the testbed through the same two steps. We first restrict the dataset to a pool of suitable videos,
+then keep the 33 or 34 most varied videos of the pool. Development of PhysCoder used a separate set of 10 videos per dataset,
+none of which appears in the testbed.
+Diverse selection.
+Each video is described by a few descriptors, such as the number of moving objects, the peak speed or
+the background, with continuous quantities divided into bins. From each pool, we select the 33 or 34 videos that together
+cover the most bins, a maximum-coverage problem [37] that we solve exactly as an integer program; among equally covering
+subsets, we prefer the one that spreads its videos most evenly across the bins. Because rare values count as much as common
+ones, the testbed is deliberately more varied than the datasets rather than representative of them. Figure 10 compares the
+testbed with each pool.
+CLEVRER.
+We draw from the 5,000 videos of the validation split of CLEVRER [60], since the test split has no 3D
+annotations, and exclude no videos. The 14 descriptors, computed over the first 2 s of each video, cover the objects in view,
+entering and leaving, the number of collisions and the time of the first, the counts of each shape and of metal objects, the
+number of moving objects, the median mask size, and the share of masks that are missing or mislabelled.
+22
+
+
+--- Page 23 ---
+Physion++.
+Similarly, we draw from the 746 test trials of the six rigid-body scenarios of Physion++ [49]. Beyond the
+scenario, the descriptors cover the varied physical property, the scene configuration, the shape of the target, the numbers of
+visible and moving objects, the number of contacts and the time of the first, the peak speed, and the apparent size of the
+moving objects.
+PhysInOne.
+Of the 153,810 scenes reported by PhysInOne [63], only the 122,988 of the training split are released with
+rendered ground truth, so we select from this split. Within it, we first keep the 6,980 scenes whose labelled phenomena all
+involve free rigid bodies under gravity and contact alone: free fall, oblique projection, sliding to rest, rolling up and down
+slopes, collisions with fixed, stationary and moving objects, the collapse of block walls and the failure of stick supports.
+Finally, we keep the 4,188 of these whose metadata records object trajectories and lists no objects marked as interactable or
+breakable, which can have movable parts or come apart, and these scenes form the pool.
+From this pool, we select the 34 most varied scenes, on descriptors covering the phenomena, the number and shapes of
+moving objects, the static supports, the background, the type of ground, the number of recorded objects, the peak speed, the
+largest drop and the largest rotation. Each selected scene is then re-simulated to obtain reliable ground truth, as described
+below.
+D.2. Ground truth
+For every video, the ground truth consists of each object’s pose, velocity and size over the whole clip, the camera, per-frame
+masks and the list of collisions. All of these use the physics clock of the underlying simulation rather than the frame rate at
+which the video is encoded, so that reconstructions simulated in real units can be compared with the truth directly. Every clip
+is observed at 35.7 frames per second of physics time, one frame per 28 ms, for up to 2 s. The ground-truth masks and depth
+serve evaluation and the exact-input experiment (Section F.4); otherwise Z is estimated from the video (Section C).
+CLEVRER.
+Object poses come from the official annotations of the validation split, with velocities taken as finite differ-
+ences of the positions. Each object is represented by the corresponding primitive, with a half-extent of 0.2 m. Although
+CLEVRER does not publish a camera, all of its videos share one, which we place 5 m from the origin at 30◦elevation with
+a focal length of 525 px. As a check, fitting a camera freely to 26,179 annotated positions and the centroids of their masks
+recovers these values to within 1 px of focal length and 6 mm of position. The masks and depth maps are then the true
+geometry rendered through this camera.
+Physion++.
+Each trial records the meshes, scales, poses, masses, friction coefficients and camera of the scene. Objects
+lighter than the 500 kg scenery, or that travel more than 1 cm, are treated as rigid bodies and the remainder as static surfaces.
+Since the released videos are 256 px and come without depth, we draw each trial again in TDW [13] at 560 px from its
+record, placing every object where the record puts it in each frame and viewing it through the recorded camera, with the
+visual materials, which the record omits, chosen to best match the released video. The input video, masks and depth all come
+from this render. Each clip starts on the frame of the trial’s scripted push, so that the push becomes part of the initial velocity,
+and ends no later than the first appearance of the curtain that resets the scene.
+PhysInOne.
+The recorded trajectories of PhysInOne cannot serve as ground truth, because the time between frames varies
+within a clip and objects stop and restart in mid-air in some scenes. We therefore simulate each selected scene again in
+MuJoCo with a 1 ms step, keeping the meshes, collision geometry, masses, materials and cameras of the original scene. The
+simulation starts from the poses of the first frame. Thrown objects take their direction and spin from the first frames of the
+recording, with speeds fitted to the recorded path, while objects at rest are separated from anything they overlap and allowed
+to settle before the clip begins. The purpose of this step is a physically self-consistent scene rather than an exact match to the
+recording. From the resulting motion, we replay each scene in its original Unreal level to produce the input video, with the
+level’s textures and lighting, and render the masks and depth directly from the simulated geometry.
+E. Evaluation metrics
+Matching and alignment.
+The moving objects of Z are matched to the ground truth by the overlap of their masks over the
+clip (Section C). A reconstruction has its own world frame and need not have metric scale, so we compare it with the truth
+through the camera at the first observation. The reconstructed and the true object centres are each expressed in their own
+camera’s coordinates, and one scale factor k is fitted by least squares so that the reconstructed centres best overlap the true
+ones at t = 0. Every reconstructed position in the clip is then scaled by k in camera coordinates and placed in the true world
+through the true camera,
+x ↦→[Rc
+0 | pc
+0]−1(︁
+k [ ˆRc
+0 | ˆpc
+0] x
+)︁
+,
+23
+
+
+--- Page 24 ---
+0
+25
+2
+3
+4
+5
+6
+Objects in view
+0
+25
+0
+1
+2
+3
+Objects entering
+0
+40
+0
+1
+2
+3
+Collisions
+0
+25
+≤0.5
+0.5–1
+1–1.5
+1.5–2
+none
+First collision (s)
+0
+25
+1
+2
+3
+4
+Objects moving
+0
+20
+0
+1
+2
+3
+4
+Metal objects
+0
+20
+0
+1
+2
+3
+Spheres
+0
+25
+0
+1
+2
+3
+Cubes
+0
+25
+0
+1
+2
+3
+Cylinders
+0
+15
+≤1.4k
+1.4k–1.7k
+1.7k–2.1k
+>2.1k
+Median mask size (px)
+0
+15
+bouncy platform
+bouncy wall
+friction collision
+friction platform
+mass collision
+mass dominoes
+Scenario
+0
+15
+bowl
+cone
+cube
+cylinder
+dumbbell
+pentagon
+pipe
+pyramid
+Target shape
+0
+25
+2
+3
+4
+5
+6
+7
+8
+Objects
+0
+25
+2
+3
+4
+5
+6
+7
+8
+Objects visible
+0
+20
+≤0.5
+0.5–1
+1–1.5
+1.5–2
+none
+First contact (s)
+0
+20
+Q1
+Q2
+Q3
+Q4
+Varied property (quartile)
+0
+50
+1
+2
+Objects moving
+0
+40
+0
+1
+2
+3
+Contacts
+0
+20
+≤0.94
+0.94–1.9
+1.9–2.5
+>2.5
+Peak speed (m/s)
+0
+15
+≤191
+191–512
+512–936
+>936
+Moving objects' size (px)
+0
+20
+free fall
+projectile
+sliding to rest
+roll down
+roll up
+hits fixed
+hits stationary
+hits moving
+wall collapse
+support fails
+Phenomenon present
+0
+30
+box
+round
+cylinder
+elongated
+irregular
+Moving object shape
+0
+20
+1
+2
+3
+4
+5
+Moving objects
+0
+40
+1
+2
+3
+Number of phenomena
+0
+20
+0
+1
+2
+3
+Static supports
+0
+30
+≤6
+6–8
+8–11
+>11
+Recorded objects
+0
+20
+≤2.9
+2.9–4
+4–5.6
+>5.6
+Peak speed (m/s)
+0
+20
+≤0.28
+0.28–0.84
+0.84–1.5
+>1.5
+Largest drop (m)
+0
+15
+≤144
+144–286
+286–453
+>453
+Largest rotation (deg)
+CLEVRER
+Physion++
+PhysInOne
+% of videos in each bin
+Pool
+Testbed (33 or 34 videos)
+Figure 10. The testbed is deliberately more varied than each pool. Each panel is one of the descriptors used for selection, and shows
+the share of videos in each bin, for the pool and for the testbed. Continuous descriptors are binned at the pool’s quartiles and labelled by
+their value ranges, so the pool’s bars are equal there.
+where [ ˆRc
+0 | ˆpc
+0] and [Rc
+0 | pc
+0] are the reconstructed and true extrinsics.
+24
+
+
+--- Page 25 ---
+Metrics.
+Each length is divided by the object’s size ℓi, the largest extent of its true mesh, and each metric is taken over the
+observations of the clip and the moving objects:
+• Position: the RMSE of the object centres;
+• Depth: the RMSE of the component of the position error along the true camera’s optical axis;
+• Velocity: the RMSE of the linear velocities;
+• Scale: the relative error of the objects’ sizes after alignment,
+1
+|B|
+∑︁
+i∈B⃓⃓k ˆℓi/ℓi −1⃓⃓, where ˆℓi is the largest extent of the
+reconstructed mesh si ˜
+Mi;
+• Chamfer distance: between the true mesh at the true pose and the reconstruction’s own mesh at its pose, so that it also
+counts errors of the generated shape. Each surface is sampled at 2000 points, and the distance is the mean of the two
+directed mean nearest-neighbour distances between the samples, averaged over the observations and objects;
+• Collision F1: simulated and true collisions, each the onset of contact between two objects closer than 1 cm, at least one of
+them moving and neither of them the ground, are matched one to one by the pair of objects involved, earliest first, whatever
+their timing;
+• Mask IoU: the IoU of each object’s rendered and true masks in each observation, averaged over the observations and
+objects. Rendered pixels where the truth shows another object, other than the ground, are not counted against the object,
+since it may be hidden there, and observations where neither mask shows the object are skipped.
+Table 8 adds three further metrics:
+• Collision F1 within 0.5 s: as collision F1, but a pair of collisions is matched only if their times differ by at most 0.5 s;
+• ASSD: the average symmetric surface distance [19] between the boundaries ∂ˆmi
+t and ∂mi
+t of each object’s rendered and
+true masks,
+ASSD =
+∑︁
+u∈∂ˆ
+mi
+t d(u, ∂mi
+t) + ∑︁
+u∈∂mi
+t d(u, ∂ˆmi
+t)
+|∂ˆmi
+t| + |∂mi
+t|
+,
+with d(u, ∂) the distance in pixels from u to the nearest pixel of ∂, averaged over the observations and objects where both
+masks are non-empty, with hidden pixels left out as for mask IoU;
+• Mask F1 at an IoU of 0.75: each object in each observation counts as a true positive if its mask IoU is at least 0.75, and
+otherwise as a false positive if it is rendered and a false negative if it is seen.
+Each metric is computed per video, and the tables report its median over the videos with a result, except collision F1, which
+is taken over the videos with true collisions and counts a missing result as 0.
+Speed.
+The speed in Tab. 2 is the median time a method takes to reach a target score, set for each video in three steps: (i)
+the median is taken of the six methods’ best scores on the video; (ii) the target is A0’s score plus 90% of the way from it to
+that median; (iii) a method’s time on the video is the minute at which its best score so far first reaches the target, or 30, the
+length of a session, if it never does. The speed is the median of these times over the videos. In Fig. 3, a video on which A0
+found no result counts as 0 for A0’s mask IoU, and is left out of the error ratios, which would have nothing to divide by.
+F. Additional analysis
+F.1. Results per dataset
+Table 8 splits the results by dataset. Besides the metrics of the main paper, it reports collision F1 with collisions matched
+only within 0.5 s of each other, the average symmetric surface distance (ASSD) between rendered and true mask boundaries,
+and mask F1 at an IoU threshold of 0.75, with each method’s mean rank over them.
+25
+
+
+--- Page 26 ---
+Single objects, 3D
+Pairs
+2D
+Further metrics
+Method
+Pos. ↓
+Depth ↓
+Vel. ↓
+Scale ↓
+Chamfer ↓
+Coll. F1 ↑
+IoU ↑
+@0.5 s ↑
+ASSD ↓
+F1@.75 ↑
+Rank ↓
+CLEVRER
+A0, run once
+1.80
+0.84
+1.85
+0.061
+1.14
+0.67
+0.48
+0.67
+14.7
+0.36
+2.2
+Video-only agent
+2.94
+1.53
+1.81
+0.280
+2.12
+0.67
+0.42
+0.67
+13.7
+0.20
+2.6
+PhysCoder
+0.96
+0.49
+1.25
+0.052
+0.52
+0.67
+0.64
+0.67
+6.9
+0.59
+1.2
+Physion++
+A0, run once
+2.26
+0.34
+3.90
+0.153
+1.63
+0.58
+0.26
+0.58
+12.4
+0.00
+2.5
+Video-only agent
+1.69
+0.86
+3.81
+0.219
+1.08
+0.67
+0.16
+0.67
+20.0
+0.00
+2.4
+PhysCoder
+0.91
+0.27
+1.67
+0.103
+0.43
+0.67
+0.62
+0.67
+6.7
+0.17
+1.1
+PhysInOne
+A0, run once
+1.64
+0.62
+4.43
+0.220
+1.12
+0.17
+0.37
+0.00
+13.4
+0.14
+5.3
+Video-only agent
+2.54
+1.05
+3.51
+0.357
+2.01
+0.00
+0.14
+0.00
+41.1
+0.00
+7.0
+w/o A, structure
+2.04
+0.88
+3.84
+0.327
+1.38
+0.17
+0.44
+0.00
+15.2
+0.28
+5.4
+w/o A
+3.11
+1.59
+5.49
+0.650
+3.00
+0.00
+0.26
+0.00
+32.2
+0.11
+7.5
+w/o E, f
+1.34
+0.62
+3.57
+0.209
+1.04
+0.40
+0.43
+0.07
+12.6
+0.25
+3.7
+w/o f
+1.15
+0.45
+3.27
+0.218
+0.86
+0.31
+0.54
+0.20
+9.5
+0.25
+2.5
+w/o E
+1.10
+0.71
+3.14
+0.204
+0.78
+0.25
+0.51
+0.15
+11.1
+0.26
+2.6
+PhysCoder
+1.10
+0.63
+3.28
+0.163
+0.72
+0.22
+0.56
+0.15
+7.8
+0.37
+2.0
+Table 8. Every metric, per dataset. The rows and the first seven metrics are those of Tabs. 1 and 2, split by dataset, with the ablations
+on PhysInOne only. Medians over each dataset’s evaluation videos; collision F1 is over the videos with true collisions. Further metrics:
+collision F1 within 0.5 s, ASSD between rendered and true mask boundaries in pixels, and mask F1 at an IoU threshold of 0.75. Rank is
+each row’s mean rank over the 10 metrics within its dataset. Best in bold, runner-up underlined, within each dataset.
+F.2. Collision accuracy
+Collision F1 in Tabs. 1 and 2 counts contacts between two objects, at least one of them moving, and leaves out the ground,
+on which most objects land, bounce or come to rest. Here we count the ground too: the onset of contact between a moving
+object and the ground is a collision, for the ground truth and the reconstruction alike. For the ground truth, these onsets
+are read from the true poses with the same rule as the other collisions, and for a reconstruction, from its own ground plane.
+Figure 11 shows the resulting F1 as the timing tolerance shrinks from 2 s to 0, and Tab. 9 gives it at five tolerances, with the
+area under each curve (AUC) as a share of the whole. Medians are over every evaluation video of each dataset, and a video
+without true contacts scores 1 if the reconstruction predicts none.
+With the ground counted, PhysCoder has the highest AUC on PhysInOne and Physion++, and on PhysInOne it is the only
+method that keeps some accuracy within 0.1 s. On CLEVRER, whose objects rest on the floor from the first frame, the objects
+of A0 and PhysCoder settle onto it over the first frames, and these contacts count as false collisions. The video-only agent
+therefore has the highest AUC there, although PhysCoder keeps its accuracy to the tightest tolerances.
+26
+
+
+--- Page 27 ---
+0.0
+0.5
+1.0
+1.5
+2.0
+Timing tolerance (s)
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Collision F1 with the ground
+CLEVRER (33 videos)
+0.0
+0.5
+1.0
+1.5
+2.0
+Timing tolerance (s)
+PhysInOne (34 videos)
+0.0
+0.5
+1.0
+1.5
+2.0
+Timing tolerance (s)
+Physion++ (33 videos)
+PhysCoder
+A0
+Video-only
+w/o A, structure
+w/o A
+w/o E, f
+w/o f
+w/o E
+Figure 11. Collision F1 with the ground counted, against the timing tolerance, from 2 s down to 0, per dataset. Each curve is the
+median over the dataset’s evaluation videos.
+Collision F1 with the ground, within
+Method
+2 s
+1 s
+0.5 s
+0.25 s
+0.1 s
+AUC ↑
+CLEVRER
+A0, run once
+0.50
+0.50
+0.50
+0.40
+0.22
+0.469
+Video-only agent
+0.67
+0.67
+0.67
+0.50
+0.40
+0.611
+PhysCoder
+0.50
+0.50
+0.50
+0.50
+0.50
+0.490
+PhysInOne
+A0, run once
+0.33
+0.33
+0.19
+0.03
+0.00
+0.265
+Video-only agent
+0.20
+0.17
+0.00
+0.00
+0.00
+0.122
+w/o A, structure
+0.37
+0.29
+0.16
+0.10
+0.00
+0.254
+w/o A
+0.23
+0.17
+0.00
+0.00
+0.00
+0.137
+w/o E, f
+0.45
+0.39
+0.29
+0.24
+0.00
+0.363
+w/o f
+0.50
+0.50
+0.40
+0.20
+0.00
+0.426
+w/o E
+0.52
+0.52
+0.38
+0.09
+0.00
+0.435
+PhysCoder
+0.52
+0.52
+0.40
+0.26
+0.23
+0.440
+Physion++
+A0, run once
+0.67
+0.44
+0.40
+0.40
+0.00
+0.485
+Video-only agent
+0.67
+0.67
+0.50
+0.40
+0.33
+0.562
+PhysCoder
+0.67
+0.67
+0.60
+0.40
+0.40
+0.600
+Table 9. Collision F1 with the ground counted, within five timing tolerances, and the area under the curve of Fig. 11 over 0 to 2 s, as a
+share of the whole. Best in bold, runner-up underlined, within each dataset.
+27
+
+
+--- Page 28 ---
+F.3. Qualitative results
+Figures 12 to 14 show further evaluation videos in the layout of Fig. 5: the input on top, then A0, PhysCoder and the video-
+only agent, each method’s returned submission simulated from t = 0 and drawn through the camera, with the true moving
+objects outlined in every row. The videos are chosen among those where PhysCoder’s mask IoU improves most on A0’s;
+Section F.5 shows failures.
+Input
+t = 0 s
+t = 1 s
+t = 2 s
+A0
+PhysCoder
+Video-only
+t = 0 s
+t = 1 s
+t = 2 s
+t = 0 s
+t = 1 s
+t = 2 s
+Input
+t = 0 s
+t = 1 s
+t = 2 s
+A0
+PhysCoder
+Video-only
+t = 0 s
+t = 1 s
+t = 2 s
+t = 0 s
+t = 1 s
+t = 2 s
+CLEVRER, sample 1
+CLEVRER, sample 2
+CLEVRER, sample 3
+CLEVRER, sample 4
+CLEVRER, sample 5
+CLEVRER, sample 6
+Figure 12. Further results on CLEVRER.
+28
+
+
+--- Page 29 ---
+Input
+t = 0 s
+t = 0.3 s
+t = 2 s
+A0
+PhysCoder
+Video-only
+t = 0 s
+t = 1 s
+t = 2 s
+t = 0 s
+t = 1 s
+t = 2 s
+Input
+t = 0 s
+t = 1 s
+t = 2 s
+A0
+PhysCoder
+Video-only
+t = 0 s
+t = 1 s
+t = 2 s
+t = 0 s
+t = 1 s
+t = 2 s
+PhysInOne, sample 3
+PhysInOne, sample 4
+PhysInOne, sample 5
+PhysInOne, sample 6
+PhysInOne, sample 7
+PhysInOne, sample 8
+Figure 13. Further results on PhysInOne.
+29
+
+
+--- Page 30 ---
+Input
+t = 0 s
+t = 1 s
+t = 2 s
+A0
+PhysCoder
+Video-only
+t = 0 s
+t = 1 s
+t = 2 s
+t = 0 s
+t = 0.4 s
+t = 0.8 s
+Input
+t = 0 s
+t = 1 s
+t = 2 s
+A0
+PhysCoder
+Video-only
+t = 0 s
+t = 1 s
+t = 2 s
+t = 0 s
+t = 1 s
+t = 2 s
+Physion++, sample 1
+Physion++, sample 2
+Physion++, sample 3
+Physion++, sample 4
+Physion++, sample 5
+Physion++, sample 6
+Figure 14. Further results on Physion++.
+30
+
+
+--- Page 31 ---
+F.4. Results with exact inputs
+To separate the errors that come from the estimated inputs from those of the method itself, we run PhysCoder again on the
+100 evaluation videos with Z taken from the ground truth instead of estimated from the video. The masks, depth maps and
+cameras are the true ones, depth is in metres, and each object’s mesh ˜
+Mi is its true mesh. The method is unchanged: the
+same agent, harness, initial algorithm A0 and library, with one 30-minute session per video. Only the description of Z in the
+agent’s instructions changes, to say that it is exact and in metres.
+Inputs.
+The exact Z keeps the structure of the estimated one, so that the two differ only in accuracy:
+• Ground: the floor on CLEVRER and Physion++; on PhysInOne, the largest level static surface within 15 cm of the lowest
+one;
+• Static objects: every static object of the scene on Physion++, and on PhysInOne, every static object that covers at least 1%
+of the frame. CLEVRER has none;
+• Moving and static labels: an object is labelled dynamic if it moves more than 0.2 of its size from where it starts, the rule
+used for the front end’s accuracy (Section C), and static otherwise.
+Results.
+Table 10 compares the two inputs. With exact inputs, PhysCoder’s median position error falls from 0.99 to 0.35
+object sizes and its Chamfer distance from 0.56 to 0.17, while its mask IoU rises from 0.62 to 0.78. Per video, PhysCoder’s
+position error is lower with exact inputs on 85 of the 100 videos. Most of PhysCoder’s error on estimated inputs thus comes
+from Z rather than from the search. A0 gains less, from 1.72 to 1.08. The agent’s gain over A0 is therefore larger with exact
+inputs: PhysCoder’s median position error is a third of A0’s, where it is 0.58 of it on estimated inputs. Section F.5 discusses
+the 19 videos on which PhysCoder’s position error remains above one object size.
+31
+
+
+--- Page 32 ---
+Method, inputs
+Pos. ↓
+Depth ↓
+Vel. ↓
+Scale ↓
+Chamfer ↓
+Coll. F1 ↑
+Mask IoU ↑
+All
+A0, estimated
+1.72
+0.78
+2.65
+0.119
+1.13
+0.50
+0.44
+A0, exact
+1.08
+0.44
+1.99
+0.020
+0.64
+0.67
+0.53
+PhysCoder, estimated
+0.99
+0.50
+1.76
+0.107
+0.56
+0.67
+0.62
+PhysCoder, exact
+0.35
+0.16
+1.05
+0.007
+0.17
+0.67
+0.78
+CLEVRER
+A0, estimated
+1.80
+0.84
+1.85
+0.061
+1.14
+0.67
+0.48
+A0, exact
+2.28
+0.86
+2.16
+0.036
+1.03
+0.67
+0.53
+PhysCoder, estimated
+0.96
+0.49
+1.25
+0.052
+0.52
+0.67
+0.64
+PhysCoder, exact
+0.38
+0.19
+0.73
+0.009
+0.17
+0.80
+0.82
+Physion++
+A0, estimated
+2.26
+0.34
+3.90
+0.153
+1.63
+0.58
+0.26
+A0, exact
+0.35
+0.21
+2.20
+0.010
+0.21
+0.67
+0.58
+PhysCoder, estimated
+0.91
+0.27
+1.67
+0.103
+0.43
+0.67
+0.62
+PhysCoder, exact
+0.18
+0.07
+1.18
+0.003
+0.14
+0.93
+0.78
+PhysInOne
+A0, estimated
+1.64
+0.62
+4.43
+0.220
+1.12
+0.17
+0.37
+A0, exact
+0.60
+0.30
+1.90
+0.026
+0.33
+0.50
+0.52
+PhysCoder, estimated
+1.10
+0.63
+3.28
+0.163
+0.72
+0.22
+0.56
+PhysCoder, exact
+0.35
+0.20
+1.74
+0.016
+0.25
+0.67
+0.66
+Table 10. With exact inputs, PhysCoder’s errors fall by about two thirds. A0 and PhysCoder on the front end’s estimated inputs (the
+runs of Tab. 1) and on exact inputs, over all 100 evaluation videos and per dataset. Medians over the videos where a row has a result;
+collision F1 is over the videos with true collisions, a missing result counting 0. Units as in Tab. 1.
+F.5. Analysis of failures
+Much of PhysCoder’s error comes from its inputs: with exact inputs, its median position error falls to about a third (Sec-
+tion F.4). Per object, its error also grows with the error of the estimated depth and masks (Fig. 15), with Spearman’s ρ of 0.39
+and 0.25 for position. We examined the 25 videos on which PhysCoder fails most visibly, through their renders, metrics and
+session transcripts. Five causes recur:
+• Objects missed or held still: the front end misses stacks of similar objects and thin objects, as in 8 of the 12 PhysInOne
+videos, and its motion classification marks as static objects that move only a little. The agent cannot recover either. In
+sample 1 of Fig. 16, a stack of six boxes is found as three blocks;
+• Wrong depth: the depth under an object is missing or far off in 6 videos. In sample 2, it makes a falling knife rise by 0.3 m,
+a path no simulation can follow, and in samples 3 and 6, objects’ depth is off by one to three object sizes;
+• World scale: A0 takes the world’s scale from free falls, and rolling objects taken for falls, or real falls it rejects, leave the
+scale wrong in 6 videos;
+• Camera drift: CLEVRER’s camera is still, but the estimated cameras turn by up to 19◦over a clip, and drift goes with
+lower mask IoU (Spearman’s ρ = −0.49), as in sample 5 of Fig. 17;
+• Interpenetration: under estimated depth, objects start a median of 0.38 of their scale inside the fitted ground. A0’s joint
+refinement removes this mostly by shrinking them, which lowers mask IoU in 88 of 100 runs.
+In each of these samples, PhysCoder follows the true objects closely once given exact inputs (the last two rows of Figs. 16
+and 17).
+32
+
+
+--- Page 33 ---
+With exact inputs.
+The input errors disappear, and 19 videos keep a position error above one object size. Nine are Phys-
+ion++ scenes with platforms, where A0 misplaces at least one platform. In sample 4 of Fig. 16, one of these, the target stays
+on the box instead of dropping onto the mat; we have not tested whether the simulator or the search is at fault. On PhysInOne,
+A0 misplaces large static objects that are only partly in view, such as houses and walls, and the agent tends to move them out
+of view rather than correct them.
+10−2
+10−1
+100
+10−1
+100
+101
+Position RMSE (sizes) ↓
+ρ +0.39
+10−2
+10−1
+10−1
+100
+101
+ρ +0.25
+10−2
+10−1
+100
+Relative depth error ↓
+10−1
+100
+Chamfer distance (sizes) ↓
+ρ +0.34
+10−2
+10−1
+Mask error, 1 − IoU ↓
+10−1
+100
+ρ +0.23
+A0
+PhysCoder
+objects (PhysCoder)
+Figure 15. Error grows with the error of the inputs. Per true moving object, position RMSE and Chamfer distance against the relative
+error of the estimated depth and the mask error of the front end, as medians over bins with the middle 50% shaded; ρ is PhysCoder’s
+Spearman correlation.
+33
+
+
+--- Page 34 ---
+Input
+t = 0 s
+t = 1 s
+t = 2 s
+A0
+PhysCoder
+A0, exact
+PhysCoder, exact
+t = 0 s
+t = 1 s
+t = 2 s
+Input
+t = 0 s
+t = 1 s
+t = 2 s
+A0
+PhysCoder
+A0, exact
+PhysCoder, exact
+t = 0 s
+t = 1 s
+t = 2 s
+Sample 1: objects missed
+Sample 2: wrong depth
+Sample 3: wrong depth
+Sample 4: not caused by the inputs
+Figure 16. Failures by cause, on estimated and on exact inputs. Each sample is titled with its cause; the last two rows rerun A0 and
+PhysCoder with exact inputs. In sample 1 (PhysInOne), the front end finds a stack of six boxes as three blocks, which stay together; with
+exact inputs, each box is found. In sample 2 (PhysInOne), the estimated depth makes the falling knife rise, and PhysCoder’s knife leaves
+the view by 1 s; with exact inputs, it lies inside its outline on the table, where it is dark on dark. In sample 3 (Physion++), the cone’s depth
+is off by about three object sizes, and it never reaches the mat; with exact inputs, it rolls off the box onto the mat. In sample 4 (Physion++),
+the target stays on the box instead of dropping onto the mat, on exact inputs too.
+34
+
+
+--- Page 35 ---
+Input
+t = 0 s
+t = 1 s
+t = 2 s
+A0
+PhysCoder
+A0, exact
+PhysCoder, exact
+t = 0 s
+t = 1 s
+t = 2 s
+Sample 5: camera drift
+Sample 6: wrong depth
+Figure 17. Failures by cause on CLEVRER. In sample 5, the estimated camera turns by 9◦over the clip, and after its collision the
+cylinder in the red outline ends far to the right for A0 and PhysCoder. In sample 6, two objects’ depth is off by about one object size, and
+PhysCoder’s yellow cube pushes the purple cylinder along, which in the video stays put. With exact inputs, PhysCoder keeps every object
+on its outline in both.
+F.6. What the agent changes
+In the 25 sessions of Section F.5, the agent’s most common changes were:
+• Contact constraints (18 sessions): seating objects on the ground, which corrects their depth and scale where the estimated
+depth is wrong;
+• Skipping the joint refinement (13 sessions), or weakening it;
+• World scale (6 sessions): for example, a stricter free-fall test;
+• Staged dynamics fits: fitting objects or phases of the motion one at a time before a joint fit;
+• New steps: for example, fitting a support that no mask covers as a slab (PhysInOne 31).
+F.7. An example session
+Figure 18 and Tab. 11 follow the session of PhysCoder on PhysInOne 10, sample 1 of Fig. 5, in which a ball and a bottle
+hit a tilted slab and roll off its edge. A0 scores 0.461. The agent first reads the feedback table, which shows that the two
+moving objects are the problem: “The two moving bodies o6/o7 are the big losses (IoU 0.04/0.0).” It then follows the
+diagnostics back through the algorithm to the first step that fails: “o7’s very first step (scale.search) already fails: IoU 0,
+depth nan.” The registration’s images show the fitted mesh drawn nowhere near the object’s mask, so the agent declares
+from the frames where each object touches the ground, and contact rescaling (Section B.2) sets their scales instead. The next
+run’s diagnostics show that this worked, but also that a later step undoes it: “Contact anchors worked (track o7: 0→0.74!)
+but vis ref glob.refine wrecks the moving bodies (0.74→0.18).” The agent then keeps, for each moving object,
+whichever of the tracked and the refined poses fits better. Later it writes new code, which runs several dynamics fits and
+keeps the one whose rendering best matches the masks, after finding that a fit with a lower loss scored worse. The agent ends
+the session after 27 minutes, and the harness returns its best submission, at 0.552.
+35
+
+
+--- Page 36 ---
+0
+5
+10
+15
+20
+25
+Minutes into the session
+0.45
+0.50
+0.55
+Score e
+1
+2
+3
+4
+5
+best so far
+submission
+A0
+returned
+Figure 18. The score of every submission in the example session on PhysInOne 10, with the best so far. The numbers mark the episodes
+of Tab. 11, and the circle the submission the harness returns.
+Minutes
+What the agent read
+What it changed
+e
+0–5.2
+The feedback table: the two moving objects
+have IoU 0.04 and 0. The registration’s diag-
+nostics: the bottle’s fit has IoU 0 and fails its
+acceptance test even with more restarts, and its
+images show the fitted mesh drawn nowhere
+near the mask.
+Declares that the ball touches the ground at
+frame 15 and the bottle at frame 25, read from
+the frames.
+0.476
+5.2–6.1
+Tracking now fits the bottle with IoU 0.74, but
+the joint refinement lowers the moving objects’
+IoU to 0.18 and 0.12.
+Keeps, for each moving object, whichever of
+the tracked and the refined poses fits better,
+and raises the weight of the dynamics fit’s pose
+term.
+0.507
+6.1–10.4
+A two-stage dynamics fit reaches a lower loss
+but a lower score.
+Writes code that runs several dynamics fits and
+keeps the one whose rendering best matches the
+masks, fixes a bug in it, and adds rolling friction
+to the searched materials.
+0.480, 0.507, 0.509
+10.4–13.0
+The poses tracked in the last frames, where the
+objects are barely visible, have IoU 0, yet they
+pull the dynamics fit.
+Leaves those frames out of the dynamics fit’s
+pose targets, and adds a longer search.
+0.552
+13.0–27.3
+The scores of further candidates.
+Adds more candidate fits, and anchors the ball
+at frame 1 instead, which it reverts. None does
+better.
+0.512–0.552
+Table 11. The episodes of the example session on PhysInOne 10: what the agent read, what it changed, and the scores of the resulting
+submissions.
+G. Contemporaneous work
+Agentic RSR [33] has a coding agent rebuild a robot workspace in MuJoCo from video, recovering metric scale from the
+known robot model and refining the scene from visual feedback. 4DCodeBench [45] benchmarks coding agents that recon-
+struct a video as a self-contained program. Across eighteen models, it finds that dynamics are reconstructed consistently
+worse than appearance and static geometry, and that most solutions script the motion analytically rather than simulating it.
+Like the agents of Section 2, both write programs that describe the scene, whereas our work places its emphasis on the
+method that reconstructs the scene from the video. Some of the methods of Section 2 rely on information that a monocular
+video does not provide. Agentic Real2Sim [6], for instance, takes its geometry from stereo depth and camera calibration
+and the robot’s motion from its recorded trajectories. Moreover, in these pipelines the language model does not change the
+algorithm. Agentic Real2Sim sets the physical parameters from a VLM’s priors rather than fitting them to the video, and
+in PhysMind [59] a VLM calls the segmentation, mesh reconstruction and tracking models, but always in the same order.
+36
+
+
+--- Page 37 ---
+Finally, AgentSTAR [36], which has a VLM bound the search regions of a gradient-free pose optimiser, shows in its ablations
+that removing either the numerical tools or the VLM’s guidance substantially increases tracking error. This is consistent with
+our design, in which the agent leaves every scene value to numerical methods.
+H. Agent harness and model serving
+Sessions.
+Each session runs Claude Code (version 2.1.318) as the agent π, in a sandbox made for the video. The sandbox
+holds the method as a git repository of its own, with the initial algorithm A0 and the library of Section B, a document of the
+interface to F, R, E and Z, and the instructions the agent reads first, program.md. The agent may edit only the algorithm
+and the library, and runs Ak with one fixed command, which stops a run after 30 minutes. Every run that reaches the end of
+Ak is a submission, scored at once by E, and its record, with the inputs, outputs and diagnostics of every step, stays readable
+for the rest of the session. Before the session starts, the harness runs A0 once and submits its result, so that the agent starts
+from a scored reconstruction. The session itself starts with a single instruction, “Read program.md and follow it: do the
+setup, then improve the scene until the time is up.” It ends after 30 minutes of wall-clock time, and the harness then returns
+the submission with the highest score e, without running anything again.
+Tools and isolation.
+The agent has four of Claude Code’s tools, which run shell commands and read, edit and write files.
+Web access, skills, slash commands and external tool servers are turned off. Each session runs in a bubblewrap jail, which
+shows the agent only its sandbox, the low-level features of its video, the Python environment and Claude Code itself, so that
+it cannot see other videos, other sessions or the ground truth. After every tool call, a hook shows the agent the time used, the
+time left and its best submission so far.
+Model and serving.
+The agent’s model is Qwen3.8 Flash-Next [42] in its FP8 release, at medium reasoning effort. We
+serve it with vLLM 0.33 [29] and point Claude Code at vLLM’s Anthropic-compatible endpoint, mapping every model tier
+that Claude Code uses to this model, so that the whole session runs on it. vLLM serves the model on two GPUs with tensor
+and expert parallelism, a context of 262,144 tokens, an FP8 key-value cache, prefix caching, and speculative decoding of
+three tokens with the model’s multi-token prediction head, and parses tool calls with its qwen3 coder parser. The chat
+template is Qwen’s own with one change. Claude Code sends the clock as a system message after each tool result, whereas
+the original template accepts system messages only at the start of a conversation, so vLLM would merge all of them into the
+opening system prompt, far from the turns they belong to. Our template instead renders each where it occurs.
+Hardware.
+Each run uses two NVIDIA GH200 superchips.
+Video-only baseline.
+The video-only baseline runs in the same harness, with the same model, tools, jail and time limits.
+Its sandbox holds the frames and the meshes instead of Z and the library, and no result of A0 is submitted for it.
+Released code.
+The code, at https://github.com/davidfox-66/PhysCoder and linked from the project page,
+contains the harness, the scripts that set up the environments and serve the model with the settings above, and the chat
+template.
+37
