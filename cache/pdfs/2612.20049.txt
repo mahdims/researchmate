@@ -1,0 +1,2074 @@
+--- Page 1 ---
+Marlin: Adaptive Sampling for Systems Optimization
+Johannes Freischuetz1
+Venkatesh Emani2
+Shivaram Venkataraman1,3
+University of Wisconsin – Madison1
+Microsoft – Gray Systems Lab2
+ETH Zurich3
+Abstract
+Artificial intelligence (AI)-driven code evolution is increas-
+ingly used to automate the process of improving systems, but
+current methods are not well suited to the realities of systems
+optimization. In particular, systems evaluations are expen-
+sive and noisy. Performance can vary significantly between
+repeated runs on the same machine, across workloads, and
+across nominally identical machines. This variability only
+increases as current methods attempt to distribute evaluations
+across machines. Current frameworks do not reliably repeat
+evaluations, which allows lucky or machine-specific measure-
+ments to promote programs that later regress. We present
+Marlin, a variability and cost aware sampling and search
+strategy for automated systems optimization. Marlin models
+how each measurement depends on the program, the machine,
+and the workload, and splits its evaluation budget between
+remeasuring existing programs and generating new programs.
+We integrate Marlin into Darwin and ShinkaEvolve, two
+evolutionary search frameworks, and evaluate its ability to
+find generalizable performance improvements across 5 open-
+source production systems. On systems with high measure-
+ment variability, Marlin’s improvements are 1.9 to 5.8 times
+those of distributed search with the same budget. On low-
+variability systems, where existing policies perform well, it
+roughly matches or slightly beats the best search baseline.
+1
+Introduction
+LLM-driven evolutionary search is being widely deployed
+to improve performance across software systems, ranging
+from GPU kernels [26,27,36,43], CPU or cluster scheduling
+policies [6, 11, 36], caching and congestion-control heuris-
+tics [10,11], database and LLM-serving components [5,18,
+37], and warehouse-scale production code [28]. Building on
+early successes in algorithmic discovery [30,36,40], modern
+frameworks [2,22,31,41] pair language-model mutations with
+automated evaluators to iteratively improve a target metric.
+Figure 2 shows this loop. The framework maintains a program
+archive (❶), starting with the initial program. The search strat-
+egy (❷) selects a parent and hands it to an agent for program
+mutation (❸), producing a new program. An evaluator checks
+this program (❹) for correctness and benchmarks it on work-
+loads (❺), returning a performance score to the archive to
+guide future selections.
+Applying code evolution to improve large end-to-end sys-
+tems that run on the cloud has significant promise. Even
+modest improvements (e.g., 5–10%) can save millions of
+During search
+Rerun on 100 VMs
+Failed
+MAP-Elites
+Greedy
+1x
+1.5x
+2x
+Speedup
+Figure 1: Final-program speedups from ten distributed MAP-
+Elites and ten greedy sched_ext evolutions on 10 VMs, mea-
+sured during search (hollow) and rerun on 100 identical VMs
+(filled). All perform worse than predicted. Six are slower than
+the original, and one stalls the scheduler.
+Search
+Strategy
+Evaluated
+Program
+Program
+Mutation
+Program
+Archive
+Evaluator
+Workload
+Figure 2: Modern evolution framework [22,36,41,43].
+dollars when deployed at scale [17, 37]. However, for such
+deployments, it is crucial that the code changes found are
+reliable and robust across workloads and machines. Finding
+robust improvements is hard for two reasons. First, evalua-
+tions are expensive. Compiling a full system, warming state,
+and running realistic benchmarks can take minutes to hours
+per candidate [3,6,11,16,44]. For instance, in our experiments,
+benchmarking each new version of the sched_ext Cosmos
+CPU scheduler on its 12 workloads takes 22 minutes on aver-
+age. Running just 100 iterations serially takes about 37 hours.
+Second, a single measurement is unreliable. Speed may differ
+between nominally identical cloud virtual machines (VMs)
+and from run to run due to hardware heterogeneity, OS state,
+virtualization overheads, and multitenancy [16,19,24,32,34],
+and the variability changes across workloads [12, 16, 20].
+We call the differences between machines and between runs
+machine variability, and the dependence on the workload
+workload sensitivity.
+Existing frameworks can address one of these problems, but
+not both. To search quickly, they spread evaluations across
+many machines [21, 22, 36, 40]. With distributed search, a
+program’s score also depends on which machine ran it, so the
+1
+arXiv:2612.20049v1  [cs.OS]  12 Dec 2026
+
+
+--- Page 2 ---
+Explored Program
+Lucky Measurement
+Best Program
+Unexplored Program
+2
+3
+4
+6
+1
+8
+7
+9
+5
+0
+(a) MAP-Elites
+2
+5
+1
+6
+3
+0
+4
+7
+8
+9
+(b) Greedy
+Figure 3: How a lucky measurement (a program that performs
+much better than it normally would) misleads search under
+the same budget. Each node is a program and each edge a fork.
+Numbers indicate the order in which programs were generated.
+MAP-Elites spreads its forks across many parents and builds
+only shallow lineages, so it rarely reaches the best program.
+Greedy search keeps forking the program that measured best
+(program 2), even though its score was luck.
+search can promote programs that only measured well during
+evolution, even if these gains are not reproducible.
+To understand this, we compare two common parent-
+selection strategies that represent a number of prior ap-
+proaches (see the last column of Table 1). Search strategies
+that exploit the best-measured program are marked as Greedy,
+while MAP-Elites [33] is indicative of strategies that preserve
+a diverse population. Figure 3 shows the first ten programs
+evaluated by each strategy. The second program gets a lucky
+reading because it ran on a fast machine or when there was no
+noise. Every later decision builds on this error. MAP-Elites
+gives the lucky program only a few extra forks, but rarely
+exploits other promising regions enough to reach the best
+program in 10 iterations. Greedy keeps forking the lucky
+program and entirely misses the best region.
+Figure 1 shows how such an issue can lead to failures.
+We run 10 trials each of distributed MAP-Elites and greedy
+searches that improve the sched_ext Cosmos CPU sched-
+uler [29] (see Section 3 for details). When we rerun the final
+programs on 100 VMs, every program is slower than expected.
+MAP-Elites expected 1.40× speedup on average but realized
+only 1.10×, while greedy expected 1.38× but realized only
+1.06×. Worse yet, 6 of the 20 programs were slower than
+the original program, and 1 stalled the scheduler. Noisy eval-
+uators can thus lead code-evolution frameworks to mistake
+“randomness for signal” [5].
+To avoid differences between machines, some prior ap-
+proaches perform evolution on a single machine [23,41,43].
+This takes up to 7× longer under the same evaluation budget.
+Furthermore, run-to-run noise can still mislead the search, and
+it can take many trials to determine whether a speedup (say, a
+5% improvement) holds [32]. Repeated evaluations compete
+with new programs for the same budget, so measuring every
+program multiple times can exhaust code-evolution budgets.
+Thus, our central question in this paper is under a fixed
+evaluation budget, how can evolutionary search find code
+optimizations that deliver reliable wins? We present Marlin,
+a search strategy for code evolution frameworks with two
+novel components: a variability-aware statistical performance
+model and a cost-aware adaptive measurement policy.
+Marlin is a search strategy that considers the program,
+the machine, and the workload behind each measurement. Its
+hierarchical Bayesian model fits all collected measurements
+jointly, separating genuine program speedups from machine
+variability, workload sensitivity, and run-to-run noise through
+overlapping runs across machines. For example, if every pro-
+gram runs faster on VM 1, the model attributes the speedup
+to VM 1 rather than to the programs measured there. This
+discounts apparent wins caused by an unusually fast machine
+and predicts performance in unmeasured environments.
+Second, Marlin uses Expected Value of Sample Informa-
+tion (EVSI) per unit cost to decide what to do next. It buys
+extra measurements when uncertainty could change which
+candidate wins and forks new programs once rankings are
+clear, preserving parallel throughput without promoting noisy
+flukes. At each step, it estimates how much a measurement
+on a specific machine and workload, or a fork and its first
+measurement, is expected to improve the final choice.
+Marlin can be integrated into any modern evolution frame-
+work. We implement it inside Darwin (an evolution-based
+coding optimization framework developed at a large en-
+terprise) and ShinkaEvolve [22], and evaluate five open-
+source systems against five baseline search strategies under
+matched budgets. On systems with high measurement variabil-
+ity, Marlin achieves 1.9× to 5.8× larger speedups than the
+best distributed baseline, while matching the best baselines
+on low-variability systems. Across 61 additional systems,
+Marlin’s final programs average 1.21× speedup when rerun
+on 10 different VM configurations. In summary, this paper
+makes the following contributions:
+• A hierarchical Bayesian model that separates program im-
+provements from machine and workload effects across an
+evolutionary lineage (Section 4.2).
+• A cost-aware EVSI sampling policy that balances re-
+measuring uncertain candidates across machines and work-
+loads against generating mutations (Section 4.3).
+• An evaluation on 66 open-source systems showing that
+Marlin finds reliable performance wins across diverse sys-
+tems (Section 6.7).
+2
+Background
+Evolutionary agents. LLM-driven evolutionary agents use
+a language model to propose changes to programs, play-
+ing the role of random mutations in classic genetic algo-
+rithms [2,22,30,31,36,40,41,43]. Unlike hand-written mu-
+tation rules, which make small random edits, the LLM can
+propose substantive rewrites.
+Why systems evaluation is different. In algorithmic discov-
+ery tasks, evaluators are typically fast and nearly determinis-
+tic, so a single scalar score from a fixed benchmark reliably
+2
+
+
+--- Page 3 ---
+Work
+How it handles variability
+Real
+system
+Whole
+codebase
+Workload
+aware
+Re-
+measures
+Targeted
+re-measuring
+Machine
+effects
+Closest
+baseline
+FunSearch [40]
+One reading per program; island populations
+✓
+✗
+✗
+✗
+✗
+✗
+ME-D
+AlphaEvolve [36]
+Mostly one reading per program; a simulator for scheduling
+✓
+∼
+∼
+∼
+✗
+✗
+ME-D
+OpenEvolve [41]
+One reading per program; islands; some examples average runs
+✓
+✗
+∼
+∼
+✗
+✗
+ME-S
+ShinkaEvolve [22]
+Optional repeated runs with Bayesian early stopping; islands
+✓
+✗
+∼
+∼
+✗
+✗
+ME-D
+PACEvolve [43]
+Repeated timing on one GPU at a fixed clock; islands
+✓
+✗
+✗
+∼
+✗
+✗
+ME-S
+KernelEvolve [27]
+Evaluates kernels remotely on a serverless platform
+✓
+✗
+∼
+✗
+✗
+✗
+G-D
+DuoDiscover [1]
+Fast proxy evaluators rechecked against true runs
+✓
+✓
+∼
+∼
+✗
+✗
+G-D
+Darwin [2]
+One reading per program
+✓
+✓
+∼
+✗
+✗
+✗
+ME-D
+robust-kbench [23]
+2000 runs on one GPU; final kernels re-timed on other GPUs
+✓
+✗
+✗
+∼
+✗
+∼
+ME-S
+CUDA-L1 [26]
+30-minute runs per GPU; re-checks outliers on another GPU
+✓
+✗
+✗
+∼
+✗
+✗
+ME-S
+Let the Barbarians In [5]
+Mostly simulators; isolated experiments; median of runs
+∼
+✗
+∼
+∼
+✗
+✗
+ME-S
+Research-Driven Agents [21]
+Replaces noisy VMs; trusts only results with little variance
+✓
+✓
+✗
+∼
+✗
+∼
+G-D+
+PIE [42]
+Deterministic simulator (gem5)
+✗
+✗
+✗
+–
+–
+–
+G-S
+Barbarians at the Gate [6]
+Simulators
+✗
+✗
+∼
+–
+–
+–
+ME-S
+Vulcan [11]
+Simulators and an emulator; final run on a real CXL machine
+∼
+✗
+∼
+∼
+✗
+✗
+ME-S
+PolicySmith [10]
+Trace simulation; eBPF in the kernel on an emulated link
+∼
+✗
+✗
+✗
+✗
+✗
+G-S
+Glia [18]
+Mostly a simulator with ten seeds; one cloud experiment
+∼
+✗
+✗
+∼
+✗
+✗
+G-S
+CORAL [38]
+Simulators and deterministic graders; one grader run per commit
+✗
+✓
+∼
+–
+–
+–
+G-S
+Marlin
+Models machine effects; re-measures where decisions are close
+✓
+✓
+✓
+✓
+✓
+✓
+–
+Table 1: How prior work handles measurement variability. ✓: built into the work’s design; ∼: partly or requires custom user code;
+✗: not done, or not described; –: does not apply. Closest baseline: the search of Section 6.1 that the work resembles most. The first
+portion indicates the search strategy: MAP-Elites (ME) or greedy evolution of the best program (G). The second represents how
+the paper describes the evaluator setup, where (D) indicates distributed over machines and (S) a single machine. See Section 2.
+guides selection [30,36,40]. In systems tasks, such as sched-
+uler design, database optimization, and LLM serving [5,6,18],
+evaluations are not free. Each one builds the system and runs
+a benchmark, which costs machine time rather than LLM
+tokens. The challenge is therefore not just whether an evolu-
+tionary loop can propose useful code changes, but whether its
+measurements are reliable enough to tell which changes will
+still help once deployed.
+How prior work handles variability. Table 1 compares
+general-purpose code-evolution frameworks, works that tar-
+get a specific optimization problem such as GPU kernels, and
+works that evaluate candidates mostly in simulators.
+Most code-evolution frameworks trust a single reading per
+candidate [2, 27, 40]. Works that do re-measure candidates
+do so in an ad hoc way. Some repeat specific programs one
+additional time [21,26]. Others first score candidates with a
+simulator or a fast proxy evaluator and then check the result on
+the real system [1,11,18,36]. None of them has a principled
+strategy for deciding which candidates or machines to re-
+evaluate, so lucky measurements can still steer their search.
+In short, existing approaches cannot reliably separate a real
+program improvement from a favorable measurement. Next,
+we use a case study to show how this misleads search.
+3
+Case Study
+We use a case study to demonstrate the pitfalls of existing
+evolution frameworks under machine variability and work-
+load sensitivity, and to motivate the design of Marlin. We
+conduct all evolutions with Darwin [2]. All evaluations are
+run on Azure VMs to mimic a production cloud environment.
+All experiments use Standard_D8as_v6 VMs (8 vCPUs and
+32 GiB of memory each). To verify final programs, we use
+100 VMs spread across several Azure regions. Scheduling
+policies are a common target of LLM-driven code evolu-
+tion [6,11,36]. Our target system is the Cosmos CPU sched-
+uler, built on sched_ext [29], the Linux framework for writ-
+ing CPU schedulers as eBPF programs, and our benchmark is
+RocksDB [8] running the Yahoo! Cloud Serving Benchmark
+(YCSB) [7] workloads A–F, each on a small (1M-record) and
+a large (10M-record) dataset. We optimize the 90th-percentile
+(p90) request latency because latency-sensitive systems care
+most about their slowest requests. A program’s score is the
+geometric mean over these 12 workloads of its inverse p90
+latency, so higher is better.
+Setup. We use the evaluation loop shown in Figure 2, with
+a cluster of ten worker VMs for evaluation. A central search
+policy assigns candidate programs to available workers, and
+each worker independently compiles and benchmarks its as-
+signed candidate. The returned measurements are merged
+into a shared search archive, from which the search continues.
+Each search runs for 100 iterations.
+Code Evolution. Figure 4 shows repeated runs of the unmod-
+ified Cosmos scheduler on the ten identically configured VMs
+of one distributed search, normalized to the mean of the slow-
+est VM. For the same binary, the fastest VM (VM 1) scores
+1.95× higher than the slowest VM and 1.33× the mean of the
+six other VMs, whose own means range from 1.00 to 1.73.
+VMs also differ in how repeatable they are. Runs on VM 1
+have a coefficient of variation (CoV) of 5%, and runs on the
+six other VMs 8–10%. VM 2 is the second-fastest VM (mean
+1.81×) but has a CoV of 15%. Two noisy VMs are bimodal,
+with CoVs of 25–30%; the middle 90% of their runs span
+from below the slowest VM (0.84×) to above VM 1 (2.37×).
+3
+
+
+--- Page 4 ---
+VM 1
+VM 2
+Other VMs
+Noisy VMs
+Machine
+0.5
+1.0
+1.5
+2.0
+Relative Score
+Figure 4: 100 runs of the unmodified Cosmos scheduler on
+each of the ten identical VMs of one distributed search, nor-
+malized to the slowest VM’s mean. The lines mark the means
+of VM 1 and of the six other VMs.
+VM 1
+VM 2
+Other VMs
+Noisy VMs
+Running best
+0
+20
+40
+60
+80
+100
+Iteration
+0.5
+1.0
+1.5
+2.0
+2.5
+Relative Score
+Figure 5: Convergence of a distributed code-evolution search
+on the VMs of Figure 4. Each marker is one child’s single
+reading, colored by the VM that measured it, and the line is
+the best score so far. See Section 3.
+In this experiment, code evolution optimizes this score by
+modifying sched_ext. Figure 5 shows each reading on the
+same scale as Figure 4, relative to the mean of the slowest
+VM. As soon as either of the two fastest VMs has evaluated a
+program, they dominate the frontier. From iteration 9 on, the
+best score always comes from VM 1 or VM 2, although they
+measured only 10 programs together. The best of the readings
+on the other and noisy VMs is 1.85×, below what VM 1 and
+VM 2 measured for the initial program (2.19× and 2.09×).
+This does not mean that programs measured on VM 1 and
+VM 2 are better. These VMs start from a favorable machine
+environment (Figure 4), so their raw scores are easier to pro-
+mote. Until iteration 92, every improvement in the best score
+is within 1% of, or below, what the same VM measured for
+the initial program. The final step, to 2.55×, is the only one
+that beats VM 1’s own reading of the initial program, and only
+by 16%. The search reports a gain of 2.2× over the initial
+program’s score, but most of it comes from the machine, not
+the program. The noisy VMs add a second problem, because
+a single reading there can place a child almost anywhere in
+their 0.84–2.37× range. A search must therefore record which
+machine took each reading and separate a program’s gain
+from the machine it ran on.
+Code Deployment on Identical VMs. When we rerun the
+final programs of the 20 distributed searches of Figure 1 on
+100 identically configured VMs, every one of them is slower
+A
+B
+C
+D
+E
+F
+A
+B
+C
+D
+E
+F
+0.25x
+0.5x
+0.75x
+1x
+1.5x
+2x
+Relative speed
+1M rows
+10M rows
+Figure 6: Speed of the initial Cosmos scheduler on each
+YCSB workload, 100 runs on each of 100 identical VMs,
+relative to the mean of the same VM and workload.
+than the search measured. One final program is 1.20× faster
+than the initial program on the median VM, but only 1.08× on
+the 10th-percentile VM and 1.39× on the 90th. This spread
+is twice that of the initial program itself. Part of it is unique
+to each program on each VM. Even after removing each
+program’s average gain, each VM’s average speed, and mea-
+surement noise, a program’s gain on a given VM varies by
+about 10% standard deviation across the 20 final programs of
+Figure 1. Another part is shared, because all programs on a
+given VM and workload gain more or less together, varying
+by about 6%. A search must therefore model how a program’s
+gain varies across machines, not only its average.
+Workload Sensitivity. So far we have folded the 12 work-
+loads into a single score, but a scheduler is deployed under
+many workloads, and they behave differently. To see how, we
+run the initial Cosmos scheduler 100 times on each of 100
+identically configured VMs and examine each workload sepa-
+rately. Workloads differ in how noisy their measurements are.
+Within one VM, 90% of runs of small-dataset YCSB-B and
+YCSB-D stay within about 10–12% of that VM’s mean, while
+runs of large-dataset YCSB-A and YCSB-F range from 0.4×
+to 1.7× (Figure 6). Small-dataset YCSB-E is bimodal, and
+on every VM, about 30% of its runs are roughly 35% slower
+than the rest. Whether a run is slow does not depend on the
+VM, the time, or the previous run, but evolved schedulers
+are slow less often. One possible cause is RocksDB’s back-
+ground compaction, which competes with the benchmark’s
+threads for CPU, so the scheduler decides whether it keeps up.
+Per-workload noise also explains part of the variability of the
+noisy VMs in Figure 4, which combines the 12 workloads into
+one score. Their slow runs come mostly from the write-heavy
+YCSB-A and YCSB-F, which run up to 8× slower than in the
+same VM’s fast runs, while most other workloads change by
+less than 30%.
+Grouping VMs by workload-performance pattern exposes
+contrasting clusters (Figure 7). On the 10M-row workloads,
+cluster C7 averages about 1.9× the average VM on YCSB-
+A and YCSB-F, but runs 10% to 21% slower than average
+on YCSB-B and YCSB-C. Cluster C1 reverses this pattern,
+running at 0.37–0.39× speed on A and F, but 1.25–1.47×
+4
+
+
+--- Page 5 ---
+C1
+C2
+C3 C4 C5
+C6
+C7
+C8
+C9
+VM clusters (100 VMs)
+A
+B
+C
+D
+E
+F
+A
+B
+C
+D
+E
+F
+1M rows
+10M rows
+0.5x
+0.75x
+1x
+1.5x
+2x
+VM / average VM
+Figure 7: Speed of the initial program relative to the geometric-mean VM score for each workload on the sched_ext scheduler,
+using 100 VMs and 100 samples per pair. Columns are grouped into clusters by hierarchical clustering. See Section 3.
+0.7x
+0.8x
+0.9x
+1.0x
+1.1x
+1.2x
+1.3x
+Child's speedup over its parent
+Density
+Within 5%: 51%
+Within 10%: 82%
+Figure 8: Speed of each child relative to its parent in dis-
+tributed Darwin MAP-Elites searches that measure every pro-
+gram on all 10 VMs. Shading marks the children within 5%
+and within 10% of their parent.
+on B and C. YCSB-E, on the other hand, varies compara-
+tively little across clusters. Improved programs retain similar
+machine–workload patterns, and their gains also differ across
+workloads. A search must therefore compare programs per
+VM and workload, and expect noise that differs by workload.
+Small Code Changes. Finally, a code change usually moves
+performance only a little. If we run a distributed search that
+measures every program on all 10 VMs, half of the children
+are within 5% of their parent’s speed and 82% within 10%
+(Figure 8). On average, a child is about 3% slower than its
+parent, so most edits do not help. A parent’s measurements
+are therefore a useful first estimate of its child’s performance.
+4
+Design
+We introduce Marlin, a variability and cost aware search
+strategy to resolve these issues. Figure 9 shows how Marlin
+integrates into a typical evolutionary framework (Figure 2).
+Marlin breaks the traditional evolution loop by adding a
+new resampling action the search can take: benchmarking an
+existing program again on a specific machine and workload.
+The design of Marlin consists of four interacting com-
+ponents. First, evaluators run a program (❻) on individual
+workloads (❼) on demand and return readings tagged with
+the workload and worker machine to the program archive (❶,
+Section 4.1). A hierarchical Bayesian performance model
+(❷) uses the archived performance data to separate program
+speedups from machine, workload, and run-to-run variability,
+producing predictive distributions (Section 4.2). Action scor-
+ers (❸) use these distributions to estimate how much forking
+a child or resampling an existing program will improve the
+final choice, producing action values (Section 4.3). Finally,
+an action ranker (❹) compares these values per unit cost and
+sends either parent candidates to program mutation (❺) or a
+program to an evaluator for resampling (Section 4.4). Marlin
+requests a new model fit as readings return to the archive, and
+as soon as a new program appears.
+We follow one simplified example, motivated by our case
+study (Section 3), through each component. This search has
+two VMs, VM 1 and VM 2, and two workloads, YCSB-A on
+10M rows, which is noisy, and YCSB-B on 1M rows, which
+has relatively stable performance (Figure 6). Program P, a
+child of the root, has one reading: 1.30× on VM 1 with YCSB-
+A. Its child C has one reading: 1.05× on VM 2 with YCSB-B.
+A search that trusts these readings ranks P far above C and
+keeps forking P, as in Figure 3.
+4.1
+Environment-Aware Measurements
+Marlin first changes what an evaluator reports. Evaluators to-
+day typically report a single score per program. Evaluators in
+Marlin instead report a triple for every reading: the program’s
+score over the baseline program, the workload that was run,
+and the machine it ran on. We call each machine–workload
+pair an environment. To establish a reference, we measure the
+initial, or root, program on every workload on every machine.
+We can then convert each reading to a log speedup relative to
+the root program in the same environment, so that readings
+can be compared consistently across programs and machines:
+ypmw = logspmw −log ¯s0mw
+(1)
+Here spmw is the score of program p on machine m and work-
+load w, where larger is better (for example, throughput or
+inverse latency), and ¯s0mw is the root’s geometric-mean score
+there (the mean of its log scores). A positive ypmw is an im-
+provement. Because the root is measured in every environ-
+ment, this ratio removes raw speed differences between ma-
+chines. For example, VM 1 in Figure 4 scores the root about
+1.9× higher than the slowest VM does, so the ratio cancels
+this difference, and the same holds for speed differences that
+depend on the workload (Figure 7). Splitting measurements
+per benchmark instead of always running all the benchmarks
+5
+
+
+--- Page 6 ---
+Performance
+Model
+Resample
+Scorer
+Fork
+Scorer
+Action
+Ranker
+Evaluated
+Program
+Program
+Mutation
+Program
+Archive
+Evaluator
+Workload
+MARLIN
+Figure 9: Marlin in an evolutionary search loop. The performance model (❷) uses readings from the program archive (❶) to
+capture variability across programs, machines, and workloads. Action scorers (❸) value forks and resamples, and the action
+ranker (❹) compares these values per unit cost. A fork goes through program mutation (❺); either action supplies a program (❻)
+to benchmark on a workload (❼), with readings returned to the archive.
+also lets Marlin choose where to sample. At the same cost, a
+reading of a quiet workload says more about a program than
+a reading of a noisy one.
+4.2
+Performance Model
+The goal of the performance model is to estimate a program’s
+expected performance across machines and workloads, sepa-
+rated from the effects of the specific machines it ran on and
+run-to-run fluctuations. Because our estimates will never be
+perfect, we also explicitly model our uncertainty in these pre-
+dictions. We use these estimates and uncertainties to decide
+what actions to take (Section 4.3). We use a Bayesian mod-
+eling approach with every term in the model having a prior
+distribution. The prior indicates what we expect before see-
+ing any data. Fitting the model combines these priors with
+the readings into a posterior, so the priors matter most for
+programs with few readings.
+The performance model has four main components, which
+Equations 2 and 3 combine:
+ηpmw = ap +bm +cw
+⏞
+⏟⏟
+⏞
+main effects
++ rpw
+⏞⏟⏟⏞
+lineage bias
++Ipw +Ipm +Iwm
+⏞
+⏟⏟
+⏞
+interactions
+(2)
+¯ypmw ∼N
+(︁
+ηpmw, σ2
+pmw
+)︁
+(3)
+First, the main effects term models the independent contribu-
+tions of the program, the machine, and the workload. Second,
+the lineage effects capture how similar programs are to their
+parents. Third, the interaction effects capture how pairs of
+these dimensions jointly influence performance beyond their
+individual effects. We do not model a three-way interaction of
+program, machine, and workload, because it would add one
+parameter for every combination, so nothing could be learned
+about combinations that have not been measured. These com-
+ponents add up to ηpmw, the expected log speedup of program
+p on machine m and workload w. Finally, the measurement
+variability captures what these effects cannot explain. We
+model ¯ypmw, the average of program p’s log-speedup readings
+in one environment, as normally distributed around ηpmw. Its
+variance σ2
+pmw depends on the environment and how many
+readings were taken (Section 4.2). We describe each compo-
+nent below.
+Main Effects. The main effects capture how much each pro-
+gram, machine, and workload shifts performance on its own.
+For a candidate program p, ap is its average log speedup over
+the root program across all machines and workloads (a0 = 0).
+Its prior is a normal distribution centered on its parent q’s
+effect, namely aq:
+ap ∼N
+(︁
+aq, (ωp σa)2)︁
+(4)
+Before any readings, we expect a child to perform like its
+parent, with small changes more likely than large ones. σa
+is the size of a typical edit, which we set to about 10%, be-
+cause most children run within 10% of their parent (Figure 8).
+The edit scale ωp lets some edits change more than others
+(Section 4.2).
+The machine effect bm is how much more or less programs
+gain over the root on machine m than on the average ma-
+chine, and the workload effect cw does the same for work-
+loads. Because each reading is already relative to the root
+on the same machine, bm does not capture a machine that is
+simply faster, but one where code changes help more. For
+example, prefetching edits may help less on a VM where a
+noisy neighbor competes for the shared L3 cache. Both have
+zero-mean normal priors, because before any readings we ex-
+pect no systematic difference between machines or workloads.
+The posterior then learns the mean and standard deviation of
+these effects from the data.
+Applying this to our running example, suppose that other
+children of the root also measure about 10% better on VM 1
+than on VM 2. The model then credits this 10% to the machine
+effect bVM1 rather than to P, so P’s own effect aP drops to
+about 1.18×. Without bm, every program that happened to
+run on VM 1 would look better than it is.
+Lineage Effects. Next, we account for lineage effects, which
+capture the influence of a program’s ancestry on its perfor-
+mance. A child inherits most of its parent’s code and usu-
+ally performs similarly (Section 3), which matters because
+searches cannot afford enough evaluations to estimate every
+candidate independently in every dimension. Each child pro-
+gram p starts from its parent q’s values for three terms: its
+average effect ap, its interaction vector Up (Section 4.2), and
+a lineage bias rpw, the part of its effect on workload w that
+6
+
+
+--- Page 7 ---
+its other terms do not capture. For example, if a parent runs
+10% faster on YCSB-B than its other terms predict, its child
+starts out 10% faster there too. The child then differs from its
+parent by an offset in each term, which models the effect of
+its code change:
+ap = aq +ωp ∆ap,
+Up = Uq +ωp ∆Up,
+rpw = rqw +ωp ∆rpw
+(5)
+These offsets follow zero-mean normal priors, centered on no
+change because a child preserves most of its parent’s code. Be-
+fore observing the child, we therefore expect behavior close to
+its parent’s rather than an improvement or regression. All three
+offsets are scaled by the edit scale ωp, which has a log-normal
+prior. This gives a flexible model of edit sizes, reflecting the
+many small changes and occasional larger departures seen in
+Figure 8. Because most edits are small, a reading of a child
+also partly tests its parent, so related programs share evidence
+instead of each needing its own readings.
+In our running example, C has only one reading, so on its
+own the model knows little about C, and nothing about the
+other three machine–workload pairs. But C is a small change
+to P, so the model can use P as a prior estimate for C. For
+example, the model predicts that C runs at about 1.18×, like
+P, even on YCSB-A, which C has never run.
+Interaction Effects. Main effects and lineage are not enough,
+because some programs specialize to particular workloads or
+machines, and some workloads behave differently on certain
+machines (Figure 7). We capture this specialization through
+pairwise interactions between programs, workloads, and ma-
+chines. We represent programs (Up), workloads (Vw), and
+machines (Qm) with vectors that capture their characteristics.
+The interactions are weighted dot products.
+Ipw = γUp ·Vw,
+Ipm = λUp ·Qm,
+Iwm = gVw ·Qm
+(6)
+The interactions capture only how a program departs from
+its average on each workload and machine, so ap remains the
+program’s average speedup, which Marlin uses to compare
+programs. Like ap, each program’s vector Up has a normal
+prior centered on its parent’s vector (Section 4.2), so a child
+is expected to specialize like its parent. Section 5.1 describes
+how we fit these vectors and weights.
+In our running example, P has no reading on VM 2 with
+YCSB-B, the environment where C was measured, so the
+model must predict it. Suppose programs like P gain more on
+YCSB-A than on YCSB-B. The interaction Ipw then lets the
+model give P separate speedups on the two workloads, for
+example 1.25× on YCSB-A but only 1.10× on YCSB-B.
+Measurement Noise. The terms above predict average log
+speedup, but measured averages can still differ from these
+predictions. This error includes more than variation between
+repeated runs (Section 3). For a candidate program, we split
+the variance σ2
+pmw in Equation 3 into three contributions, ac-
+cording to which readings share the error.
+σ2
+pmw = σ2
+e,pmw
+⏞⏟⏟⏞
+run-to-run
++
+σ2
+δ,pmw
+⏞⏟⏟⏞
+program discrepancy
++ σ2
+ν,mw
+⏞⏟⏟⏞
+env. noise
+(7)
+Run-to-run noise contributes variance σ2
+e,pmw to the mea-
+sured average because executions vary. We estimate this vari-
+ation from repeated readings of the same program in the same
+environment. Averaging more independent readings reduces
+this error’s variance.
+Program discrepancy is a lasting difference between one
+program’s performance in one environment and the model’s
+prediction. For example, a program-specific cache-layout con-
+flict may repeatedly slow one workload on one VM, but not
+on other VMs, beyond what the low-rank interactions pre-
+dict. We estimate its variance σ2
+δ,pmw from persistent gaps
+between measured averages and predictions. Measuring the
+same program in other environments helps distinguish a local
+discrepancy from a change in its overall performance.
+Environmental noise is shared by all programs in one en-
+vironment. We estimate its variance σ2
+ν,mw from how their
+readings move together. Running other programs there helps
+distinguish a shared shift from a program discrepancy. This
+shared error also includes uncertainty in the root reference
+used to normalize their readings.
+We model these three components as independent zero-
+mean normal errors. Thus, σ2
+pmw describes uncertainty in
+the measured average, not just the spread of individual runs.
+Shared environmental noise makes different programs’ aver-
+ages correlated, so Stan fits them jointly rather than treating
+them as independent.
+In our running example, runs of one program on one VM
+span 0.4× to 1.7× on YCSB-A with 10M rows (Figure 6).
+P’s single reading of 1.30× could therefore be off by a lot.
+On YCSB-B with 1M rows, C’s reading of 1.05× is accurate
+to about 10%. Several effects could make P’s reading too
+high. The run may have been lucky, which is run-to-run noise.
+Rerunning P on VM 1 would show this. P may run unusually
+well on VM 1 but not elsewhere, which is a program discrep-
+ancy. Running P on VM 2 would show this. VM 1 may shift
+every new program’s readings on YCSB-A by an amount we
+do not yet know, which is environmental noise. Running other
+programs on VM 1 would show this.
+4.3
+Action Scoring
+Once we have our model, we need to score potential actions
+to determine which are the most promising to take next. We
+do this through an acquisition function called the Expected
+Value of Sample Information (EVSI) [13, 15]. Intuitively,
+7
+
+
+--- Page 8 ---
+Workload
+Machine
+Figure 10: The resample options for one program: one cell
+per machine–workload pair. See Section 4.3.
+EVSI measures how much we expect our decision to improve
+if we were to obtain the information from a particular action:
+EVSI = Ey
+[︁
+max
+p E(Vp | y)
+]︁
+⏞
+⏟⏟
+⏞
+best after reading
+−max
+p E(Vp)
+⏞
+⏟⏟
+⏞
+best now
+(8)
+We use EVSI rather than Expected Improvement (EI) [14,
+25], which is common in Bayesian optimization, because our
+search space grows: every new program is highly uncertain, so
+EI would almost always fork. EVSI instead values an action
+by how much it could change which program we pick. It also
+accounts for the size of a gain: a big gain does not need many
+samples to confirm, so EVSI stops re-measuring it quickly.
+We have two main actions that we want to consider: resam-
+pling an existing program to obtain more information about
+its performance, or forking a new program to explore new
+areas of the search space. Each program can be measured on
+any machine and workload, so every program has one resam-
+ple option per machine–workload pair (Figure 10). With M
+machines and W workloads, a program has M ×W resample
+options, and Marlin scores each of them.
+We first describe how to score a resample, as it is simpler.
+Because the resample action does not change the structure
+of the search space, Equation 8 applies directly, with y the
+reading of the resample.
+The fork action, on the other hand, has the potential to sig-
+nificantly alter the search space by introducing new programs.
+A fork on its own provides no information, so its EVSI would
+be zero. We therefore consider the combined action of fork-
+ing and then immediately sampling the program to obtain
+information about its performance:
+EVSI(fork) = Eyc
+[︁
+max
+p,c E(Vp | yc)
+]︁
+⏞
+⏟⏟
+⏞
+best after fork + sample of c
+−max
+p E(Vp)
+⏞
+⏟⏟
+⏞
+best now
+(9)
+In our running example, the model now estimates P at
+1.18× and C at 1.15× overall, but P’s estimate is very uncer-
+tain, because its only reading was on a very noisy workload.
+C, while still uncertain, is much more certain than P because
+its reading was on a less noisy workload. Measuring P on
+VM 2 with YCSB-B could easily show that P is no better than
+C, so it has a high EVSI, say 0.02, an expected gain of 2%
+in the speedup of the program we pick. Sampling C is less
+likely to change which program we pick, because its estimate
+Program 2
+Fork 2
+Fork 2
+Program 1
+Fork 7
+Program 1
+Highest Value
+Lowest Value
+Figure 11: An example ranking of actions, from most to least
+valuable per unit cost. Solid borders are existing programs
+(resamples). Dashed borders are forks whose child does not
+exist yet. The highlighted cell in each entry is the machine
+and workload to measure. See Section 4.4.
+is already relatively certain, so its EVSI is lower, say 0.003.
+Forking P also has a significant EVSI, say 0.015, because a
+new child could outperform both P and C, even though it is
+expected to perform like P.
+4.4
+Action Ranking
+Now that we have defined how to score individual actions,
+we can use these scores to rank the actions and select the
+most valuable one. One important thing to consider during
+this phase is the actual cost and feasibility of executing the
+actions. For example, a machine may be busy evaluating an-
+other program, and thus it may be impossible to immediately
+execute a new sample on it. Actions also differ in cost. A re-
+sample costs one benchmark evaluation, while a fork costs an
+LLM mutation plus the child’s first screening evaluation. We
+resolve this by assigning each action a fixed cost (Section 6.2
+gives the values we use) and choosing the feasible action with
+the highest value per unit cost:
+a∗=
+argmax
+a∈feasible actions
+EVSI(a)
+cost(a)
+(10)
+Figure 11 shows an example ranking. Each entry is either
+a resample of an existing program or a fork, and names the
+machine and workload to measure.
+In our running example, a resample costs $0.036 and a
+fork costs $0.436, the LLM call plus the child’s first reading
+(Section 6.2). Per dollar, measuring P on VM 2 with YCSB-B
+scores 0.56, sampling C scores 0.08, and forking P scores
+0.03. So while a fork seemed attractive because of its high
+EVSI, it is worth far less per dollar than re-measuring P on
+an available machine.
+5
+Implementation
+We implement Marlin as a search strategy inside Darwin
+for our main evaluation, and inside ShinkaEvolve [22] for
+comparison. Both frameworks make their own decisions on
+how to mutate, evaluate, and archive programs. The insights
+and modeling in this paper are our own, but we used AI coding
+agents to assist with implementing portions of the system.
+8
+
+
+--- Page 9 ---
+5.1
+Model Implementation
+We implement the performance model described in Sec-
+tion 4.2 in Stan [4], a probabilistic programming language
+that samples the posterior given the model priors.
+Each latent vector in the interaction terms (Section 4.2) has
+three dimensions. A few dimensions suffice because programs
+specialize along only a few directions. When we rerun the 20
+final programs of Figure 1 on 100 VMs and 12 workloads,
+two dimensions explain 64% of how their gains differ across
+workloads, and the rest is no larger than the expected mea-
+surement noise. Few dimensions also mean few parameters
+per program, so a reading of a program on one workload also
+informs its predictions on the others.
+5.1.1
+Fitting the Model
+Searches have few readings per program, so the fit must not
+spend them on redundant parameters. The model sees the
+interaction terms through their sum Ipw + Ipm + Iwm, rather
+than observing each term separately. To avoid multiple latent
+representations, we fit the model in two phases. First, we fix
+orthonormal coordinates for workloads and machines, and fit
+separate workload interaction directions and their strength
+from the data. We use separate workload vectors for program
+and machine interactions, both denoted Vw in the design. We
+then hold these estimates fixed and fit the program vectors
+and remaining parameters with Stan. This is reasonable be-
+cause the latent space is freely rotatable, meaning we can
+still represent the same interactions as before. Without these
+fixed coordinates, however, our fits had poor ˆR values and fre-
+quently failed to converge even after 30 minutes, far beyond
+our fitting budget.
+We sample the posterior with Stan’s No-U-Turn Sampler
+(NUTS), using four chains with 200 warmup iterations and
+750 draws each. Marlin accepts a fit only if it passes stan-
+dard convergence checks, such as no divergent transitions,
+agreement across chains, and sufficient effective sample size.
+It extends a failing fit once by up to 1,200 draws per chain,
+within a 600-second limit, and otherwise keeps the last ac-
+cepted posterior. Warm-starting the sampler’s tuning from
+the previous fit and non-centered parameterizations speed up
+sampling without changing the model. A fit takes 18 seconds
+on average, and 90% of fits finish within 34 seconds.
+5.2
+Integration and Scheduling
+Marlin needs three features from the evaluation harness.
+A datastore must keep multiple readings per program, each
+tagged with its machine and workload. The harness must be
+able to run a task on a chosen machine, and the evaluator must
+be able to run a subset of the workloads. Everything else is
+contained in our search strategy module, which in existing
+frameworks selects the parent for the next generation (Fig-
+ure 2). A fork action lets the framework mutate the chosen
+parent as usual, but the new program receives only one screen-
+DuckDB NGINX IVFPQ HNSW Cosmos
+Workloads
+1
+9
+16
+9
+12
+Spread of one reading
+2.7%
+5.7%
+8.8%
+17.1%
+25.6%
+between machines
+2.3%
+5.7%
+8.2%
+16.8%
+24.4%
+on one machine
+1.3%
+0.3%
+3.0%
+3.4%
+7.6%
+Hours per search
+Marlin
+9.5h
+3.8h
+8.5h
+5.0h
+5.7h
+MAP-Elites, distributed
+10.3h
+3.9h
+10.2h
+4.7h
+5.5h
+Greedy, distributed
+11.5h
+3.5h
+6.2h
+4.8h
+5.8h
+MAP-Elites, all hosts
+22.7h
+4.4h
+8.0h
+3.4h
+8.9h
+MAP-Elites, one machine
+16.9h
+18.9h
+43.9h
+4.2h
+34.7h
+Greedy, one machine
+16.8h
+18.9h
+44.5h
+4.0h
+34.7h
+Table 2: Evaluated systems, ordered by variability.
+ing reading on one machine and workload, scheduled ahead
+of other samples. A resample action re-evaluates an existing
+program on the chosen machine and workload.
+Fits run asynchronously, and the search keeps acting on the
+last posterior available. Since a single reading does not change
+the distributions significantly, Marlin refits after every five
+new readings, and immediately when a new program appears.
+Until the next refit, we do not choose the same action more
+than once, because the posterior does not yet include that
+action’s result.
+6
+Evaluation
+In this section, we evaluate whether Marlin finds robust im-
+provements with less evaluation effort than traditional code
+evolution. Within each comparison, we match Marlin’s bud-
+get to the baselines where the baseline runs a fixed number
+of iterations, each with one candidate generation and one
+evaluation of every workload.
+6.1
+Systems and Workloads
+Table 2 lists the five systems, their within- and between-
+machine variability, and search runtimes.
+NGINX [35], two FAISS [9] indexes, and sched_ext [29]
+provide multiple workloads with differing variability. We
+minimize p90 latency for sched_ext and maximize through-
+put for the other systems. DuckDB [39] serves as a stress test
+for Marlin where we expected limited gains. With only one
+TPC-H workload and very low variability across machines,
+Marlin cannot save effort by skipping evaluations, and with
+little measurement uncertainty to resolve, there is also limited
+opportunity to benefit from either adaptive sampling or the
+variability-aware model. Section 6.7 extends the evaluation
+to 61 additional systems.
+Baselines. We compare Marlin against 5 different search
+strategies that prior works have used. MAP-Elites [33] pre-
+serves a diverse population, while greedy search always forks
+the best-measured program. Each runs either on a single ma-
+chine or distributed over a cluster, giving the ME-S, ME-D,
+G-S, and G-D baselines mapped to prior work in Table 1. The
+9
+
+
+--- Page 10 ---
+MAP-Elites
+Greedy
+All hosts
+MARLIN
+DuckDB nginx
+FAISS
+IVFPQ
+FAISS
+HNSW
+scx
+Geo-
+mean
+1.0x
+1.2x
+1.4x
+Speedup
+1.06x
+1.05x
+1.06x
+1.05x
+1.35x
+1.18x
+1.25x
+1.10x
+1.13x
+1.06x
+1.02x
+1.01x
+1.02x
+1.01x
+1.01x
+1.003x
+1.15x
+1.10x
+1.06x + 1✗
+1.05x
+1.14x
+1.08x
+1.08x
+1.04x
+Figure 12: Rerun speedup of Marlin against distributed base-
+lines. Plots show mean speedup and standard error, and ✗
+indicates a program that crashed on redeployment.
+fifth baseline, All-hosts, tests whether exhaustive measure-
+ment is enough to handle variability by measuring every new
+program on all machines in the cluster.
+Search and Re-evaluation. Unless otherwise stated, each
+search runs on one cluster with one orchestrator and ten eval-
+uation workers. We typically use ten such clusters to run
+ten searches and then perform re-evaluation across all 100
+workers. Each search selects the program with the highest
+measured score for MAP-Elites and greedy, the highest all-
+machine average for All-hosts, or the highest posterior mean
+for Marlin. We rerun each selected program and the origi-
+nal on every worker, collecting 100 samples per program to
+measure speedup.
+6.2
+Distributed Search with GPT-6 Luna
+We compare Marlin with the baselines across the five systems
+when using GPT-6 Luna as the model for program mutations.
+The budget we use is 100 baseline iterations, where each itera-
+tion consumes roughly $0.40 per new program and $0.036 per
+evaluation per workload. Given this budget, Marlin spends
+17.7% on LLM tokens for new programs on average, com-
+pared with 24.4% for the baselines. The difference reflects
+Marlin’s ability to spend budget on additional measurements
+of existing programs rather than always generating a new
+one. We perform code evolution on 10 clusters and report the
+speedup of final programs in Figure 12.
+The systems are sorted from least noisy (DuckDB) to most
+variable (sched_ext). The exact variability is shown in Ta-
+ble 2. Greedy performs well under low variability, while MAP-
+Elites becomes stronger as variability increases. Measuring
+every program on all hosts reduces noise but consumes too
+much budget to match Marlin.
+Marlin, on the other hand, is always the best methodology
+in the distributed case. The final program from Marlin is on
+average at a depth of 7.6 forks in the search tree, against 3.1 for
+distributed greedy and 2.5 for distributed MAP-Elites. Marlin
+goes deeper on every system, and no distributed baseline’s
+final program is more than 6 forks deep. This allows Marlin
+MAP-Elites (single)
+Greedy (single)
+MARLIN
+DuckDB nginx
+FAISS
+IVFPQ
+FAISS
+HNSW
+scx
+Geo-
+mean
+1.0x
+1.2x
+1.4x
+Speedup
+1.06x
+1.08x
+1.07x
+1.35x
+1.15x
+1.03x
+1.13x
+1.08x
+1.09x
+1.02x
+1.02x
+1.01x
+1.15x
+1.08x + 1✗
+1.03x + 1✗
+1.14x
+1.08x
+1.05x
+Figure 13: Rerun speedup of Marlin against the single-
+machine baselines. Plots show mean speedup and standard
+error, and ✗indicates a program that crashed on redeploy-
+ment.
+to stack improvements over several generations, rather than
+hoping for large changes.
+On DuckDB, Marlin’s 7% advantage over greedy is within
+the between-search variation, so we consider it a tie. On
+higher-variability systems, Marlin is better than the best base-
+line by 38% on NGINX, 137% on IVF-PQ, 94% on HNSW, and
+53% on sched_ext.
+6.3
+Single Machine Ablation
+For the single-machine comparison, we keep the orchestrator
+but use only one worker per search instead of ten. Marlin
+still uses the ten-worker cluster, because some regressions
+only show up on other machines. At the same budget, single-
+machine baseline searches take 3.9× as long on average as
+their distributed counterparts (Table 2). Figure 13 shows the
+speedup when each method is re-evaluated on 100 workers.
+Single-machine baselines outperform Marlin on DuckDB
+and roughly tie on HNSW. Marlin achieves 131%, 48%, and
+78% larger gains than the best baseline on NGINX, IVF-PQ,
+and sched_ext, respectively.
+Even more importantly, on sched_ext, Marlin is able to
+detect programs that would crash when deployed to another
+machine, which the single machine baselines cannot. Both
+single-machine baselines have 1 run out of 10 that crashed
+when deployed to the 100-machine cluster. This is because
+the scheduler had a liveness issue on certain machines and,
+after 5 seconds, exited the user-space scheduler and reverted
+to the default scheduler.
+6.4
+Distributed Search with GPT-5.5
+We repeat the distributed comparison using GPT-5.5 for pro-
+gram mutations, on the same five systems. In this case, we set
+our budget to match 250 baseline iterations. However, given
+that GPT-5.5 is a more expensive model, new programs cost
+roughly $10 instead of $0.40. Thus, tokens dominate the bud-
+get because of the high cost of new programs. Marlin spends
+68.9% of its budget on them on average, while the baselines
+10
+
+
+--- Page 11 ---
+MAP-Elites
+Greedy
+MARLIN
+DuckDB nginx
+FAISS
+IVFPQ
+FAISS
+HNSW
+scx
+Geo-
+mean
+1.0x
+1.1x
+1.2x
+1.3x
+Speedup
+1.12x
+0.998x
+1.12x
+1.19x
+1.19x
+1.01x
+1.28x
+1.02x
+1.23x
+1.08x
+1.02x
+1.03x
+1.13x
+1.02x
+0.99x
+1.16x
+1.05x
+1.07x
+Figure 14: Rerun speedup with GPT-5.5.
+ShinkaEvolve
+ShinkaEvolve + MARLIN
+DuckDB nginx
+FAISS
+IVFPQ
+FAISS
+HNSW
+scx
+Geo-
+mean
+1.00x
+1.05x
+1.10x
+1.15x
+1.20x
+Speedup
+1.09x
+1.09x
+1.03x
+1.04x
+1.03x
+1.01x
+1.03x
+1.02x
+1.15x
+1.09x
+1.07x
+1.05x
+Figure 15: Rerun speedup of ShinkaEvolve with and without
+Marlin. Plots show mean speedup and standard error.
+spend 94.7%. Because of cost limitations, we only report one
+search per method and system.
+Marlin leads or nearly ties the best distributed baseline in
+the reruns (Figure 14). As with GPT-6 Luna, Marlin’s final
+programs are deeper. Marlin has, on average, 9.2 forks from
+the initial program, against 4.6 for greedy and 2.8 for MAP-
+Elites. Compared with GPT-6 Luna, Marlin’s advantage over
+the best distributed baseline grows on HNSW and sched_ext,
+where its gains are 2.87× and 7.97× the baseline’s, versus
+1.94× and 1.53× with Luna, and narrows on NGINX and
+IVF-PQ. These models come from different LLM generations,
+which may contribute to these differences. Understanding how
+LLM selection affects programs found is left to future work.
+Currently, we assume the user picks the LLM to use.
+6.5
+Using a Different Harness
+Next, to show that our techniques generalize across harnesses,
+we implement Marlin inside ShinkaEvolve [22]. To keep
+the results comparable, we use the same coding agent (GPT-6
+Luna), evaluators, and 10-worker setup as with Darwin, and
+rerun each pick on the same 100 workers. ShinkaEvolve
+places the code it evolves in the model’s context, but only
+the sched_ext scheduler fits. For the other four systems, we
+mark the regions that ShinkaEvolve may edit, chosen where
+Darwin’s searches found their improvements. This makes the
+search easier, but also limits which improvements it can find,
+so these speedups are not comparable to those of Darwin.
+Figure 15 shows the rerun speedup of ShinkaEvolve
+with and without Marlin. Marlin increases ShinkaEvolve’s
+0
+20
+40
+60
+80
+100
+Share of the budget spent (%)
+0.0
+0.5
+1.0
+1.5
+2.0
+to best baseline
+DuckDB
+nginx
+IVFPQ
+HNSW
+scx
+MARLIN gain relative
+Figure 16: Convergence of Marlin relative to the best dis-
+tributed baseline of each system (dashed line). Each curve
+averages 10 searches.
+gain by 3.64× on IVF-PQ, 1.98× on HNSW, and 1.66× on
+sched_ext, and ties on DuckDB (1.090× against 1.086×). On
+NGINX, Marlin is slightly behind (1.030× against 1.041×).
+Six of ten ShinkaEvolve picks speed up one of nine work-
+loads, pipelined 1 KB requests, by 2.6×, but slow keep-alive
+connections and static 1 KB files by about 15%. Marlin de-
+tects these regressions on other workloads and rejects such
+programs, trading about one percentage point of average
+speedup for avoiding these slowdowns.
+6.6
+Convergence
+Figure 16 shows how quickly Marlin reaches the final
+speedup achieved by the best distributed baseline. At each
+budget point, we select the program using only the readings
+available then, but plot its predicted speedup using all read-
+ings collected by the end of that search. A curve can dip when
+Marlin switches to a program that looks better at the time
+but has a lower final prediction. This is most pronounced on
+HNSW, where the final programs gain only about 2% while a
+single reading varies by 17% (Table 2).
+To account for search-time overestimation (Section 3), we
+subtract the difference between the final program’s predicted
+and independent rerun speedups from every point in that
+search’s curve. Corrected speedups below 1 are shown as no
+gain. This is deliberately very conservative, since early picks
+generally have more data, and therefore less error. Predicted
+speedups average just 2.7% above independent rerun measure-
+ments. The baseline reference uses rerun performance directly.
+Overall, with this conservative estimate, we find that Marlin
+stays above the best baseline’s final gain from about 52% of
+the budget on IVF-PQ, 60% on NGINX, 68% on sched_ext,
+88% on HNSW, and 94% on DuckDB, where Marlin and the
+best baseline end close to a tie.
+6.7
+Applying Marlin to Open-Source Sys-
+tems
+To test that our method generalizes to new systems, we ran
+one Marlin search on 61 additional systems, ranging from
+11
+
+
+--- Page 12 ---
+USearch
+Annoy
+NGT
+Voyager
+NMSLIB
+ONNX Runtime
+Quake
+hnswlib
+DiskANN
+Qdrant
+Weaviate
+Typesense
+Lucene
+Tantivy
+Snappy
+bzip3
+LZ4
+Zstandard
+zlib-ng
+libdeflate
+Brotli
+lighttpd
+Varnish
+Caddy
+H2O
+bRPC
+Traefik
+Apache Thrift
+gRPC
+HAProxy
+Apache httpd
+1x
+1.1x
+1.5x
+3x
+Speedup
+ML and vector search
+Search
+Compression
+Network
+90% interval
+Mean over 10 VM types
+Dragonfly
+KeyDB
+LevelDB
+redb
+Pebble
+BadgerDB
+Kvrocks
+WiredTiger
+Memcached
+libmdbx
+Redis
+etcd
+LMDB
+Speedb
+PostgreSQL
+SQLite
+MariaDB
+MinIO
+XFS
+OpenZFS
+Btrfs
+rpmalloc
+jemalloc
+Hoard
+snmalloc
+mimalloc
+TCMalloc
+NATS
+RabbitMQ
+Kafka
+1x
+1.1x
+1.5x
+3x
+Speedup
+Key-value stores
+SQL
+Storage
+Allocators
+Msg.
+Figure 17: Speedup of the final Marlin program on 61 addi-
+tional systems, whose final and original programs we reran on
+10 different Azure VM types. We used one search per system
+using GPT-6 Luna.
+vector search and compression to databases, storage, and net-
+work services. Overall, during search, Marlin estimates a
+geometric-mean speedup of 1.25× for the final program, and
+for 48 of the 61 systems the 90% credible interval lies above
+1. This interval contains 90% of the probability the model
+assigns to the true speedup.
+To test generalization, we also reran the improved pro-
+grams on 10 different Azure VM configurations with dif-
+ferent CPU types, core counts, memory sizes, and storage
+configurations. We use one VM of each type, namely D2s_v5,
+D4ds_v5, D8lds_v5, D4ads_v5, E2s_v3, E4ds_v4, F4s_v2,
+F8s_v2, D4s_v5, and D8ds_v5. On the 61 systems rerun on
+all 10 configurations, these programs showed on average
+1.21× speedup, close to the 1.25× that we estimated during
+search. For 41 of them the rerun’s 90% interval lies above 1
+(Figure 17). Of these 61 systems, 29 achieve an average rerun
+speedup above 1.10×, which we regard as a definitively mean-
+ingful win. We note that such modest gains can be valuable
+at cloud deployment scale [37]. We plan to prepare upstream
+pull requests for these optimizations after further correctness
+checks and validation.
+7
+Related Work
+Evolutionary search. LLM-driven evolutionary search builds
+on early systems such as FunSearch and Algorithm Evolu-
+tion using Large Language Models (AEL), which showed
+that repeated generation, evaluation, and reuse of candidates
+can improve algorithmic heuristics [30,40]. OpenEvolve pro-
+vides an open implementation of this style of search [41],
+while AlphaEvolve, PACEvolve, ShinkaEvolve, Darwin,
+and SkyDiscover add richer agent pipelines, search policies
+for long runs, or modular control over the search loop [2,22,
+31,36,43].
+Avoiding variability. Some works try to sidestep measure-
+ment variability, each with its own trade-offs. Many studies
+run evolution on a single machine or GPU [23,41,43]. This
+removes differences between machines during search, but
+run-to-run noise within a VM remains [16], evaluations can
+no longer run in parallel, and the result may overfit to that
+one machine. Research-Driven Agents [21] keep parallelism
+by replacing noisy VMs and accepting only low-variance
+runs. However, the remaining machines generally still vary in
+speed, and can change over time. Other works replace the real
+system with a simulator or emulator [5,6,10,11,18,38,42].
+This gives up the fidelity of real hardware, and only works
+when an accurate simulator exists.
+Partial solutions. Several works handle one part of the prob-
+lem, but none guides a distributed code search across ma-
+chines and workloads. TUNA [16] tunes a fixed set of config-
+uration parameters rather than editing code. It flags configura-
+tions with high variance and uses system metrics to correct
+noisy scores, but it does not model multiple workloads. It
+also cannot easily be extended to a dynamic search space.
+CUDA-L1 [26] re-runs unusually large speedups on a second
+GPU to catch measurement flukes, but smaller errors below
+its fixed threshold go unnoticed, and the threshold requires
+tuning to fit each task. ShinkaEvolve [22] can run each can-
+didate several times, optionally stopping early against a fixed
+threshold, to get a more stable score. However, repeating runs
+on one worker cannot tell a gain specific to that machine from
+one that holds on every machine. ECO [28] converts CPU
+savings measured after deployment into normalized cores to
+account for differences in hardware speed, but does not use
+this to choose candidates during search.
+8
+Conclusion
+We presented Marlin, a code evolution search strategy that
+treats program selection as a decision problem under noisy,
+machine and workload dependent measurements. Marlin’s
+model separates program improvements from favorable envi-
+ronments and noise, and its sampling policy measures only
+where a reading can change the decision. Code evolution
+for large systems should be judged by robust deployed per-
+formance and the cost of finding it, not by the best single
+measurement observed during search.
+References
+[1] Shubham Agarwal, Akshat Gupta, Mike Heddes, Dilara
+Soylu, Rui Meng, Patrick Tser Jern Kon, Jiefeng Chen,
+Mert Cemri, Shu Liu, et al. DuoDiscover: Scaling au-
+tonomous discovery beyond the evaluation bottleneck,
+12
+
+
+--- Page 13 ---
+2026. URL: https://arxiv.org/abs/2610.17184,
+arXiv:2610.17184.
+[2] Anonymous code evolution system.
+[3] Jason Ansel, Shoaib Kamil, Kalyan Veeramachaneni,
+Jonathan Ragan-Kelley, Jeffrey Bosboom, Una-May
+O’Reilly, and Saman Amarasinghe. OpenTuner: An ex-
+tensible framework for program autotuning. In Proceed-
+ings of the 23rd International Conference on Parallel Ar-
+chitectures and Compilation, PACT ’14, pages 303–316,
+New York, NY, USA, 2014. Association for Computing
+Machinery. doi:10.1145/2628071.2628092.
+[4] Bob Carpenter, Andrew Gelman, Matthew D. Hoffman,
+Daniel Lee, Ben Goodrich, Michael Betancourt, Mar-
+cus Brubaker, Jiqiang Guo, Peter Li, and Allen Riddell.
+Stan: A probabilistic programming language.
+Jour-
+nal of Statistical Software, 76(1):1–32, 2017.
+doi:
+10.18637/jss.v076.i01.
+[5] Audrey Cheng, Shu Liu, Melissa Pan, Zhifei Li, Shub-
+ham Agarwal, Mert Cemri, Bowen Wang, Alexander
+Krentsel, Tian Xia, Jongseok Park, Shuo Yang, Jeff
+Chen, Lakshya Agrawal, Ashwin Naren, Shulu Li, Ruiy-
+ing Ma, Aditya Desai, Jiarong Xing, Koushik Sen,
+Matei Zaharia, and Ion Stoica. Let the barbarians in:
+How AI can accelerate systems performance research,
+2025. URL: https://arxiv.org/abs/2512.14806,
+arXiv:2512.14806.
+[6] Audrey Cheng, Shu Liu, Melissa Pan, Zhifei Li, Bowen
+Wang, Alex Krentsel, Tian Xia, Mert Cemri, Jongseok
+Park, Shuo Yang, Jeff Chen, Lakshya Agrawal, Aditya
+Desai, Jiarong Xing, Koushik Sen, Matei Zaharia, and
+Ion Stoica. Barbarians at the gate: How ai is upending
+systems research, 2025. URL: https://arxiv.org/
+abs/2510.06189, arXiv:2510.06189.
+[7] Brian F. Cooper, Adam Silberstein, Erwin Tam, Raghu
+Ramakrishnan, and Russell Sears. Benchmarking cloud
+serving systems with ycsb.
+In Proceedings of the
+1st ACM Symposium on Cloud Computing, SoCC ’10,
+page 143–154, New York, NY, USA, 2010. Association
+for Computing Machinery.
+doi:10.1145/1807128.
+1807152.
+[8] Siying Dong, Andrew Kryczka, Yanqin Jin, and Michael
+Stumm. Evolution of development priorities in key-
+value stores serving large-scale applications: The
+RocksDB experience.
+In 19th USENIX Confer-
+ence on File and Storage Technologies, FAST ’21,
+pages 33–49, USA, February 2021. USENIX Associa-
+tion. URL: https://www.usenix.org/conference/
+fast21/presentation/dong.
+[9] Matthijs Douze, Alexandr Guzhva, Chengqi Deng, Jeff
+Johnson, Gergely Szilvasy, Pierre-Emmanuel Mazaré,
+Maria Lomeli, Lucas Hosseini, and Hervé Jégou. The
+Faiss library. arXiv:2401.08281, 2025. URL: https:
+//arxiv.org/abs/2401.08281.
+[10] Rohit Dwivedula, Divyanshu Saxena, Aditya Akella,
+Swarat Chaudhuri, and Daehyeok Kim.
+Man-made
+heuristics are dead. long live code generators!, 2025.
+arXiv:2510.08803 [cs.OS].
+URL: https://arxiv.
+org/abs/2510.08803, arXiv:2510.08803.
+[11] Rohit Dwivedula, Divyanshu Saxena, Sujay Yadalam,
+Eric Hayden Campbell, Daehyeok Kim, and Aditya
+Akella.
+Vulcan:
+Instance-specialized, verifiable
+systems heuristics through llm-driven search, 2026.
+URL:
+https://arxiv.org/abs/2512.25065,
+arXiv:2512.25065.
+[12] Ayat Fekry, Lucian Carata, Thomas Pasquier, Andrew
+Rice, and Andy Hopper. To tune or not to tune? in search
+of optimal configurations for data analytics. In Proceed-
+ings of the 26th ACM SIGKDD International Confer-
+ence on Knowledge Discovery and Data Mining, pages
+2494–2504, 2020. doi:10.1145/3394486.3403299.
+[13] Peter Frazier, Warren B. Powell, and Savas Dayanik.
+The knowledge-gradient policy for correlated normal
+beliefs. INFORMS Journal on Computing, 21(4):599–
+613, 2009. URL: https://doi.org/10.1287/ijoc.
+1080.0314.
+[14] Peter I. Frazier. A tutorial on bayesian optimization,
+2018.
+URL: https://doi.org/10.48550/arXiv.
+1807.02811, arXiv:1807.02811.
+[15] Peter I. Frazier, Warren B. Powell, and Savas Dayanik.
+A knowledge-gradient policy for sequential information
+collection. SIAM Journal on Control and Optimization,
+47(5):2410–2439, 2008.
+arXiv:https://doi.org/
+10.1137/070693424, doi:10.1137/070693424.
+[16] Johannes Freischuetz, Konstantinos Kanellis, Brian
+Kroth, and Shivaram Venkataraman. TUNA: Tuning
+unstable and noisy cloud applications. In Proceedings
+of the Twentieth European Conference on Computer
+Systems, pages 954–973. ACM, 2025. URL: https://
+dl.acm.org/doi/10.1145/3689031.3717480, doi:
+10.1145/3689031.3717480.
+[17] Ori Hadary, Luke Marshall, Ishai Menache, Abhisek
+Pan, Esaias E Greeff, David Dion, Star Dorminey,
+Shailesh Joshi, Yang Chen, Mark Russinovich, and
+Thomas Moscibroda.
+Protean:
+VM allocation
+service at scale.
+In 14th USENIX Symposium
+on Operating Systems Design and Implementation
+(OSDI 20), pages 845–861. USENIX Association,
+13
+
+
+--- Page 14 ---
+November 2020. URL: https://www.usenix.org/
+conference/osdi20/presentation/hadary.
+[18] Pouya
+Hamadanian, Pantea
+Karimi, Arash Nasr-
+Esfahany, Kimia Noorbakhsh, Joseph Chandler, Ali
+ParandehGheibi, Mohammad Alizadeh, and Hari Bal-
+akrishnan. Glia: A human-inspired AI for automated
+systems design and optimization, 2025. URL: https://
+arxiv.org/abs/2510.27176, arXiv:2510.27176.
+[19] Tomas Kalibera and Richard Jones.
+Rigorous
+benchmarking in reasonable time.
+SIGPLAN No-
+tices, 48(11):63–74, 2013.
+doi:10.1145/2555670.
+2464160.
+[20] Konstantinos Kanellis, Cong Ding, Brian Kroth, An-
+dreas Müller, Carlo Curino, and Shivaram Venkatara-
+man. Llamatune: sample-efficient dbms configuration
+tuning. Proc. VLDB Endow., 15(11):2953–2965, jul
+2022. doi:10.14778/3551793.3551844.
+[21] Alex Kim.
+Research-driven agents: What hap-
+pens
+when
+your agent reads
+before
+it codes,
+Apr 2026.
+URL: https://blog.skypilot.co/
+research-driven-agents/.
+[22] Robert Tjarko Lange, Yuki Imajuku, and Edoardo Cetin.
+Shinkaevolve: Towards open-ended and sample-efficient
+program evolution, 2025. URL: https://arxiv.org/
+abs/2509.19349, arXiv:2509.19349.
+[23] Robert Tjarko Lange, Qi Sun, Aaditya Prasad, Max-
+ence Faldor, Yujin Tang, and David Ha. Towards robust
+agentic CUDA kernel benchmarking, verification, and
+optimization, 2025. URL: https://arxiv.org/abs/
+2509.14279, arXiv:2509.14279.
+[24] Philipp Leitner and Jürgen Cito. Patterns in the chaos—a
+study of performance variation and predictability in pub-
+lic iaas clouds. ACM Trans. Internet Technol., 16(3), apr
+2016. doi:10.1145/2885497.
+[25] Benjamin Letham, Brian Karrer, Guilherme Ottoni, and
+Eytan Bakshy. Constrained Bayesian Optimization with
+Noisy Experiments. Bayesian Analysis, 14(2):495 – 519,
+2019. https://doi.org/10.1214/18-BA1110. doi:
+10.1214/18-BA1110.
+[26] Xiaoya Li, Albert Wang, Guoyin Wang, Jiwei Li, and
+Chris Shum. CUDA-L1: Improving CUDA optimiza-
+tion via contrastive reinforcement learning.
+In The
+Fourteenth International Conference on Learning Repre-
+sentations (ICLR), 2026. URL: https://arxiv.org/
+abs/2507.14111, arXiv:2507.14111.
+[27] Gang Liao, Hongsen Qin, Ying Wang, Alicia Golden,
+Michael Kuchnik, Yavuz Yetim, Jia Jiunn Ang, Chunli
+Fu, Yihan He, Samuel Hsia, Zewei Jiang, Dianshi
+Li, et al.
+KernelEvolve: Scaling agentic kernel
+coding for heterogeneous AI accelerators at Meta,
+2025. URL: https://arxiv.org/abs/2512.23236,
+arXiv:2512.23236.
+[28] Hannah Lin, Martin Maas, Maximilian Roquemore, Ar-
+man Hasanzadeh, Fred Lewis, Yusuf Simonson, Ameya
+Shringi, Hongwen Dai, Patrick Musau, Tzu-Wei Yang,
+Amir Yazdanbakhsh, Deniz Altinbüken, et al. ECO:
+An LLM-driven efficient code optimizer for warehouse
+scale computers. In 20th USENIX Symposium on Oper-
+ating Systems Design and Implementation (OSDI 26),
+pages 589–625, 2026.
+URL: https://arxiv.org/
+abs/2503.15669, arXiv:2503.15669.
+[29] Linux Kernel Documentation.
+Extensible scheduler
+class, 2026. Accessed 2026-06-29. URL: https://
+docs.kernel.org/scheduler/sched-ext.html.
+[30] Fei Liu, Xialiang Tong, Mingxuan Yuan, and Qingfu
+Zhang. Algorithm evolution using large language model,
+2023. URL: https://arxiv.org/abs/2311.15249,
+arXiv:2311.15249.
+[31] Shu Liu, Mert Cemri, Shubham Agarwal, Alexander
+Krentsel, Ashwin Naren, Qiuyang Mang, Zhifei Li, Ak-
+shat Gupta, Monishwaran Maheswaran, Audrey Cheng,
+Melissa Pan, Ethan Boneh, Kannan Ramchandran,
+Koushik Sen, Alexandros G. Dimakis, Matei Zaharia,
+and Ion Stoica.
+Skydiscover: A flexible framework
+for ai-driven scientific and algorithmic discovery, 2026.
+URL: https://skydiscover-ai.github.io/blog.
+html.
+[32] Aleksander Maricq, Dmitry Duplyakin, Ivo Jimenez,
+Carlos Maltzahn, Ryan Stutsman, and Robert Ricci.
+Taming performance variability.
+In Proceedings of
+the 13th USENIX Conference on Operating Systems
+Design and Implementation, OSDI’18, page 409–425,
+USA, 2018. USENIX Association. URL: https://dl.
+acm.org/doi/10.5555/3291168.3291198.
+[33] Jean-Baptiste Mouret and Jeff Clune.
+Illuminating
+search spaces by mapping elites.
+arXiv preprint
+arXiv:1504.04909, 2015.
+[34] Todd Mytkowicz, Amer Diwan, Matthias Hauswirth,
+and Peter F. Sweeney.
+Producing wrong data with-
+out doing anything obviously wrong! SIGPLAN Not.,
+44(3):265–276, mar 2009.
+doi:10.1145/1508284.
+1508275.
+[35] NGINX Project. NGINX. https://nginx.org/en/.
+[36] Alexander Novikov, Ngân V˜u, Marvin Eisenberger,
+Emilien Dupont, Po-Sen Huang, Adam Zsolt Wagner,
+Sergey Shirobokov, Borislav Kozlovskii, Francisco J. R.
+14
+
+
+--- Page 15 ---
+Ruiz, Abbas Mehrabian, M. Pawan Kumar, Abigail See,
+Swarat Chaudhuri, George Holland, Alex Davies, Sebas-
+tian Nowozin, Pushmeet Kohli, and Matej Balog. Al-
+phaevolve: A coding agent for scientific and algorith-
+mic discovery, 2025. URL: https://arxiv.org/abs/
+2506.13131, arXiv:2506.13131.
+[37] Anna Pavlenko, Bogdan Crivat, Brandon Haynes, Carlo
+Curino, Fotis Psallidas, Jaro Slawinski, Johannes Freis-
+chuetz, Laura Pereira Sanchez, Markus Weimer, Math-
+ieu Demarne, Matthias Jasny, Mauktik Gandhi, Max
+Bovykin, Mirco Milletari, Purbasha Ghosh, Qiushi
+Bai, Raghu Ramakrishnan, Rahul Pandita, Sergiy Ma-
+tusevich, Shivaram Venkataraman, Subru Krishnan,
+Md. Tareq Mahmood, Tiemo Bang, Venkatesh Emani,
+Xuan Zhao, and Yiwen Zhu. Towards an AI software
+factory for data systems, 2026. URL: https://arxiv.
+org/abs/2609.36323, arXiv:2609.36323.
+[38] Ao Qu, Han Zheng, Zijian Zhou, Yihao Yan, Yihong
+Tang, Shao Yong Ong, Fenglu Hong, Kaichen Zhou,
+Chonghe Jiang, Minwei Kong, Jiacheng Zhu, Xuan
+Jiang, Sirui Li, Cathy Wu, Bryan Kian Hsiang Low,
+Jinhua Zhao, and Paul Pu Liang. CORAL: Towards
+autonomous multi-agent evolution for open-ended dis-
+covery, 2026. URL: https://arxiv.org/abs/2604.
+01658, arXiv:2604.01658.
+[39] Mark Raasveldt and Hannes Muehleisen.
+DuckDB.
+https://github.com/duckdb/duckdb, 2026.
+[40] Bernardino
+Romera-Paredes,
+Mohammadamin
+Barekatain, Alexander Novikov, Matej Balog, M Pawan
+Kumar, Emilien Dupont, Francisco JR Ruiz, Jordan S
+Ellenberg, Pengming Wang, Omar Fawzi, et al. Math-
+ematical discoveries from program search with large
+language models. Nature, 625(7995):468–475, 2024.
+[41] Asankhaya Sharma.
+OpenEvolve: an open-source
+evolutionary coding agent.
+https://github.com/
+algorithmicsuperintelligence/openevolve,
+2025.
+[42] Alexander Shypula, Aman Madaan, Yimeng Zeng, Uri
+Alon, Jacob Gardner, Milad Hashemi, Graham Neubig,
+Parthasarathy Ranganathan, Osbert Bastani, and Amir
+Yazdanbakhsh. Learning performance-improving code
+edits. In The Twelfth International Conference on Learn-
+ing Representations (ICLR), 2024.
+URL: https://
+arxiv.org/abs/2302.07867, arXiv:2302.07867.
+[43] Minghao Yan, Bo Peng, Benjamin Coleman, Ziqi
+Chen, Zhouhang
+Xie, Shuo
+Chen, Zhankui
+He,
+Noveen Sachdeva, Isabella Ye, Weili Wang, Chi Wang,
+Ed H. Chi, Fernando Pereira, Wang-Cheng Kang,
+Derek Zhiyuan Cheng, and Beidou Wang.
+Pace-
+volve: Enabling progress-aware consistent evolution,
+2026. URL: https://arxiv.org/abs/2601.10657,
+arXiv:2601.10657.
+[44] Bohan Zhang, Dana Van Aken, Justin Wang, Tao Dai,
+Shuli Jiang, Jacky Lao, Siyuan Sheng, Andrew Pavlo,
+and Geoffrey J. Gordon. A demonstration of the ot-
+tertune automatic database management system tuning
+service. Proc. VLDB Endow., 11(12):1910–1913, aug
+2018. doi:10.14778/3229863.3236222.
+15
