@@ -1,0 +1,1355 @@
+--- Page 1 ---
+Delay-Aware Online Distillation Scheduling for
+Continual Adaptation of Edge LLMs
+Wenhao Yuan♠, Chenchen Lin♠, Jian Chen♠, Jinfeng Xu♡, Shuo Yang♠, Zewei Liu♠, Edith Cheuk Han Ngai♠,∗
+♠The University of Hong Kong
+♡The University of British Columbia
+Abstract—Large language models (LLMs) are deployed on
+resource-constrained edge devices that adapt to evolving tasks
+with only limited, delayed supervision from powerful cloud
+models. Existing cloud-edge LLM systems rely on direct cloud
+inference or treat adaptation as offline, leaving continuous online
+adaptation under such constraints unexplored. To enable long-
+horizon adaptation of edge LLMs, we formulate cloud-edge
+collaborative reasoning as an online on-policy distillation (OPD)
+problem, where the edge model learns from cloud supervision
+and determines distillation triggering and burst duration under
+exogenous delay, limited budgets, and evolving tasks. We analyze
+consecutive distillation steps and show that the net benefit is
+non-monotone, arising from diminishing gains from optimization
+saturation, delay-induced staleness that scales down each step’s
+effective gain, and continual forgetting. We prove that this yields
+a minimum-cost finite optimal distillation horizon per burst,
+characterize it in closed form as a decreasing function of the cloud
+response delay, and establish a delay-dependent critical per-burst
+budget below which the horizon scales with the budget and above
+which it saturates. We develop an online distillation scheduler
+with hard budget feasibility on every sample path. Experiments
+on real LLM reasoning tasks validate our theoretical findings
+and demonstrate improved long-term performance.
+I. INTRODUCTION
+Large language models (LLMs) are increasingly deployed
+on resource-constrained edge devices to support latency-
+sensitive and privacy-aware applications [1], [2]. However,
+directly executing large-scale models at the edge remains
+challenging due to limited computation, memory, and energy
+resources, while relying solely on remote cloud inference
+introduces additional communication overhead and service
+latency [3]. This motivates cloud–edge collaborative LLM
+systems, where lightweight edge models handle frequent local
+requests and powerful cloud models provide additional rea-
+soning capability when required [4], [5]. Such a paradigm
+enables efficient utilization of cloud intelligence while reduc-
+ing dependence on expensive remote inference. Nevertheless,
+long-term deployment introduces a new challenge beyond
+inference efficiency: the edge model should continuously adapt
+to evolving user demands and reasoning workloads instead
+of remaining fixed after deployment [6]. Therefore, enabling
+effective and sustainable capability evolution for edge LLMs
+becomes a critical problem.
+To improve the capability of lightweight edge models,
+existing cloud–edge LLM systems mainly follow two com-
+plementary directions. The first relies on inference-time col-
+∗Corresponding Author
+laboration, where challenging requests are selectively routed
+to cloud models or processed through cascaded architectures
+to balance accuracy, latency, and communication costs [7],
+[8]. The second transfers knowledge from stronger models
+to lightweight edge models through offline distillation or
+compression before deployment [9], [10]. Although these
+approaches have significantly advanced cloud–edge inference,
+they primarily treat the edge model as a fixed component
+after deployment: cloud models are repeatedly used as external
+inference engines, or capability transfer is completed before
+serving begins. Consequently, they provide limited support
+for continuously improving edge models as workloads evolve.
+On-policy distillation (OPD) offers a promising direction by
+allowing the student model to receive supervision on the states
+it visits, thereby reducing the mismatch between training and
+deployment behaviors [11], [12]. Unlike offline distillation,
+OPD enables capability transfer along the student’s own de-
+ployment trajectory, making it a natural choice for adapting
+edge LLMs after deployment. However, existing OPD methods
+primarily study how to optimize the student given teacher
+supervision, while assuming that the supervision process itself
+is readily available. In a continuously operating cloud–edge
+system, supervision acquisition becomes an integral part of
+adaptation, as cloud guidance must be selectively obtained
+over time rather than passively consumed. This raises a fun-
+damental question: how can an edge LLM effectively leverage
+cloud supervision for continuous adaptation after deployment?
+Despite the potential of OPD, applying it to cloud-edge
+environments introduces challenges that are absent in conven-
+tional distillation settings. In offline training, teacher supervi-
+sion is typically generated and applied within the same opti-
+mization process, allowing the student to learn from timely and
+consistent guidance [13]. In contrast, cloud-based supervision
+in edge deployment must traverse communication and com-
+putation pipelines before reaching the student model. Du4ring
+this delay, the student parameters and the underlying workload
+distribution may evolve, making the returned supervision less
+aligned with the current adaptation state [14], [15]. Moreover,
+continuous adaptation requires balancing improvements on
+emerging tasks with the preservation of previously acquired
+capabilities, while cloud supervision incurs non-negligible
+resource costs and cannot be invoked indefinitely [6], [8], [16].
+These factors fundamentally change the nature of OPD from
+a training procedure into a long-horizon adaptation decision
+problem, where the value of additional supervision depends on
+arXiv:2612.19665v1  [cs.LG]  12 Dec 2026
+
+
+--- Page 2 ---
+the evolving interaction among model state, workload dynam-
+ics, and resources. This further raises a fundamental question:
+how can an edge LLM dynamically decide when to request
+cloud supervision and how much adaptation effort to allocate
+for sustained improvement over long-horizon operation?
+To address this question, we formulate cloud–edge collab-
+orative reasoning as an online on-policy distillation schedul-
+ing problem and propose HALO (Horizon-Aware Learning-
+guided OPD scheduling), as illustrated in Fig. 1. We first
+analyze consecutive distillation steps within a supervision
+burst and show that the net benefit is non-monotone, driven
+by optimization saturation, delay-induced staleness, and con-
+tinual forgetting. Building on this analysis, we characterize
+a minimum-cost finite optimal distillation horizon per burst
+in closed form as a decreasing function of the cloud response
+delay, and establish a delay-dependent critical per-burst budget
+below which the horizon scales with the budget and above
+which it saturates. Finally, we develop an online scheduler
+that realizes this horizon principle through causal marginal-
+utility estimation and a virtual budget queue, deciding burst
+triggering and duration from observable signals alone, with
+an explicit affordability check that guarantees hard budget
+feasibility. Our key contributions are summarized as follows:
+• We formulate a new cloud–edge collaborative reasoning
+problem for continual edge-LLM adaptation as an online
+on-policy distillation scheduling problem. Unlike con-
+ventional cloud offloading or offline capability transfer,
+the proposed formulation models the cloud as a delayed
+supervisor and jointly considers OPD triggering and
+burst duration under exogenous delay, finite supervision
+budgets, and evolving workloads.
+• We theoretically characterize the dynamics of delayed
+OPD over consecutive supervision steps. By modeling
+the impact of delay-induced supervision staleness on
+effective learning gains, we show that the cumulative net
+benefit of extending an OPD burst can be non-monotone
+and derive a minimum-cost finite optimal distillation
+horizon. We further obtain its closed-form dependence
+on cloud response delay and establish a delay-dependent
+critical budget that determines whether the effective hori-
+zon is budget-limited or utility-limited.
+• We develop HALO, an online scheduler combining
+causal utility estimation, burst activation control, and
+dynamic budget pricing, and establish hard budget fea-
+sibility on every sample path. Experiments on real-world
+LLM reasoning tasks evaluate the proposed scheduler.
+II. RELATED WORK
+A. Cloud–Edge Collaborative LLM Inference
+Deploying LLMs on resource-constrained edge devices
+motivates cloud-edge collaborative systems that combine a
+powerful cloud model with a lightweight edge model [1], [17],
+[18]. A common paradigm offloads difficult requests to the
+cloud for centralized execution, while the edge serves easy
+requests locally, using query routing or cascaded inference to
+trade off accuracy against latency and communication cost [7],
+[19], [20]. Another line equips the edge model with stronger
+capability ahead of deployment through knowledge transfer
+from the cloud teacher, typically via offline distillation or one-
+time compression before the model is shipped to the device [9],
+[21], [22]. Recent work further explores speculative decoding
+and collaborative generation between cloud and edge models
+to accelerate inference while preserving quality [8], [23], [24].
+These works demonstrate that coordinating a strong cloud
+model with a weak edge model can substantially reduce cost
+while retaining much of the cloud-level reasoning quality.
+Despite these advances, existing cloud–edge LLM sys-
+tems mainly focus on serving-time cloud offloading or pre-
+deployment capability transfer, providing limited support for
+adapting deployed edge models to evolving reasoning work-
+loads. The problem of enabling sustained edge-side adaptation
+in dynamic environments remains insufficiently characterized,
+particularly in terms of how cloud resources should be utilized
+to support long-horizon model evolution.
+B. On-Policy Distillation and Online Scheduling
+A parallel line of work studies knowledge transfer and re-
+source allocation under sequential decision-making constraints
+[25], [26]. Knowledge distillation transfers a teacher’s behav-
+ior to a student through soft targets, and on-policy distillation
+improves upon offline imitation by supervising the student
+on the states it actually visits, mitigating the distribution
+mismatch that arises when a student is trained only on teacher-
+generated data [11], [13], [27], [28]. To decide when to invoke
+costly supervision under long-term resource limits, budget-
+constrained online control methods, most notably Lyapunov
+drift and virtual-queue techniques, convert a global budget
+into a dynamic per-slot price and admit provable regret or
+stability guarantees against the best fixed policy [29]–[31].
+Related online learning and bandit formulations further study
+acquiring informative but expensive feedback under budgets
+and delayed observations [32]–[34], showing that on-policy
+supervision and budget-aware online scheduling are effective
+when explicit optimal supervision is scarce or costly to obtain.
+However, existing distillation methods generally assume
+synchronous and fresh supervision, while budget-aware online
+schedulers overlook the impact of delayed supervision on
+adaptation dynamics. Thus, existing approaches provide lim-
+ited support for coordinating costly supervision with evolving
+model states and workloads, leaving open how to effectively
+manage cloud-assisted adaptation over extended operation.
+III. SYSTEM MODEL
+A. Cloud–Edge Architecture and Online Task Stream
+We consider a cloud–edge reasoning system consisting of
+a powerful cloud teacher and a resource-constrained edge stu-
+dent. Unlike conventional cloud offloading paradigms, where
+requests are transmitted to the cloud for centralized execution,
+the edge student in our setting remains responsible for serving
+all incoming reasoning requests locally. The cloud teacher is
+
+
+--- Page 3 ---
+Cloud Teacher
+OPD
+Supervision
+Edge
+Student
+Step 3: Dense Token Scoring
+Distill Now?
+𝜏𝑡
+Step 4: Return Soft Target
+𝑦𝑡
+𝑇 After Delay 𝑑𝑡
+Request
+Local Answer
+Trajectory
+𝑥𝑡~𝐷𝑡
+Online
+Task Stream
+Task
+Edge student 𝜋𝜃𝑡
+Request
+Local
+Answer
+HALO
+Scheduler
+Step 1: Local Inference 
+& Rollout
+Step 2: Decide 𝑎𝑡
+& Upload 𝜏𝑡if 𝑎𝑡= 1
+Cloud Teacher 𝜋𝑇
+Step 5: Reverse-KL Update 𝜃;
+Update መ𝑑, 𝜇𝐵, and State
+IDLE
+BRUST
+Send @ t:
+𝜃𝑡, 𝐷𝑡
+Apply @ 𝑡+ 𝑑𝑡:
+𝜃𝑡+𝑑𝑡, 𝐷𝑡+𝑑𝑡
+Delay 𝑑𝑡
+(up+cloud+down+queue)
+Student Model
+Evolution
+Task Drift
+𝜃𝑡→𝜃𝑡+𝑑𝑡
+𝐷𝑡→𝐷𝑡+𝑑𝑡
+Asynchronous OPD
+Supervision Staleness
+Fig. 1: Overview of the HALO framework. The edge student serves all requests locally, while the cloud teacher is selectively
+invoked as a remote supervisor returning delayed token-level OPD targets. The scheduler decides burst triggering and duration
+from observable signals under delay and a finite budget.
+selectively invoked as an auxiliary supervisor to provide token-
+level guidance through on-policy distillation (OPD).
+The cloud teacher follows policy πT, while the edge student
+follows an evolving policy πθt, where θt ∈Rp denotes the
+student parameters at the beginning of slot t. The teacher
+provides stronger reasoning capability at the cost of additional
+remote computation and communication overhead, whereas
+the student operates close to end users with limited resources.
+We focus on a target edge student, while other users sharing
+the cloud teacher are abstracted as external workload. Over a
+horizon of T time slots, the student serves an online stream
+of reasoning requests. At slot t, a request xt arrives from
+an unknown distribution Dt and is processed by the current
+student policy πθt, producing a reasoning trajectory
+τt = (st,1, zt,1, . . . , st,Lt, zt,Lt) ∼πθt(· | xt),
+(1)
+where st,h denotes the reasoning state at step h, zt,h represents
+the generated token or action, and Lt is the trajectory length.
+The trajectory determines the final response and induces an
+inference error errt(θt) 1. The request distribution Dt evolves
+over time to capture changing workloads. We characterize the
+temporal variation of the task stream as δt ≜dist(Dt+1, Dt),
+where dist(·, ·) denotes a probability metric (e.g., total varia-
+tion or Wasserstein distance).
+B. Asynchronous On-Policy Distillation Interaction
+The interaction between the edge student and the cloud
+teacher is governed by an asynchronous supervision mecha-
+nism. After serving the incoming request xt locally and gener-
+ating the corresponding trajectory τt, the edge scheduler deter-
+mines whether additional supervision from the cloud teacher is
+1The concrete form of errt(θt) depends on the downstream task, such as
+answer failure in mathematical reasoning, execution failure in code generation,
+or unsuccessful task completion in tool-use scenarios
+required. We denote this binary decision by at ∈{0, 1}, where
+at = 1 indicates that the generated trajectory is uploaded
+for remote OPD supervision, while at = 0 indicates that the
+student continues local execution without cloud interaction.
+With at = 1, the trajectory τt is transmitted to the cloud
+teacher, which evaluates the student-generated reasoning pro-
+cess and provides token-level soft targets yT
+t,h ≜πT(· | st,h),
+h ∈[Lt]. Although these targets are produced by the stronger
+teacher model, the supervision remains on-policy with respect
+to the edge student, since the supervised states are collected
+from trajectories generated by the deployed student policy
+πθt rather than from independently sampled teacher rollouts,
+allowing the returned supervision to directly reflect the states
+encountered by the deployed model during online operation.
+However, unlike conventional synchronous distillation, the
+requested supervision cannot be immediately applied to the
+student due to remote communication and computation over-
+head. Let dt ∈{1, . . . , dmax} denote the response delay of an
+OPD request initiated at slot t. We decompose the delay into
+dt = dup
+t
++ dcloud
+t
++ ddown
+t
++ qt,
+(2)
+where dup
+t , dcloud
+t
+, ddown
+t
+, and qt represent the uplink trans-
+mission delay, cloud teacher inference time, downlink trans-
+mission delay, and cloud-side queueing delay, respectively.
+Due to this asynchronous execution, the supervision generated
+from an earlier trajectory may only become available after the
+student model and the request distribution have evolved. Let
+Rt ≜{j < t : aj = 1, j + dj = t} denote the set of OPD
+requests whose supervision results are returned at slot t. For a
+returned supervision signal initiated at slot j, the teacher target
+is generated from the historical trajectory τj but is applied to
+the current student parameters θt. The corresponding delayed
+
+
+--- Page 4 ---
+distillation gradient is therefore given by
+gstale
+j→t (θt) ≜∇θ
+∑︂Lj
+h=1 DKL(πθ(· | sj,h)∥yT
+j,h)⃓⃓θ=θt.
+(3)
+The asynchronous interaction follows a causal execution
+order within each slot: a request first arrives and is served by
+the current student; the scheduler then determines whether to
+initiate a new OPD request based on currently available infor-
+mation; finally, all supervision signals returned from previous
+OPD requests in Rt are applied to update the student model.
+This ordering captures the online decision constraint that
+newly requested supervision cannot influence the request that
+triggered the scheduling decision, while returned supervision
+only affects future student evolution.
+C. Supervision Staleness and Student Dynamics
+The delayed supervision returned from the cloud teacher
+is generated according to the student trajectory and workload
+distribution at the time of invocation, but is only applied after
+the student model and the request stream have evolved over
+dt slots. This delay creates a temporal mismatch between the
+state distribution under which the supervision signal is gener-
+ated and the state distribution under which it is utilized. To
+characterize this mismatch, we introduce the state-occupancy
+distribution µθ,D induced by policy πθ under request distribu-
+tion D. Specifically, the staleness of the supervision requested
+at slot t is defined as st ≜dist(µθt,Dt, µθt+dt,Dt+dt). The
+first distribution characterizes the state-visitation regime from
+which the teacher target is generated, whereas the second
+describes the regime in which the target is eventually applied
+to the evolved student model. Therefore, st measures the
+mismatch introduced by asynchronous supervision rather than
+the intrinsic quality of the teacher prediction.
+The temporal mismatch is jointly induced by the evolution
+of the student model and the drift of the reasoning workload.
+Under the Lipschitz continuity of the occupancy distribution
+with respect to both model parameters and request distribu-
+tions, the staleness can be bounded as
+st ≤Lµ ∥θt+dt −θt∥+ LD dist(Dt, Dt+dt),
+(4)
+where the first term captures the state mismatch caused by
+local student adaptation, while the second term reflects the
+change in the encountered workload during the supervision
+delay. This decomposition reveals the fundamental coupling
+in the cloud–edge reasoning system: the value of remote
+supervision is determined not only by the response delay
+itself, but also by how rapidly the local model and operating
+environment evolve during the delay.
+To quantify the remaining utility of delayed supervision,
+we associate each returned target with an effective-supervision
+coefficient ρt = R(st), where R : [0, smax] →[ρmin, ρ0],
+0 < ρmin ≤ρ0, R(0) = ρ0, and R(·) is non-increasing. The
+coefficient ρt characterizes the extent to which a historical
+teacher target remains informative for the current student state,
+rather than indicating whether the original teacher prediction is
+correct. In particular, a target may be optimal for the trajectory
+from which it was generated but provide limited optimization
+benefit after the student policy and workload distribution
+have shifted. The returned teacher targets are applied through
+OPD without replay mechanisms or additional continual-
+learning regularization in the student training objective. For
+a target generated from trajectory τj and returned at slot
+t = j+dj, the student minimizes the per-token KL divergence
+∑︁Lj
+h=1 DKL(πθ(·|sj,h)∥yT
+j,h) between its policy and the teacher
+targets over the collected states.
+During optimization, the historical trajectory and teacher
+targets are treated as fixed supervision samples, and gradients
+are computed only regarding the current student parameters.
+Although the supervision target becomes stale when applied,
+the corresponding trajectory remains on-policy with respect to
+the deployed student policy at the collection time. Using the
+returned supervision set Rt, the student evolution follows
+θt+1 = θt −η
+∑︂
+j∈Rt(gstale
+j→t (θt) + ξj,t),
+(5)
+where the learning rate η > 0 and ξj,t denotes stochastic-
+gradient noise. The effective-supervision coefficient ρj does
+not alter the implemented gradient update and measures how
+much useful learning signal remains after delayed application.
+D. Resource Constraints and Causal Information Structure
+The student dynamics characterize how delayed teacher
+supervision influences the evolution of the edge model. To
+determine whether such supervision should be requested, the
+scheduler must additionally consider the resource expenditure
+associated with each OPD invocation and the information
+available at the decision time. We associate each remote
+OPD request with a bounded and time-varying invocation cost
+cdist
+t
+∈[cmin, cmax], 0 < cmin ≤cmax < ∞, which captures
+the communication overhead for uploading student trajecto-
+ries, the computation cost incurred by cloud-teacher inference,
+and the transmission cost of returning token-level supervision
+signals. We assume that cdist
+t
+is observable before selecting the
+scheduling action at, whereas the response delay dt remains
+unknown until the requested supervision is completed. The
+cumulative expenditure over the horizon is constrained by
+∑︁T
+t=1 atcdist
+t
+≤B, where B denotes the total OPD budget
+over the finite horizon of T slots. For continuing services, the
+constraint can be equivalently characterized via the average
+budget rate b ≜B/T, where the two quantities describe
+different operational scales: B limits the overall resource
+consumption throughout the horizon, whereas b determines the
+sustainable long-term supervision rate.
+Given the causal nature of online scheduling, the decision
+at slot t can only depend on information before initiating a
+new request. The scheduler observes the current trajectory,
+the associated invocation cost, the current student parameters,
+and the supervision results returned from previously completed
+OPD requests. In contrast, the response delay of the newly
+initiated request is not available at the decision time. We
+characterize the causal information through the history
+Ht ≜σ(x1:t, τt, cdist
+1:t , a1:t−1, {(dj, yT
+j ) : j+dj <t}, θt). (6)
+
+
+--- Page 5 ---
+where the returned delays and teacher targets include only
+OPD requests completed before the slot-t decision. The re-
+maining budget is measurable with respect to Ht, since it is de-
+termined by historical scheduling actions and their associated
+costs. To estimate the current remote-service condition without
+accessing future latency information, the scheduler maintains a
+causal delay estimator ˆdt based on previously completed OPD
+requests. Let ¯dt ≜
+1
+|Rt|
+∑︁
+j∈Rt dj denote the average delay of
+supervision requests completed at slot t whenever Rt̸ = ∅.
+An exponentially weighted update is given by
+ˆdt+1 =
+{︄
+(1 −βd) ˆdt + βd ¯dt,
+Rt̸ = ∅,
+ˆdt,
+Rt = ∅, βd ∈(0, 1].
+(7)
+An admissible scheduling policy therefore selects at as an
+Ht-measurable decision and cannot condition on the unreal-
+ized delay dt. The delay estimate ˆdt is itself an Ht-measurable
+statistic derived only from completed supervision requests.
+E. Problem Formulation
+We introduce an intertemporal trade-off in remote super-
+vision: an OPD invocation consumes supervision budget im-
+mediately, while its benefit is realized only after the returned
+supervision updates the student model. We define the per-slot
+system loss as
+ℓt ≜errt(θt) + λF Ft(θt),
+(8)
+where the two terms represent current inference error and
+capability degradation over previous workloads, respectively.
+The coefficient λF ≥0 controls the importance of capability
+retention. The retention metric Ft guides scheduling, while the
+hard budget constrains supervision expenditure.
+An OPD invocation affects future student parameters
+through (5), so the scheduler allocates limited supervision
+across time to improve inference performance while preserving
+previous capabilities. Let Πc denote the causal policy class,
+where each policy π
+= {πt}T
+t=1 selects at
+= πt(Ht).
+The budget-constrained online OPD scheduling problem is
+formulated as
+P1 : min
+π∈ΠcEπ
+[︃∑︂T
+t=1(errt(θt)+λF Ft(θt))
+]︃
+(9a)
+s.t.
+∑︂T
+t=1 atcdist
+t
+≤B, at ∈{0, 1}, t ∈[T]
+(9b)
+θt+1 = θt −η
+∑︂
+j∈Rt(gstale
+j→t (θt) + ξj,t)
+(9c)
+The expectation is taken over the request stream, response
+delays, stochastic-gradient noise, and policy randomness. P1
+is a stateful online control problem: scheduling actions influ-
+ence future model evolution, the workload distribution changes
+over time, and future delays are unavailable at decision time.
+Therefore, the problem cannot be decomposed into indepen-
+dent per-slot optimizations.
+The formulation involves two temporal scales. The rollout
+horizon Lt characterizes the number of reasoning steps within
+a trajectory τt and determines the granularity of token-level
+OPD supervision. At a higher scheduling level, we introduce
+an OPD burst as a sequence of consecutive OPD invocations
+triggered during a continuous supervision phase, where K
+denotes its length, enabling the following analysis.
+IV. DELAY-AWARE DISTILLATION HORIZON ANALYSIS
+In this section, we study how cloud response delay affects
+the effective duration of an OPD burst. Directly optimizing
+P1 is challenging due to delayed supervision feedback and
+the coupled evolution of student parameters and workloads.
+Instead, we extract the local structure induced by consecutive
+OPD invocations and characterize how the marginal utility of
+extending a burst changes under a stable delay regime. This
+analysis leads to an intra-burst stopping criterion that captures
+the impact of supervision delay on OPD scheduling.
+A. Analytical Setting
+We consider an OPD burst initiated at an arbitrary slot t0.
+The index k ∈{1, 2, . . .} denotes the order of consecutive
+OPD invocations within the burst and is distinguished from
+the global slot index. We focus on a local regime where the
+student model evolves gradually, and the workload distribution
+changes smoothly, enabling the analysis of burst-level schedul-
+ing behavior without requiring an explicit characterization of
+the global nonconvex and nonstationary learning dynamics.
+Assumption 1 (Bounded local evolution). Within a burst
+and its response-delay window, the student evolution and
+workload drift are bounded as ∥θt+1 −θt∥≤umax and
+0 ≤δt ≤δmax. Moreover, the state-occupancy distribution
+is locally Lipschitz with respect to the student parameters and
+request distributions:
+dist(µθ,D, µθ′,D′) ≤Lµ∥θ −θ′∥+ LD dist(D, D′).
+(10)
+Assumption 2 (Linear residual convergence [35]). Let Φk
+denote the remaining improvable OPD residual after k fresh
+updates, measured relative to the capacity-limited teacher
+projection. For Φ0 > 0, OPD updates in the local regime
+follow a linear contraction: Φk = qΦk−1, q ∈(0, 1).
+The expected improvement contributed by the k-th fresh
+OPD invocation is the residual reduction it produces, which
+follows directly from Assumption 2:
+Gfresh
+k
+≜Φk−1 −Φk = G0 qk−1, G0 ≜(1 −q)Φ0.
+(11)
+Thus the geometric decay Gfresh
+k+1 = qGfresh
+k
+and its mono-
+tone decrease are consequences of local linear convergence
+rather than a separate modeling choice, with q interpreted as
+the per-update contraction rate and G0 as the first-step fresh
+gain.
+For an additional OPD invocation within a burst, let ¯D ≥0
+and ¯cdist > 0 denote the expected marginal retention penalty
+and invocation cost. With a fixed local budget opportunity
+price µbud ≥0, define
+Cloc ≜λF ¯D + µbud¯cdist > 0.
+(12)
+The positivity condition requires at least one of the weighted
+retention penalty and budget opportunity cost to be positive.
+
+
+--- Page 6 ---
+Section V-C uses the dynamic price Qt/V to account for
+changing budget scarcity.
+B. Delay-Induced Supervision Degradation
+We first quantify how cloud response delay reduces the util-
+ity of remote supervision through supervision staleness. The
+following lemma establishes a direct relationship between the
+delay incurred during supervision delivery and the mismatch
+between the target generation and application stages.
+Lemma 1 (Delay–staleness bound). Under Assumption 1, the
+staleness of a target requested at slot t satisfies st ≤dt vloc,
+where vloc ≜vupd+vdrift aggregates the model evolution rate
+vupd ≜Lµumax and the workload drift rate vdrift ≜LDδmax.
+Lemma 1 shows that delay affects supervision effectiveness
+through the evolution of the student model and workload
+during the response interval. A larger adaptation rate or faster
+workload drift amplifies the mismatch induced by the same
+response delay. For a locally stable delay regime with charac-
+teristic delay ¯d, we use schar( ¯d) ≜¯d vloc as the characteristic
+staleness scale. We model the effective gain of the k-th OPD
+invocation as
+Gk( ¯d) ≜R(schar( ¯d))Gfresh
+k
+= G0R(schar( ¯d))qk−1,
+(13)
+where the effectiveness factor R(schar( ¯d)) captures the degra-
+dation caused by delayed supervision, while qk−1 represents
+the intrinsic marginal-gain decay within a burst due to local
+linear convergence in (11). Hence, delay scales the overall
+gain profile, whereas the invocation index determines the
+relative decay across consecutive OPD updates. For analytical
+tractability, we adopt the exponential instantiation R(s) =
+ρ0 exp(−αs), α > 0. Substituting schar( ¯d) into (13) yields
+Gk( ¯d) = G0ρ0 exp(−α ¯d vloc)qk−1.
+(14)
+The subsequent horizon analysis only relies on the mono-
+tonicity of R(·). The exponential form is introduced only to
+derive an explicit relationship between the optimal burst length
+and the delay regime.
+C. Optimal Intra-Burst Horizon
+The marginal utility of the k-th OPD invocation within a
+burst is ˜︁ϕk( ¯d) ≜Gk( ¯d) −Cloc, where Gk( ¯d) denotes the
+delay-dependent effective gain in (14) and Cloc is the marginal
+cost in (12). Accordingly, the cumulative utility of a burst with
+depth K is
+˜︁G(K; ¯d) ≜
+∑︂K
+k=1
+˜︁ϕk( ¯d), ˜︁G(0; ¯d) = 0.
+(15)
+Theorem 1 (Optimal Horizon). Under Assumption 2, the local
+gain model in (13), and Cloc > 0, with the exponential
+effectiveness model (14), if G1( ¯d) > Cloc, the marginal
+utility ˜︁ϕk( ¯d) decreases strictly with k and transitions once
+from positive to non-positive. The minimum-cost optimal burst
+horizon is
+K∗( ¯d) ≜max{k ≥1 : ˜︁ϕk( ¯d) > 0} =
+⌈︁
+K∗
+c ( ¯d)
+⌉︁
+−1,
+(16)
+where K∗
+c ( ¯d) > 1 is the continuous root of ˜︁ϕk( ¯d) = 0:
+K∗
+c ( ¯d) = 1 + log(G0ρ0/Cloc) −α ¯d vloc
+−log q
+.
+(17)
+The maximizer of ˜︁G(K; ¯d) is uniquely K∗( ¯d) when K∗
+c ( ¯d) /∈
+Z, and ties with K∗( ¯d)+1 when K∗
+c ( ¯d) ∈Z. If G1( ¯d) ≤Cloc,
+then ˜︁ϕ1( ¯d) ≤0, resulting in K∗
+c ( ¯d) ≤1 and K∗( ¯d) = 0 (tied
+with K = 1 if G1( ¯d) = Cloc).
+Theorem 1 characterizes the useful horizon of an individual
+OPD burst under a fixed delay regime. In the idealized
+single-machine setting with instantaneous supervision, the
+corresponding horizon is obtained by evaluating K∗
+c (0). The
+reduction caused by cloud–edge delay is
+K∗
+c (0) −K∗
+c ( ¯d) = α ¯d vloc
+−log q ,
+(18)
+which isolates the staleness penalty from the optimization-
+saturation and retention terms that keep K∗
+c (0) finite.
+D. Horizon Sensitivity and Budget Constraint
+The closed-form relaxation in (17) characterizes how the
+useful burst horizon varies with system conditions and
+scheduling preferences. Since K∗( ¯d) = max{0, ⌈K∗
+c ( ¯d)⌉−1},
+its sensitivity follows directly from K∗
+c ( ¯d). The response
+delay ¯d introduces a negative linear term, while the retention
+weight and budget price λF , µbud increase Cloc and reduce
+the logarithmic term. Therefore, K∗
+c decreases monotonically
+with ¯d, λF , and µbud. In particular, K∗
+c (0) −K∗
+c ( ¯d) =
+α ¯d vloc/(−log q) quantifies the horizon reduction caused by
+supervision staleness, which becomes larger under faster stu-
+dent evolution or workload drift. The above horizon assumes
+that sufficient supervision budget is available for the burst.
+Under the global budget constraint in (9b), let Bburst denote
+the budget allocated to the current burst. For constant invo-
+cation cost cdist
+k
+= ¯cdist, the budget-feasible burst depth is
+characterized as follows.
+Proposition 1 (Budget-limited effective horizon). Under the
+conditions of Theorem 1 and constant invocation cost, for
+Bburst ≥0, the minimum-cost optimal budget-feasible burst
+depth is
+K∗
+eff( ¯d) = min
+{︃
+K∗( ¯d),
+⌊︃Bburst
+¯cdist
+⌋︃}︃
+.
+(19)
+Define the critical burst budget Bc( ¯d)
+≜
+K∗( ¯d) ¯cdist
+and the continuous budget-feasible envelope
+˜︁K∗
+eff( ¯d)
+≜
+min{K∗( ¯d), Bburst/¯cdist}. From Proposition 1,
+∂˜︁K∗
+eff( ¯d)
+∂Bburst
+=
+⎧
+⎨
+⎩
+1
+¯cdist ,
+Bburst < Bc( ¯d),
+0,
+Bburst > Bc( ¯d),
+(20)
+which indicates that the burst is budget-limited below Bc( ¯d)
+and utility-limited above it. Moreover, because Bc( ¯d) =
+K∗( ¯d) ¯cdist and ∂K∗
+c ( ¯d)/∂¯d < 0, the critical budget is
+nonincreasing with delay. Hence, larger response delay reduces
+both the useful burst horizon and the budget required to reach
+the corresponding utility limit.
+
+
+--- Page 7 ---
+V. ONLINE DISTILLATION SCHEDULING
+A. Observable Marginal-Utility Estimation
+The horizon analysis in Section IV characterizes the
+marginal utility within an OPD burst. However, the required
+quantities are not directly available at scheduling time. We
+therefore construct causal estimators for the effective supervi-
+sion gain, fresh OPD benefit, and retention degradation.
+From (6), the delay of a newly initiated OPD request is
+unknown before completion. We estimate the current delay
+regime with ˆ︁dt from (7). Based on Lemma 1, the correspond-
+ing staleness and supervision effectiveness are estimated as
+ˆ︁st = ˆ︁dt ˆ︁vloc,t, ˆ︁ρt = R(ˆ︁st), where ˆ︁vloc,t is the estimated local
+evolution rate. The fresh OPD benefit is predicted by a causal
+model Fψt learned from completed OPD interactions. Given
+trajectory features ht, we estimate ˆ︁At = Fψt(ht). After the
+supervision result is returned, the observed improvement is
+used to update Fψt. Combining the fresh gain estimate and
+delay-induced effectiveness yields ˆ︁∆+
+t = ˆ︁ρt ˆ︁At, consistent with
+the decomposition in (13). Similarly, the marginal retention
+degradation is estimated as ˆ︁∆−
+t = Hωt(ht, θt), where Hωt is
+updated using the observed change of the retention functional
+over previous workloads. The online controller estimates the
+learning benefit net of retention degradation as
+ˆ︁ut ≜ˆ︁∆+
+t −λF ˆ︁∆−
+t ,
+(21)
+which combines predicted learning gain and retention cost.
+The virtual queue supplies the dynamic budget price used in
+the scheduling decision.
+B. Hysteretic Burst Control
+The utility estimator determines whether an ongoing burst
+should continue, but it does not determine when supervision
+should be activated. We therefore introduce a hysteretic con-
+troller to regulate burst initiation under time-varying service
+conditions. Let ˆ︁gt denote an observable estimate of the current
+service quality gap, which can be obtained from uncertainty es-
+timates, verifier feedback, prediction errors, or teacher–student
+performance discrepancy. We introduce two thresholds 0 ≤
+g < g and maintain a controller state Zt ∈{IDLE, BURST}.
+When the controller is idle, a new burst is triggered only when
+the quality gap crosses the upper threshold. This hysteresis
+prevents repeated activations after burst termination when the
+gap remains within the activation region. The provisional state
+before scheduling the current slot is defined as
+˜︁Zt =
+⎧
+⎪
+⎨
+⎪
+⎩
+BURST,
+Zt = IDLE, ˆ︁gt−1 < g ≤ˆ︁gt,
+IDLE,
+Zt = BURST, ˆ︁gt ≤g,
+Zt,
+otherwise.
+(22)
+The hysteretic controller regulates burst activation and ter-
+mination, while the budget-adjusted utility determines the
+burst depth by issuing additional OPD requests only when
+the estimated utility is positive and sufficient budget remains.
+These two mechanisms correspond to the two-level decision
+structure of the original problem: burst activation under evolv-
+ing service conditions and intra-burst allocation within a local
+Algorithm 1 HALO: Horizon-Aware OPD Scheduling
+Require: Student parameters θ1; budget B; thresholds g, g;
+queue weight V ; delay smoothing factor βd
+1: Initialize Z1 ←IDLE, Q1 ←0, Br
+1 ←B
+2: Initialize causal estimators ˆ︁d1, Fψ1, Hω1, ˆ︁vloc,1
+3: for t = 1, . . . , T do
+4:
+Observe request xt and generate τt ∼πθt(·|xt)
+5:
+Serve locally and obtain quality-gap estimate ˆ︁gt
+6:
+Update provisional burst state ˜︁Zt according to (22)
+7:
+Estimate immediate utility ˆ︁ut according to (21)
+8:
+Compute Mt ←V ˆ︁ut −Qtcdist
+t
+9:
+Select action at according to (23)
+10:
+if at = 1 then
+11:
+Upload τt and request teacher supervision
+12:
+end if
+13:
+Apply returned OPD supervision from Rt
+14:
+Update estimators with OPD feedback
+15:
+Update virtual budget queue and remaining budget
+16:
+Update controller state using (24)
+17: end for
+supervision episode. After termination, the controller returns to
+the idle state and can initiate a new burst when the quality gap
+crosses the activation threshold again and budget is available.
+C. Budget-Aware Online Policy
+The previous subsections provide causal estimates of OPD
+utility and regulate burst activation. We then integrate these
+components with the global budget constraint to construct
+the complete online scheduler and HALO (Horizon-Aware
+Learning-guided OPD scheduling), an online policy that im-
+plements the delay-dependent burst-horizon principle through
+causal utility estimation under a finite supervision budget.
+The global budget couples decisions across different bursts.
+To capture the opportunity cost of current supervision usage,
+we maintain a virtual budget queue Qt+1 = [Qt+atcdist
+t
+−b]+,
+b = B/T, where Q1 = 0. A larger Qt indicates that pre-
+vious OPD consumption exceeds the desired average budget
+rate. The ratio Qt/V is the online counterpart of the local
+opportunity price µbud in Section IV. Given the estimated
+immediate utility ˆ︁ut, we define Mt ≜V ˆ︁ut −Qtcdist
+t
+, where V
+balances immediate OPD benefit and long-term budget preser-
+vation. The remaining hard budget is additionally tracked as
+Br
+t ≜B −∑︁t−1
+j=1 ajcdist
+j
+. The OPD scheduling action is then
+at = I
+{︂
+˜︁Zt = BURST, Mt > 0, cdist
+t
+≤Br
+t
+}︂
+.
+(23)
+An OPD request is issued when the system is in burst mode,
+the estimated utility exceeds the budget opportunity cost, and
+sufficient budget remains. The controller state is then updated
+Zt+1 =
+{︄
+IDLE, ˜︁Zt = BURST, (Mt ≤0 or cdist
+t
+> Br
+t),
+˜︁Zt,
+otherwise.
+(24)
+Thus, the hysteresis controller determines burst activation,
+while the budget-adjusted score governs burst continuation.
+
+
+--- Page 8 ---
+2.5
+5.0
+7.5
+10.0
+12.5
+15.0
+Burst depth k
+0.0
+0.5
+1.0
+Cumulative utility 
+closed-form prediction
+empirical
+(a) Finite optimal burst horizon
+0
+2
+4
+6
+8
+Characteristic delay d
+0
+2
+4
+Optimal burst depth K *
+closed-form K *
+c (d)
+empirical optimum
+(b) Delay monotonicity of K∗
+0
+5
+10
+per-burst budget Bburst
+0
+2
+4
+effective depth K *
+eff
+d = 0
+d = 2
+d = 4
+(c) Budget-limited effective horizon
+Fig. 2: Burst-horizon behavior under varying delay and budget: (a) a finite optimal horizon K∗from the unimodal utility; (b)
+K∗shrinking with delay ¯d; (c) budget- vs. utility-limited effective horizon K∗
+eff.
+The complete procedure is summarized in Alg. 1. Rather than
+explicitly computing the analytical horizon K∗( ¯d), HALO
+realizes the same principle through the causal estimators
+above: a larger response delay lowers ˆ︁ρt, a stronger retention
+degradation enlarges ˆ︁∆−
+t , and the virtual budget queue adapts
+supervision intensity under the global budget constraint.
+The affordability check in (23) ensures Br
+t+1 = Br
+t −
+atcdist
+t
+≥0 whenever Br
+t ≥0. Starting from Br
+1 = B,
+induction gives ∑︁T
+t=1 atcdist
+t
+≤B on every sample path.
+After a burst terminates, the controller remains idle until
+a new upward crossing of the activation threshold occurs.
+A persistently high quality gap alone therefore does not
+repeatedly restart supervision. A new crossing triggers an
+OPD request when the budget-adjusted score is positive and
+sufficient budget remains.
+VI. EXPERIMENTS
+A. Experiment Settings
+We instantiate the cloud–edge system with an edge student
+Qwen2.5-1.5B on a single RTX 4090 and a cloud teacher
+Qwen3.5-Plus API. The request stream alternates between
+two task types, mathematical reasoning (GSM8K) and factual
+question answering (MMLU), so that the request distribution
+Dt drifts as the active task switches; the switching frequency
+controls the drift level, from block-wise alternation (low VT ) to
+rapid interleaving (high VT ). The student serves each request
+locally and is updated online by LoRA (r=16, α=32 on
+the {q, k, v, o}-projections, base frozen). When at=1, the
+student-generated trajectory τt is uploaded and scored by the
+teacher, keeping the supervision on-policy. We use the top-5
+truncated (renormalized) teacher distribution as the soft target
+and optimize DKL(πθ∥yT) over this support, with tokens
+aligned across the shared Qwen tokenizer. Each returned target
+is applied after a software-injected delay dt via a timestamped
+buffer, so that the characteristic delay ¯d can be swept while
+other factors are fixed, and the student performs one LoRA
+gradient step per returned target. The invocation cost cdist
+t
+is
+measured by the token usage of each OPD call, known at
+decision time while the delay dt is not.
+Accuracy (%) by ( ¯d, VT )
+Methods
+(L, L)
+(L, H)
+(H, L)
+(H, H)
+Ret.(%)
+Bud.(%)
+NEVER
+61.7
+54.3
+61.7
+54.3
+100.0
+0.0
+ALWAYS
+66.8
+63.6
+60.4
+56.9
+78.6
+100.0
+FIXED-RATE
+67.2
+63.1
+62.7
+58.2
+86.4
+100.0
+RANDOM
+66.3
+61.8
+61.6
+56.7
+84.7
+100.0
+DELAY-AGNOSTIC
+67.9
+65.2
+61.1
+57.6
+85.8
+100.0
+HALO (ours)
+68.4
+66.7
+65.3
+63.2
+92.7
+86.5
+TABLE I: Task performance across the delay-drift regimes
+(L/H = low/high). Acc.: success rate under (low/high) ¯d and
+VT ; Ret.: score retained on the alternate task; Bud.: consumed
+fraction of budget B. Best per column in bold.
+B. Experimental Results
+We validate the theoretical predictions of the delay-aware
+burst-horizon analysis in Fig. 2. The results consistently match
+the derived structural properties. Fig. 2(a) shows that the
+cumulative utility exhibits a unimodal pattern with a unique
+optimum, where the empirical peak closely matches the pre-
+dicted horizon K∗( ¯d), confirming that optimization saturation
+and retention cost naturally induce a finite supervision horizon.
+Fig. 2(b) further verifies the delay dependence: the optimal
+burst depth decreases monotonically with the characteristic
+delay ¯d and follows the closed-form prediction, demonstrat-
+ing that cloud latency reduces effective supervision through
+staleness. Fig. 2(c) confirms the budget transition predicted
+by Proposition 1: the continuous budget-feasible envelope
+grows linearly under budget-limited regimes and saturates
+once supervision becomes utility-limited, with larger delays
+reducing both the attainable horizon and the critical budget.
+TABLE I reports the end-to-end performance under different
+delay–drift regimes. HALO achieves the best accuracy across
+all settings while using only 86.5% of the budget, whereas
+non-adaptive baselines consume the full budget with inferior
+performance, demonstrating that effective supervision depends
+on adaptive distillation timing and depth rather than addi-
+tional resource usage. The performance gap becomes more
+pronounced under challenging environments: compared with
+the strongest baseline, HALO improves accuracy by about 5
+points in the (H, H) regime. Moreover, the increasing advan-
+
+
+--- Page 9 ---
+tage over DELAY-AGNOSTIC under larger delay verifies the
+importance of accounting for supervision staleness, while the
+widening gap over FIXED-RATE under higher drift highlights
+the benefit of adaptive burst reactivation. ALWAYS further
+shows that excessive distillation can be harmful when super-
+vision becomes stale. HALO achieves the highest retention
+among adaptive methods, indicating that the retention-aware
+utility estimation effectively suppresses detrimental updates.
+These results confirm that the proposed delay-aware horizon
+principle translates into robust end-to-end gains, especially
+under severe delay and workload variation.
+VII. CONCLUSION
+This paper studied long-horizon adaptation of edge LLMs
+through cloud-assisted on-policy distillation under delayed
+supervision, evolving workloads, and limited budgets. We for-
+mulated cloud–edge collaborative reasoning as an online OPD
+scheduling problem, where the edge model serves requests
+locally and selectively acquires token-level guidance from a
+cloud teacher. We revealed the intrinsic supervision horizon
+of asynchronous OPD by showing that consecutive distillation
+steps are limited by diminishing optimization gains, delay-
+induced staleness, and capability retention costs, leading to a
+finite delay-dependent optimal burst horizon. Based on these
+insights, we proposed HALO, an online horizon-aware OPD
+scheduler that integrates causal utility estimation, hysteretic
+burst control, and budget-aware resource allocation. We es-
+tablished hard budget feasibility on every sample path, and
+experiments on real LLM reasoning tasks validated the theoret-
+ical findings and demonstrated improved long-term adaptation
+under constrained cloud supervision.
+APPENDIX A
+PROOF OF LEMMA 1
+Proof. By the definition of staleness and the local Lipschitz
+condition in (10),
+st = dist
+(︁
+µθt,Dt, µθt+dt,Dt+dt
+)︁
+≤Lµ ∥θt+dt −θt∥+ LD dist (Dt, Dt+dt) .
+(25)
+Applying the triangle inequality and the per-slot evolution
+bound in Assumption 1 gives
+∥θt+dt −θt∥≤
+∑︂t+dt−1
+m=t
+∥θm+1 −θm∥≤dtumax.
+(26)
+Similarly, the triangle inequality for the distribution metric
+and the bound on workload variation imply
+dist(Dt, Dt+dt)≤
+∑︂t+dt−1
+m=t
+dist(Dm, Dm+1)≤dtδmax. (27)
+Substituting (26) and (27) into (25), we obtain st
+≤
+dt (Lµumax + LDδmax) = dtvloc, where the equality follows
+from the definition of vloc.
+APPENDIX B
+PROOF OF THEOREM 1
+Proof. Under the exponential effectiveness model in (14),
+let A( ¯d) ≜G0ρ0 exp(−α ¯d vloc) > 0. The marginal utility
+is ˜︁ϕk( ¯d) = A( ¯d)qk−1 −Cloc. Since 0 < q < 1, we
+have ˜︁ϕk+1( ¯d) −˜︁ϕk( ¯d) = A( ¯d)qk−1(q −1) < 0. Thus, the
+marginal utility is strictly decreasing in k and converges to
+−Cloc < 0. First, suppose that G1( ¯d) = A( ¯d) > Cloc. The
+first marginal utility is positive, so the sequence transitions
+once from positive to non-positive. Solving the zero-marginal-
+utility equation for a real-valued index gives
+K∗
+c ( ¯d) = 1 + log(A( ¯d)/Cloc)
+−log q
+= 1 + log(G0ρ0/Cloc) −α ¯d vloc
+−log q
+> 1.
+(28)
+For every positive integer k, ˜︁ϕk( ¯d) > 0 ⇐⇒k < K∗
+c ( ¯d).
+Consequently, the largest index with strictly positive marginal
+utility is K∗( ¯d) =
+⌈︁
+K∗
+c ( ¯d)
+⌉︁
+−1. By the definition of cumula-
+tive utility, ˜︁G(K+1; ¯d)−˜︁G(K; ¯d) = ˜︁ϕK+1( ¯d). If K∗
+c ( ¯d) is not
+an integer, the cumulative utility increases strictly up to K∗( ¯d)
+and decreases strictly thereafter, making K∗( ¯d) the unique
+maximizer. If K∗
+c ( ¯d) = m is an integer, then ˜︁ϕm( ¯d) = 0,
+and the cumulative utility is maximized at exactly m −1 and
+m. The convention of skipping zero-marginal updates selects
+K∗( ¯d) = m−1, which also minimizes invocation cost among
+the two maximizers because each invocation has positive cost.
+Finally, suppose that G1( ¯d) ≤Cloc. Then K∗
+c ( ¯d) ≤1 and
+˜︁ϕ1( ¯d) ≤0. Strict monotonicity implies that all subsequent
+marginal utilities are negative. Hence, K = 0 is the unique
+maximizer when G1( ¯d) < Cloc, whereas K = 0 and K = 1
+are the only maximizers when G1( ¯d) = Cloc. Under the same
+convention, K∗( ¯d) = 0 in both cases.
+APPENDIX C
+PROOF OF PROPOSITION 1
+Proof. Since the burst depth is a nonnegative integer and each
+invocation incurs the constant cost ¯cdist > 0, the feasible set
+is K ∈{0, . . . , KB}, KB ≜
+⌊︁Bburst
+¯cdist
+⌋︁
+. By Theorem 1, K∗( ¯d)
+is the smallest unconstrained maximizer, and every marginal
+utility with index 1 ≤k ≤K∗( ¯d) is strictly positive. If
+KB ≥K∗( ¯d), the smallest unconstrained maximizer remains
+feasible and is therefore also the smallest budget-feasible
+maximizer. If KB < K∗( ¯d), all feasible increments have
+strictly positive marginal utility, so the cumulative utility
+is strictly increasing over the feasible set and is uniquely
+maximized at KB. Combining the two cases yields (19).
+
+
+--- Page 10 ---
+REFERENCES
+[1] R. Yi, L. Guo, S. Wei, A. Zhou, S. Wang, and M. Xu, “Edgemoe:
+Empowering sparse large language models on mobile devices,” IEEE
+Transactions on Mobile Computing, 2025.
+[2] C. Tian, X. Qin, K. Tam, L. Li, Z. Wang, Y. Zhao, M. Zhang,
+and C. Xu, “{CLONE}: Customizing {LLMs} for efficient {Latency-
+Aware} inference at the edge,” in 2025 USENIX Annual Technical
+Conference (USENIX ATC 25), 2025, pp. 563–585.
+[3] M. Zhang, X. Shen, J. Cao, Z. Cui, and S. Jiang, “Edgeshard: Efficient
+llm inference via collaborative edge computing,” IEEE Internet of Things
+Journal, vol. 12, no. 10, pp. 13 119–13 131, 2024.
+[4] J. Liu, Y. Du, K. Yang, J. Wu, Y. Wang, X. Hu, Z. Wang, Y. Liu, P. Sun,
+A. Boukerche et al., “Edge-cloud collaborative computing on distributed
+intelligence and model optimization: A survey,” IEEE Communications
+Surveys & Tutorials, 2026.
+[5] Z. Yao, Z. Tang, W. Yang, and W. Jia, “Enhancing llm qos through
+cloud-edge collaboration: A diffusion-based multi-agent reinforcement
+learning approach,” IEEE Transactions on Services Computing, 2025.
+[6] L. Wang, X. Zhang, H. Su, and J. Zhu, “A comprehensive survey of
+continual learning: Theory, method and application,” IEEE transactions
+on pattern analysis and machine intelligence, vol. 46, no. 8, pp. 5362–
+5383, 2024.
+[7] L. Chen, M. Zaharia, and J. Zou, “FrugalGPT: How to use large language
+models while reducing cost and improving performance,” Transactions
+on Machine Learning Research, 2024, featured Certification. [Online].
+Available: https://openreview.net/forum?id=cSimKw5p6R
+[8] S. Ye, B. Ouyang, L. Zeng, T. Qian, X. Chu, J. Tang, and X. Chen,
+“Jupiter: Fast and resource-efficient collaborative inference of generative
+llms on edge devices,” in IEEE INFOCOM 2025-IEEE Conference on
+Computer Communications.
+IEEE, 2025, pp. 1–10.
+[9] Y. Gu, L. Dong, F. Wei, and M. Huang, “MiniLLM: Knowledge
+distillation of large language models,” in The Twelfth International
+Conference on Learning Representations, 2024. [Online]. Available:
+https://openreview.net/forum?id=5h0qf7IBZZ
+[10] Z. Liu, C. Zhao, F. Iandola, C. Lai, Y. Tian, I. Fedorov, Y. Xiong,
+E. Chang, Y. Shi, R. Krishnamoorthi et al., “Mobilellm: Optimizing sub-
+billion parameter language models for on-device use cases,” in Forty-first
+International Conference on Machine Learning, 2024.
+[11] T. Ye, L. Dong, Z. Chi, X. Wu, S. Huang, and F. Wei, “Black-
+box on-policy distillation of large language models,” arXiv preprint
+arXiv:2511.10643, 2025.
+[12] S. Zhao, Z. Xie, M. Liu, J. Huang, G. Pang, F. Chen, and A. Grover,
+“Self-distilled reasoner: On-policy self-distillation for large language
+models,” arXiv preprint arXiv:2601.18734, 2026.
+[13] G. Hinton, O. Vinyals, and J. Dean, “Distilling the knowledge in a neural
+network,” arXiv preprint arXiv:1503.02531, 2015.
+[14] W. Kang, K. Galim, S. Oh, M. Kang, S. Park, D. Kim, M. Lee, M. Kim,
+R. Tiwari, Y. Zeng et al., “Asyncopd: How stale can on-policy distillation
+be?” arXiv preprint arXiv:2606.24143, 2026.
+[15] K. Liang, C. Tang, C. Bai, W. Liu, S. Yang, and Y. Wu, “Adwin: Adap-
+tive windows for horizon-aware on-policy distillation,” arXiv preprint
+arXiv:2605.28396, 2026.
+[16] J. Kirkpatrick, R. Pascanu, N. Rabinowitz, J. Veness, G. Desjardins,
+A. A. Rusu, K. Milan, J. Quan, T. Ramalho, A. Grabska-Barwinska
+et al., “Overcoming catastrophic forgetting in neural networks,” Pro-
+ceedings of the national academy of sciences, vol. 114, no. 13, pp.
+3521–3526, 2017.
+[17] Y. Liu, W. Han, C. Cai, X. Yuan, and C. Wang, “Privtune: Efficient and
+privacy-preserving fine-tuning of large language models via device-cloud
+collaboration,” in IEEE INFOCOM 2026-IEEE Conference on Computer
+Communications.
+IEEE, 2026, pp. 1–10.
+[18] A. Borzunov, D. Baranchuk, T. Dettmers, M. Riabinin, Y. Belkada,
+A. Chumachenko, P. Samygin, and C. Raffel, “Petals: Collaborative
+inference and fine-tuning of large models,” in Proceedings of the
+61st Annual Meeting of the Association for Computational Linguistics
+(Volume 3: System Demonstrations).
+Association for Computational
+Linguistics, 2023.
+[19] B. Tang, W. Xu, L. Zhang, B. Cao, Q. Yang, and K. Li, “Joint
+optimization of dynamic service selection and request routing in cloud-
+edge collaborative environments,” IEEE Internet of Things Journal,
+2025.
+[20] Z. Feng, L. Lu, Q. Li, Y. Chai, Z. Zhang, Y. Zhang, Y. Teng, and
+D. Guo, “Distributed inference optimization for large language model
+in edge-cloud collaborative networks,” in ICC 2025-IEEE International
+Conference on Communications.
+IEEE, 2025, pp. 6161–6166.
+[21] Y. Liu, Y. Wang, T. Zhang, Z. Shen, C. Peng, L. Wu, F. Xia, and J. Jin,
+“A structure-agnostic co-tuning framework for llms and slms in cloud-
+edge systems,” in Proceedings of the ACM Web Conference 2026, 2026,
+pp. 5667–5675.
+[22] T. Dettmers, M. Lewis, Y. Belkada, and L. Zettlemoyer, “Gpt3. int8 ():
+8-bit matrix multiplication for transformers at scale,” Advances in neural
+information processing systems, vol. 35, pp. 30 318–30 332, 2022.
+[23] T. Cai, Y. Li, Z. Geng, H. Peng, J. D. Lee, D. Chen, and T. Dao,
+“Medusa: Simple LLM inference acceleration framework with multiple
+decoding heads,” in Forty-first International Conference on Machine
+Learning, 2024. [Online]. Available: https://openreview.net/forum?id=
+PEpbUobfJv
+[24] X. Miao, G. Oliaro, Z. Zhang, X. Cheng, Z. Wang, Z. Zhang, R. Y. Y.
+Wong, A. Zhu, L. Yang, X. Shi et al., “Specinfer: Accelerating large
+language model serving with tree-based speculative inference and ver-
+ification,” in Proceedings of the 29th ACM International Conference
+on Architectural Support for Programming Languages and Operating
+Systems, Volume 3, 2024, pp. 932–949.
+[25] D.-W. Zhou, H.-L. Sun, J. Ning, H.-J. Ye, and D.-C. Zhan, “Continual
+learning with pre-trained models: a survey,” in Proceedings of the Thirty-
+Third International Joint Conference on Artificial Intelligence, 2024, pp.
+8363–8371.
+[26] J. Zheng, S. Qiu, C. Shi, and Q. Ma, “Towards lifelong learning of large
+language models: A survey,” ACM Computing Surveys, vol. 57, no. 8,
+pp. 1–35, 2025.
+[27] X. Chen, J. Wang, W. Zhu, P. Qiu, X. Dong, H. Sang, Z. Wang,
+A. Geramifard, and F. Luo, “Soda: Semi on-policy black-box distillation
+for large language models,” arXiv preprint arXiv:2604.03873, 2026.
+[28] W. Yuan, C. Lin, J. Chen, J. Xu, S. Yang, and E. C.-H. Ngai, “Learning
+what to activate: Combinatorial capability allocation for long-horizon
+multimodal agents,” arXiv preprint arXiv:2609.27869, 2026.
+[29] M. Neely, Stochastic network optimization with application to commu-
+nication and queueing systems.
+Morgan & Claypool Publishers, 2010.
+[30] Y. Li, S. Xia, M. Zheng, B. Cao, and Q. Liu, “Lyapunov optimization-
+based trade-off policy for mobile cloud offloading in heterogeneous
+wireless networks,” IEEE Transactions on Cloud Computing, vol. 10,
+no. 1, pp. 491–505, 2019.
+[31] Y. Li, C. Chen, L. Feng, J. Zeng, T. Wang, and Y. Wu, “Lyapunov-
+guided latency optimization in semantic communication empowered
+edge networks,” IEEE Transactions on Mobile Computing, 2026.
+[32] B. Settles, “Active learning literature survey,” 2009.
+[33] A. Ryabchenko, I. Attias, and D. M. Roy, “Capacity-constrained online
+learning with delays: Scheduling frameworks and regret trade-offs,” in
+Proceedings of Thirty Eighth Conference on Learning Theory, ser. Pro-
+ceedings of Machine Learning Research, N. Haghtalab and A. Moitra,
+Eds., vol. 291.
+PMLR, 30 Jun–04 Jul 2025, pp. 4973–5014.
+[34] L. Zierahn, D. Van Der Hoeven, T. Lancewicki, A. Rosenberg, and
+N. Cesa-Bianchi, “A unified analysis of nonstochastic delayed feedback
+for combinatorial semi-bandits, linear bandits, and mdps,” Journal of
+Machine Learning Research, vol. 26, no. 104, pp. 1–60, 2025.
+[35] L. Bottou, F. E. Curtis, and J. Nocedal, “Optimization methods for large-
+scale machine learning,” SIAM review, vol. 60, no. 2, pp. 223–311, 2018.

@@ -1,0 +1,3900 @@
+--- Page 1 ---
+1
+Dynamic Model Placement for Edge LLM
+Inference: Benefits and Operating Limits
+Jiaming Cheng, Student Member, IEEE, and Duong Tung Nguyen, Member, IEEE
+Abstract—Dynamic model placement enables capacity-constrained edge large language model (LLM) services to reuse GPUs across
+models with asynchronous demand peaks, potentially reducing hardware requirements and cloud offloading costs. However, loading
+new model instances consumes network bandwidth, temporarily reduces inference capacity, and incurs costs that may outweigh the
+benefits of adaptation. We characterize the economic value of dynamic placement and identify the operating conditions governing its
+effectiveness. We formulate a joint optimization problem for dynamic model placement, request routing, cloud offloading, and energy
+management that explicitly captures instance-level loading costs and inference capacity losses. Through theoretical analysis of pooled
+GPU resources, we derive capacity thresholds characterizing when dynamic placement can accommodate model-demand peaks with
+fewer GPUs than static placement and establish sufficient economic conditions under which cloud offloading savings outweigh loading
+fees and the cost of lost inference capacity. We develop a rolling-horizon algorithm to coordinate placement and resource allocation
+over time. H100-calibrated, trace-driven experiments with identical period-wise aggregate GPU demand and initial states demonstrate
+that temporal variation in model demand increases median hindsight cost savings over static placement from below 6% to over 26%.
+Under observed-period demand, previous-day static placement requires 20–50% more GPUs at the smallest tested fleet sizes
+achieving 95% mean edge-served compute. The results further reveal that geographical resource pooling can diminish placement
+value, while loading overhead and delayed demand observations limit achievable savings, making simpler autoscaling policies
+preferable in certain operating regimes.
+Index Terms—Large language models, edge–cloud computing, dynamic model placement, GPU resource allocation, LLM inference,
+cloud offloading, resource management.
+✦
+1
+INTRODUCTION
+Operators increasingly deploy open-weight large language models
+(LLMs) on edge infrastructures to reduce latency, satisfy data
+locality requirements, and avoid cloud inference charges [1], [2].
+A capacity-constrained edge GPU fleet may serve multiple LLMs
+with distinct temporal demand patterns. Coding and conversation
+workloads exhibit different daily patterns [3], while BurstGPT
+records sharp demand bursts [4] and ServeGen reveals hetero-
+geneous demand patterns across model groups [5]. As demand
+composition changes, one model may experience insufficient in-
+ference capacity while GPUs allocated to others remain under-
+utilized. Since LLM serving requires model weights resident in
+GPU memory, reallocating GPUs across models requires weight
+loading and startup. Dynamic model placement enables temporal
+GPU reuse across asynchronous model-demand peaks rather than
+reserving capacity for each model’s individual peak, potentially
+reducing hardware requirements and cloud offloading costs.
+At each decision epoch, the operator determines the number
+of instances of each LLM to retain or deploy at each edge node,
+subject to GPU inventory and loading bandwidth constraints. Each
+instance is an independently serving model copy that may occupy
+multiple GPUs. Requests are routed to available instances subject
+to a mean network-delay budget, with remaining demand offloaded
+to the cloud at a per-request cost. Model placement determines
+model availability, GPU occupancy, and inference capacity, while
+geographical routing enables resource pooling across nodes. These
+decisions are jointly coordinated with grid electricity procurement,
+The authors are with the School of Electrical, Computer and Energy
+Engineering, Arizona State University, Tempe, AZ, USA. Email: {jiaming,
+duongnt}@asu.edu
+renewable energy utilization, and battery dispatch to minimize
+operating costs.
+The fundamental tradeoff arises when GPU resources are
+scarce. Reallocating GPUs to models experiencing higher demand
+can reduce cloud offloading costs, but loading new instances con-
+sumes bandwidth, incurs fees, and temporarily reduces inference
+capacity. Removing existing instances may also increase subse-
+quent offloading when demand for displaced models recovers. Dy-
+namic placement is economically beneficial when cloud offloading
+and energy savings outweigh loading fees and additional offload-
+ing caused by loading delays and displaced capacity. Short-lived
+demand bursts may not justify loading, while delayed observations
+may cause late deployment or premature capacity removal. Access
+to already loaded instances at other nodes and sufficient capacity
+to accommodate individual model-demand peaks can reduce the
+need for temporal GPU reuse. Thus, placement value depends
+on GPU scarcity, demand composition, routing flexibility, loading
+overhead, cloud inference prices, and demand information.
+Geographical load balancing coordinates workload allocation
+and energy management [6]–[10], while edge service placement
+addresses service availability, routing, resource constraints, and
+switching costs [11]–[15]. Our earlier Green-LLM framework [6]
+uses binary placement without explicitly accounting for the load-
+ing overhead of per-instance capacity additions. Recent LLM serv-
+ing systems improve GPU utilization through resource sharing,
+efficient loading, and adaptive instance configurations [2], [3],
+[16]–[18]. Despite these advances, the relationship among tempo-
+ral GPU reuse, hardware requirements, and placement economics
+remains insufficiently understood, particularly under loading over-
+head and limited demand information.
+We therefore investigate the following research question: When
+arXiv:2612.19725v1  [cs.AI]  12 Dec 2026
+
+
+--- Page 2 ---
+2
+and why does dynamic model placement reduce operating costs
+and GPU capacity requirements in capacity-constrained edge–
+cloud LLM infrastructures, and which system parameters govern
+its effectiveness? We distinguish potential placement value from
+savings achievable under practical operating conditions.
+Our main contributions are as follows:
+•
+Modeling: We formulate a mixed-integer linear program
+(MILP) jointly optimizing dynamic model placement, re-
+quest routing, cloud offloading, and energy management.
+Unlike binary placement, our instance-level formulation
+captures the bandwidth consumption, loading fees, and
+inference capacity losses associated with each additional
+model instance.
+•
+Theory: In a pooled reference model, we derive static
+and dynamic GPU capacity thresholds and establish that
+comonotone demands eliminate placement value under
+divisible capacity and equal cloud values per GPU-second,
+but not necessarily with whole model instances. We further
+derive sufficient capacity requirements under loading de-
+lays and economic break-even conditions accounting for
+loading fees and lost inference capacity.
+•
+Algorithm: We develop a rolling-horizon algorithm ac-
+counting for instance-loading overhead and inter-temporal
+resource coupling, with an instance-dependent additive
+performance guarantee under exact block data and an a
+posteriori cost certificate under forecast updates.
+•
+Evaluation: H100-calibrated, trace-driven experiments
+characterize the factors governing placement effective-
+ness. Controlled hindsight comparisons on BurstGPT and
+ServeGen, preserving period-wise aggregate GPU de-
+mand, model-specific daily GPU work, and initial states,
+show that temporal variation in model demand increases
+median savings over static placement from below 6% to
+over 26%. Under observed-period demand, previous-day
+static requires 20–50% more GPUs at the smallest tested
+fleet sizes achieving 95% mean edge-served compute.
+Geographical resource pooling can diminish placement
+value, while loading overhead and delayed observations
+can make simpler autoscaling policies preferable.
+2
+RELATED WORK
+LLM serving and GPU resource management. LLM serving sys-
+tems improve inference throughput through continuous batching
+and paged memory [19], prefill–decode disaggregation [20], and
+spatial–temporal GPU sharing [16], [17]. DynamoLLM adapts
+instance counts, model parallelism, and GPU frequency to balance
+energy efficiency and serving performance [3]; SeaLLM combines
+service-aware scheduling, shared KV-cache memory, and adap-
+tive placement intervals [21]; and Aegaeon enables token-level
+GPU pooling [22]. Recent studies address spatio-temporal GPU
+allocation for distributed inference [23], workload-aware edge
+scheduling [24], and cross-model autoscaling under a shared GPU
+budget [25]. ServerlessLLM, BlitzScale, and HydraServe accel-
+erate instance loading through locality-aware checkpoint access,
+host caching and multicast, and overlapping startup stages with
+distributed weight loading, respectively [2], [18], [26]. Other stud-
+ies address multi-region and multi-cloud deployment [27], cost-
+efficient serving on heterogeneous GPUs [28], and quality–cost-
+aware model routing [29]. Complementary to these studies, we
+characterize when and why temporal GPU reuse through whole-
+instance placement reduces operating costs and GPU capacity
+requirements, accounting for GPU scarcity, demand composition,
+loading overhead, and cloud offloading prices. Faster loading and
+finer-grained GPU sharing can alter these tradeoffs.
+Dynamic service and model placement. Edge service caching
+jointly optimizes service availability and request routing [11],
+[12], with dynamic approaches incorporating predicted costs [13],
+switching costs [14], mobility [15], and correlated demand un-
+certainty [31]. AI model caching exploits parameter sharing [32],
+while recent work jointly optimizes model caching and inference
+offloading for collaborative language model services [33]. Broader
+edge LLM deployment challenges are surveyed in [1]. Unlike
+binary placement, our formulation couples model availability,
+GPU occupancy, and inference capacity through integer instance
+counts, capturing the bandwidth consumption, loading fees, and
+inference capacity losses of each instance addition (3a)–(3b).
+Beyond placement optimization, we derive static and dynamic
+GPU capacity thresholds in a pooled reference model, identify
+workload conditions governing temporal GPU reuse, and establish
+sufficient conditions for cloud offloading savings to outweigh
+loading fees and the cost of lost inference capacity.
+Geographical workload allocation and energy management. Ge-
+ographical load balancing distributes workloads across datacenters
+to reduce electricity costs [34], exploit renewable energy [7],
+utilize battery storage [8], reduce carbon emissions [9], and ex-
+ploit workload elasticity [10]. Our earlier Green-LLM framework
+incorporates binary model availability into geographical workload
+allocation [6], while dynamic server right-sizing accounts for
+switching costs [37]. In contrast, we jointly optimize instance-
+level placement, request routing, cloud offloading, and energy
+management across capacity-constrained edge nodes, examining
+how spatial resource pooling through geographical routing affects
+the economic value of temporal GPU reuse.
+Table 1 summarizes the distinctions between our work and
+representative research directions.
+3
+SYSTEM MODEL
+We consider an edge–cloud LLM serving infrastructure with
+capacity-constrained edge nodes and cloud offloading (Fig. 1).
+The planning horizon comprises periods 𝑡∈T = {0, . . . ,𝑇} of
+duration Δ seconds. Table 2 summarizes the main notation.
+3.1
+Workload, Latency Budget, and Cloud Offloading
+1) Models and demand: Each LLM 𝑚∈M is characterized by
+its weight size 𝑆𝑚(GB), minimum GPU memory requirement 𝛾𝑚
+(GB), and average input and output token lengths ℎ𝑚and 𝑓𝑚.
+Requests for model 𝑚originate from region 𝑖∈I at rate Λ𝑡
+𝑖,𝑚
+(req/s) in period 𝑡, determining aggregate demand and its temporal
+composition across models.
+2) Latency budget: Routing a request for model 𝑚from region
+𝑖to node 𝑗∈J incurs propagation and transmission delays:
+𝐷𝑚
+𝑖, 𝑗= 𝐷prop
+𝑖, 𝑗+(ℎ𝑚+ 𝑓𝑚)𝜏/BWlink
+𝑖, 𝑗, where 𝜏is the number of bytes
+per token and BWlink
+𝑖, 𝑗is the link bandwidth (bytes/s). For each
+region–model pair and period with positive edge-served demand,
+the conditional mean network delay must not exceed ¯𝐿. Subject
+to capacity, a node with 𝐷𝑚
+𝑖, 𝑗≤¯𝐿can serve the entire demand of
+that pair, while more distant nodes can serve a fraction if routing
+to nearer nodes offsets their higher delays. Thus, tighter delay
+
+
+--- Page 3 ---
+3
+TABLE 1: Comparison with representative research directions.
+Line of work
+Examples
+Decision granularity
+Primary focus
+Analytical emphasis
+LLM serving and autoscaling
+[3], [16], [17], [25]
+Instance / finer-grained
+Serving
+efficiency,
+GPU
+sharing, and autoscaling
+Serving performance and re-
+source efficiency
+Distributed LLM inference
+[23], [24], [27]
+Workload / GPU allocation
+Distributed scheduling and
+load balancing
+Latency, operating cost, and
+resource utilization
+Edge service placement
+[13]–[15], [31]
+Service availability
+Dynamic service placement
+and switching costs
+Placement cost and policy per-
+formance
+Edge AI model caching
+[32], [33]
+Model availability
+Model caching and infer-
+ence offloading
+Caching efficiency and infer-
+ence performance
+Geographical load balancing
+[6], [7], [37]
+Server / model
+Workload allocation and en-
+ergy management
+Operating cost and resource al-
+location
+This work
+Integer model instances
+Temporal GPU reuse and
+placement economics
+GPU capacity thresholds, eco-
+nomic break-even conditions,
+and operating limits
+TABLE 2: Model notation.
+Symbol
+Meaning
+Indices and sets
+𝑖∈I, 𝑗∈J
+User region and edge node
+𝑚∈M, 𝑘∈K
+LLM and GPU type (K𝑚for types compatible with
+𝑚)
+𝑡∈T
+Decision period
+Cost parameters
+𝑐off
+𝑚, 𝑐load
+Cloud offloading price ($/request) and loading fee
+($/instance)
+𝑐elec,𝑡
+𝑗
+, 𝑐carb
+Grid electricity ($/kWh) and carbon ($/kg) prices
+𝐵deg, 𝑐rec
+𝑘
+Battery degradation ($/kWh of throughput) and
+reconfiguration cost ($/GPU changed)
+Decision variables and states
+𝑟𝑡
+𝑗,𝑘,𝑚, 𝑔𝑡
+𝑗,𝑘,𝑚
+Number of model instances and allocated GPUs
+𝑎𝑡
+𝑗,𝑘,𝑚
+Auxiliary count of GPUs loading new instances
+𝑦𝑡
+𝑗,𝑚, 𝜔𝑡
+𝑗,𝑚
+Model residency and allocation change indicators
+𝑥𝑡
+𝑖, 𝑗,𝑚, 𝑞𝑡
+𝑖,𝑚
+Fractions of demand routed to edge node 𝑗and the
+cloud
+𝜆𝑡
+𝑗,𝑚
+Request rate served at node 𝑗(req/s)
+𝑝g,𝑡
+𝑗, 𝑝r,𝑡
+𝑗
+Grid and renewable power (kW)
+𝑝c,𝑡
+𝑗, 𝑝d,𝑡
+𝑗
+Battery charging and discharging power (kW)
+𝐵𝑡
+𝑗, 𝑑𝑡
+𝑗,𝑚
+Battery state of charge (kWh) and remaining hold
+time (periods)
+Fig. 1: Edge–cloud LLM serving with distributed model
+placement, request routing, and cloud offloading.
+budgets restrict geographical resource pooling. We refer to nearby
+nodes sharing demand as reach groups. Routing within and across
+these groups is governed by the mean-delay constraint, not a per-
+request or end-to-end latency guarantee.
+3) Cloud offloading: Demand not served at the edge is offloaded
+to the cloud at a model-specific price 𝑐off
+𝑚per request, providing an
+alternative when edge capacity is insufficient, inaccessible under
+the delay budget, or more costly. The network-delay budget applies
+only to edge-served requests.
+3.2
+GPUs and Model Instances
+1) Model instances: Node 𝑗has a fixed inventory of ¯𝐺𝑗,𝑘GPUs
+of type 𝑘∈K, each with memory capacity 𝛾𝑘and idle power
+𝑃idle
+𝑘. Serving a request for model 𝑚consumes marginal energy
+𝜀𝑚(kW s/request). A model instance is an independently serving
+copy of model 𝑚, deployed on 𝑛𝑘,𝑚:= ⌈𝛾𝑚/𝛾𝑘⌉type-𝑘GPUs,
+where 𝛾𝑚is the minimum memory requirement of the adopted
+configuration. Let K𝑚denote the compatible GPU types for model
+𝑚.
+Each instance provides capacity 𝑛𝑘,𝑚𝜃𝑚
+𝑘req/s, where 𝜃𝑚
+𝑘is
+the calibrated SLO-feasible instance throughput normalized by its
+GPU count. The inference service-level objectives (SLOs) concern
+time to first token (TTFT) and time per output token (TPOT),
+distinct from the network-delay budget. Instance configurations
+account for model precision, GPU memory availability, and run-
+time memory requirements (Section 7.1). Capacity is aggregated
+across independently serving instances without assuming linear
+throughput scaling with the number of GPUs within an instance.
+Model placement specifies the number of instances of each
+LLM at each node, determining both model residency (at least
+one instance) and inference capacity, unlike binary residency.
+2) Instance loading: Adding an instance of model 𝑚requires
+transferring 𝑆𝑚GB of weights over node 𝑗’s loading bandwidth
+BWload
+𝑗
+(GB/s) and initializing the inference engine. The nominal
+loading time is 𝑡load
+𝑗,𝑚:= 𝑡init
+𝑚+ 𝑆𝑚/BWload
+𝑗
+, where 𝑡init
+𝑚is the model-
+specific startup overhead. GPUs allocated to the new instance
+cannot serve during loading.
+Under the single-period loading approximation, a new in-
+stance loses a fraction ℓ𝑗,𝑚:= min{1, 𝑡load
+𝑗,𝑚/Δ} of its first-period
+inference capacity. Concurrent loads share the node’s aggregate
+loading bandwidth, but the approximation does not explicitly track
+contention-dependent completion times or unfinished loads across
+periods. Each instance addition incurs a one-time fee 𝑐load for
+orchestration and checkpoint access; retained instances incur no
+additional loading fee. GPU power consumption is accounted for
+throughout the allocation period, including loading.
+3.3
+Energy Supply
+Each node purchases grid electricity at price 𝑐elec,𝑡
+𝑗
+and carbon
+intensity 𝑒𝑡
+𝑗(kg/kWh), with carbon emissions priced at 𝑐carb per
+kg. Renewable generation is available up to 𝑅𝑡
+𝑗. Battery operation
+is characterized by state-of-charge bounds [𝐵𝑗, ¯𝐵𝑗], charging and
+
+
+--- Page 4 ---
+4
+discharging power limits ¯𝑃c
+𝑗and ¯𝑃d
+𝑗, efficiencies 𝜂c and 𝜂d, and
+degradation cost 𝐵deg per kWh of throughput.
+We adopt an affine power model comprising allocated-GPU
+idle power, request-dependent serving power, and fixed cooling
+load 𝑃cool
+𝑗
+. Serving-energy coefficients 𝜀𝑚are scenario parame-
+ters, and grid power is limited by ¯𝑃g
+𝑗. Accounting for idle power
+only on allocated GPUs assumes that unallocated GPUs avoid this
+consumption through power management, rather than reflecting
+measured GPU shutdown behavior.
+4
+PROBLEM FORMULATION
+4.1
+Decision Variables
+Let 𝑟𝑡
+𝑗,𝑘,𝑚∈Z+ denote the number of instances of model 𝑚
+deployed on type-𝑘GPUs at node 𝑗in period 𝑡, with 𝑔𝑡
+𝑗,𝑘,𝑚=
+𝑛𝑘,𝑚𝑟𝑡
+𝑗,𝑘,𝑚allocated GPUs. The nonnegative auxiliary variable
+𝑎𝑡
+𝑗,𝑘,𝑚accounts for GPUs allocated to newly loaded instances.
+Binary variables 𝜔𝑡
+𝑗,𝑚and 𝑦𝑡
+𝑗,𝑚indicate whether a GPU allocation
+change for model 𝑚at node 𝑗is permitted and whether at least
+one instance of model 𝑚is deployed there, respectively.
+Routing fractions 𝑥𝑡
+𝑖, 𝑗,𝑚∈[0, 1] and cloud offloading fractions
+𝑞𝑡
+𝑖,𝑚∈[0, 1] distribute each region’s demand, with 𝜆𝑡
+𝑗,𝑚=
+∑︁
+𝑖𝑥𝑡
+𝑖, 𝑗,𝑚Λ𝑡
+𝑖,𝑚denoting the request rate of model 𝑚served at
+node 𝑗. Energy decisions include grid, renewable, charging, and
+discharging power 𝑝g,𝑡
+𝑗, 𝑝r,𝑡
+𝑗, 𝑝c,𝑡
+𝑗, 𝑝d,𝑡
+𝑗
+≥0, and battery state of
+charge 𝐵𝑡
+𝑗.
+4.2
+Costs and Constraints
+Operational cost. The operating cost includes electricity, carbon
+emissions, battery degradation, instance loading, GPU reconfigu-
+ration, and cloud offloading. Let Δh := Δ/3600 denote the period
+length in hours, with power in kW and battery energy in kWh:
+𝑓𝑡= ∑︁
+𝑗
+[︂
+(𝑐elec,𝑡
+𝑗
++ 𝑐carb𝑒𝑡
+𝑗)𝑝g,𝑡
+𝑗Δh + 𝐵deg(𝑝c,𝑡
+𝑗
++ 𝑝d,𝑡
+𝑗)Δh
++ ∑︁
+𝑚,𝑘
+(︁𝑐load𝑎𝑡
+𝑗,𝑘,𝑚/𝑛𝑘,𝑚+ 𝑐rec
+𝑘|𝑔𝑡
+𝑗,𝑘,𝑚−𝑔𝑡−1
+𝑗,𝑘,𝑚|)︁]︂
++ ∑︁
+𝑖,𝑚𝑐off
+𝑚𝑞𝑡
+𝑖,𝑚Λ𝑡
+𝑖,𝑚Δ.
+(1)
+Throughout, sums over 𝑘involving model 𝑚are restricted to
+K𝑚. Loading fees apply to instance additions, while reconfig-
+uration costs account for both increases and decreases in GPU
+allocations. We set 𝑐rec
+𝑘
+= 0 in the evaluation to isolate loading
+fees and capacity losses. With fixed GPU inventory, the baseline
+objective excludes hardware acquisition and rental costs; hardware
+requirements are evaluated separately by varying fleet sizes under
+a common service target.
+Routing constraints. Demand is distributed among edge nodes
+and the cloud, subject to the mean network-delay budget, model
+residency, and each node’s aggregate request-transfer bandwidth
+BWreq
+𝑗
+(bytes/s):
+∑︁
+𝑗𝑥𝑡
+𝑖, 𝑗,𝑚+ 𝑞𝑡
+𝑖,𝑚= 1,
+(2a)
+∑︁
+𝑗𝐷𝑚
+𝑖, 𝑗𝑥𝑡
+𝑖, 𝑗,𝑚≤¯𝐿(1 −𝑞𝑡
+𝑖,𝑚),
+(2b)
+𝑥𝑡
+𝑖, 𝑗,𝑚= 0 if ∑︁
+𝑘∈K𝑚𝑟𝑡
+𝑗,𝑘,𝑚= 0,
+(2c)
+∑︁
+𝑚(ℎ𝑚+ 𝑓𝑚)𝜏𝜆𝑡
+𝑗,𝑚≤BWreq
+𝑗.
+(2d)
+For Λ𝑡
+𝑖,𝑚> 0 and 𝑞𝑡
+𝑖,𝑚< 1, dividing (2b) by 1 −𝑞𝑡
+𝑖,𝑚bounds the
+mean network delay conditional on edge service for each region–
+model pair and period, rather than imposing a per-request or end-
+to-end latency guarantee. At zero demand, no request-level mean
+is defined, and 𝑞𝑡
+𝑖,𝑚= 1 is feasible; whenever 𝑞𝑡
+𝑖,𝑚= 1, (2a) forces
+all edge-routing fractions to zero.
+For positive demand, the residency constraint (2c) is implied
+by (3a) for integer placements but is retained to strengthen the
+formulation. Its linearization is 𝑥𝑡
+𝑖, 𝑗,𝑚≤𝑦𝑡
+𝑗,𝑚, 𝑔𝑡
+𝑗,𝑘,𝑚≤¯𝐺𝑗,𝑘𝑦𝑡
+𝑗,𝑚,
+and 𝑦𝑡
+𝑗,𝑚≤∑︁
+𝑘∈K𝑚𝑟𝑡
+𝑗,𝑘,𝑚.
+Serving capacity with loading. Under the single-period loading
+approximation, weight transfer and startup reduce usable inference
+capacity:
+𝜆𝑡
+𝑗,𝑚≤∑︁
+𝑘∈K𝑚𝜃𝑚
+𝑘
+(︁𝑔𝑡
+𝑗,𝑘,𝑚−ℓ𝑗,𝑚𝑎𝑡
+𝑗,𝑘,𝑚
+)︁,
+(3a)
+𝑎𝑡
+𝑗,𝑘,𝑚≥𝑔𝑡
+𝑗,𝑘,𝑚−𝑔𝑡−1
+𝑗,𝑘,𝑚,
+𝑎𝑡
+𝑗,𝑘,𝑚≥0.
+(3b)
+With a positive loading fee, minimizing the operating cost ensures
+𝑎𝑡
+𝑗,𝑘,𝑚= (𝑔𝑡
+𝑗,𝑘,𝑚−𝑔𝑡−1
+𝑗,𝑘,𝑚)+ at optimality, since reducing excess
+𝑎𝑡
+𝑗,𝑘,𝑚decreases cost and relaxes (3a) and (4b). At zero fee,
+an optimal solution satisfying this equality exists, although the
+auxiliary may be slack. Physical loads are reconstructed from
+positive integer instance-count increments.
+Inventory, load bandwidth, and hold time. GPU inventory, shared
+weight-transfer bandwidth, and minimum holding times constrain
+placement changes:
+∑︁
+𝑚𝑔𝑡
+𝑗,𝑘,𝑚≤¯𝐺𝑗,𝑘,
+(4a)
+∑︁
+𝑘,𝑚𝑆𝑚𝑎𝑡
+𝑗,𝑘,𝑚/𝑛𝑘,𝑚≤BWload
+𝑗
+Δ,
+(4b)
+∑︁min{𝑇,𝑡+𝑇hold−1}
+𝑡′=𝑡
+𝜔𝑡′
+𝑗,𝑚≤1,
+(4c)
+𝑔𝑡
+𝑗,𝑘,𝑚−𝑔𝑡−1
+𝑗,𝑘,𝑚
+ ≤¯𝐺𝑗,𝑘𝜔𝑡
+𝑗,𝑚.
+(4d)
+Constraint (4b) limits aggregate weight transfers within each
+period without explicitly scheduling instance completion times.
+Constraints (4c) and (4d) permit at most one change in a model’s
+GPU allocation at a node within any 𝑇hold consecutive periods. All
+constraints apply to their corresponding indices.
+Energy balance and storage. Renewable generation, grid pur-
+chases, and battery discharge supply GPU idle and request-
+dependent serving power, cooling, and battery charging:
+𝑝r,𝑡
+𝑗+ 𝑝g,𝑡
+𝑗
++ 𝑝d,𝑡
+𝑗
+= ∑︁
+𝑘,𝑚𝑃idle
+𝑘𝑔𝑡
+𝑗,𝑘,𝑚
++ ∑︁
+𝑚𝜀𝑚𝜆𝑡
+𝑗,𝑚+ 𝑃cool
+𝑗
++ 𝑝c,𝑡
+𝑗,
+(5a)
+𝐵𝑡+1
+𝑗
+= 𝐵𝑡
+𝑗+ 𝜂c𝑝c,𝑡
+𝑗Δh −𝑝d,𝑡
+𝑗Δh/𝜂d,
+(5b)
+𝐵𝑗≤𝐵𝑠
+𝑗≤¯𝐵𝑗,
+𝑠= 0, . . . ,𝑇+ 1,
+(5c)
+𝑝r,𝑡
+𝑗≤𝑅𝑡
+𝑗,
+𝑝g,𝑡
+𝑗
+≤¯𝑃g
+𝑗,
+(5d)
+𝑝c,𝑡
+𝑗
+≤¯𝑃c
+𝑗,
+𝑝d,𝑡
+𝑗
+≤¯𝑃d
+𝑗.
+(5e)
+Constraint (5a) couples placement, routing, and energy man-
+agement, while (5b)–(5e) govern battery dynamics and energy
+supply limits. State-of-charge bounds include the terminal state
+𝐵𝑇+1
+𝑗
+. Simultaneous charging and discharging are not explicitly
+prohibited.
+4.3
+Consolidated Problem
+Instance loading, holding times, and battery dynamics couple deci-
+sions across periods. Let 𝑑𝑡
+𝑗,𝑚denote the remaining periods during
+which GPU allocation changes for model 𝑚at node 𝑗are prohib-
+ited at the start of period 𝑡. Activating 𝜔𝑡
+𝑗,𝑚resets 𝑑𝑡+1
+𝑗,𝑚to 𝑇hold−1;
+otherwise, the counter decreases by one down to zero. A window
+starting at 𝑡imposes 𝜔𝑡+𝑙
+𝑗,𝑚= 0 for 0 ≤𝑙< 𝑑𝑡
+𝑗,𝑚within the window.
+The inherited state is ξ𝑡= ((𝐵𝑡
+𝑗) 𝑗, (𝑔𝑡−1
+𝑗,𝑘,𝑚) 𝑗,𝑘,𝑚, (𝑑𝑡
+𝑗,𝑚) 𝑗,𝑚), and
+
+
+--- Page 5 ---
+5
+the end state is ζ𝑡= ((𝐵𝑡+1
+𝑗
+) 𝑗, (𝑔𝑡
+𝑗,𝑘,𝑚) 𝑗,𝑘,𝑚, (𝑑𝑡+1
+𝑗,𝑚) 𝑗,𝑚). Given ξ0
+and full-horizon demand and energy inputs, the offline problem is
+(𝑃0,𝑇) :
+min ∑︁𝑇
+𝑡=0 𝑓𝑡
+s.t. (2)–(5),
+ξ𝑡+1 = ζ𝑡,
+∀𝑡∈T,
+(6)
+together with variable definitions, residency linearization, holding-
+time recursion, and inherited holding-time restrictions, where 𝑟∈
+Z+, 𝜔, 𝑦∈{0, 1}, 𝑥, 𝑞∈[0, 1], and 𝑎, 𝑝≥0.
+For nonnegative reconfiguration costs, the absolute-value term
+in (1) is linearized using a nonnegative auxiliary bounding both
+signed allocation differences, while (4d) is equivalent to two linear
+inequalities. Holding-time restrictions are enforced through (4c)
+and inherited constraints, with counters reconstructed from al-
+location change indicators. Thus, (𝑃0,𝑇) admits a mixed-integer
+linear programming (MILP) formulation and is NP-hard even with
+one node, one period, and one GPU type, by reduction from 0–1
+knapsack (Appendix A).
+A static placement fixes instance counts throughout the hori-
+zon, a periodic placement fixes them within predetermined blocks,
+and a dynamic placement permits changes at each decision epoch
+subject to physical constraints. Routing, cloud offloading, and en-
+ergy dispatch remain adjustable under all three regimes, enabling
+controlled comparisons of placement flexibility.
+Remark 1 (Instance-level placement couples residency and in-
+ference capacity). Binary service-placement models [11], [12]
+and our earlier framework [6] separate residency from serving
+resources. Fixing only residency while allowing capacity additions
+without loading overhead can underestimate reconfiguration costs.
+Our integer instance counts couple residency, GPU occupancy, and
+inference capacity, accounting for weight transfer and lost serving
+time for every instance addition [2], [18].
+5
+CAPACITY
+THRESHOLDS
+AND
+PLACEMENT
+VALUE
+We characterize the capacity and economic benefits of dynamic
+model placement, identify workload conditions governing place-
+ment value, and examine the effects of integer instance granularity,
+loading delays, and loading costs.
+5.1
+Pooled Reference Model
+We pool a reach group’s 𝐺same-type GPUs by relaxing latency,
+routing, per-node inventory, bandwidth, and holding-time con-
+straints. Under Assumption 1, nonnegative omitted costs, and no
+demand leaving the group, this reference model relaxes (6) for the
+group. Let Λ𝑡
+𝑚, 𝑛𝑚, and 𝜃𝑚denote aggregate demand, GPUs per
+instance, and throughput per GPU of model 𝑚, respectively. Define
+model-specific GPU demand 𝑢𝑡
+𝑚:= Λ𝑡
+𝑚/𝜃𝑚and aggregate GPU
+demand 𝑈𝑡:= ∑︁
+𝑚𝑢𝑡
+𝑚. For Corollaries 2–3, let ℓ𝑚:= max𝑗ℓ𝑗,𝑚
+denote the maximum modeled loading fraction across nodes. The
+cloud value 𝑣𝑚:= 𝑐off
+𝑚𝜃𝑚represents the cloud expenditure avoided
+per GPU-second of edge inference. If the cloud charges 𝜋per
+GPU-second and matches edge throughput, then 𝑐off
+𝑚= 𝜋/𝜃𝑚and
+𝑣𝑚= 𝜋for all models.
+Assumption 1 (Pooled reference with divisible capacity). Instance
+loading is instantaneous and free (loading losses are ignored,
+𝑐load = 0, and bandwidth and holding-time constraints are relaxed),
+GPU capacity is divisible across models, and edge energy and
+reconfiguration costs are excluded.
+This reference model isolates cloud offloading costs to characterize
+the intrinsic benefits of dynamic placement. The full optimization
+model retains geographical constraints, integer instance counts,
+energy costs, and loading overhead.
+Let G(𝐺) := {𝑔∈R|M|
++
+: ∑︁
+𝑚𝑔𝑚≤𝐺}. The minimum
+cloud offloading costs under dynamic and static placement over
+the horizon are
+𝐶dyn(𝐺) := Δ ∑︁
+𝑡min𝑔∈G(𝐺)
+∑︁
+𝑚𝑣𝑚(𝑢𝑡
+𝑚−𝑔𝑚)+,
+(7a)
+𝐶stat(𝐺) := Δ
+min
+𝑔∈G(𝐺)
+∑︁
+𝑡
+∑︁
+𝑚𝑣𝑚(𝑢𝑡
+𝑚−𝑔𝑚)+,
+(7b)
+where Δ is measured in seconds and (𝑥)+ := max{𝑥, 0}. We define
+the placement value as Γ(𝐺) := 𝐶stat(𝐺) −𝐶dyn(𝐺), represent-
+ing the potential cloud offloading savings from temporal GPU
+reuse. Since pooling relaxes geographical and per-node packing
+constraints, Γ(𝐺) does not generally bound placement value in the
+distributed system or guarantee total operating-cost savings.
+5.2
+GPU Capacity Thresholds and Placement Value
+The following theorem characterizes the GPU capacity require-
+ments of static and dynamic placement and identifies workload
+conditions under which dynamic placement provides no cloud
+offloading savings in the pooled reference model.
+Theorem 1 (Value of dynamic placement). Under Assumption 1,
+let 𝑣𝑚> 0 for all 𝑚. For every 𝐺≥0:
+(i)
+0 ≤Γ(𝐺) ≤|T |Δ 𝐺max𝑚𝑣𝑚.
+(ii)
+Let 𝐺dyn := max𝑡𝑈𝑡and 𝐺stat := ∑︁
+𝑚max𝑡𝑢𝑡
+𝑚. Then
+𝐶dyn(𝐺) = 0 ⇐⇒𝐺≥𝐺dyn and 𝐶stat(𝐺) = 0 ⇐⇒
+𝐺≥𝐺stat. Thus Γ(𝐺) > 0 on [𝐺dyn, 𝐺stat) and Γ(𝐺) = 0
+for 𝐺≥𝐺stat. If 𝐺dyn > 0, then 1 ≤𝜅:= 𝐺stat/𝐺dyn ≤
+|M|.
+(iii)
+If 𝑣𝑚= 𝜋for all 𝑚and there exists a common order-
+ing of periods under which every 𝑢𝑡
+𝑚is nondecreasing
+(comonotone demands), then Γ(𝐺) = 0 for all 𝐺≥0.
+Theorem 1 reveals that dynamic placement requires capacity to
+accommodate peak aggregate GPU demand, whereas static place-
+ment requires capacity for the sum of individual model-demand
+peaks. The interval [𝐺dyn, 𝐺stat) identifies a capacity regime in
+which dynamic placement eliminates cloud offloading while static
+placement cannot. The ratio 𝜅quantifies the capacity premium of
+static placement, with dynamic placement reducing the capacity
+required for full edge service by a fraction 1−1/𝜅relative to static
+placement.
+Remark 2 (Capacity-curve shape). The threshold result does not
+imply that Γ(𝐺) is unimodal. For example, with two model-
+demand sequences (0, 1, 1, 2) and (1, 0, 2, 1), equal values 𝑣𝑚= 1,
+and Δ = 1, the placement values at 𝐺= 0, 1, 2, 3, 4 are 0, 1, 0, 1, 0,
+respectively. Capacity decisions should therefore account for the
+workload-specific placement-value curve.
+Fig. 2 illustrates Theorem 1 on one Synthetic test day of
+Section 7, with 𝐺dyn = 25.3 and 𝐺stat = 33.7 GPUs. Below
+𝐺dyn, both placements incur cloud offloading costs, and their
+difference depends on the workload. On this day, Γ(𝐺) peaks at
+approximately $514 per day at 17 GPUs, below 𝐺dyn.
+Part (iii) shows that temporal demand variability, even with
+changing model shares, does not necessarily create placement
+
+
+--- Page 6 ---
+6
+0
+20
+40
+GPUs
+0
+1500
+3000
+Offload cost
+(USD/day)
+Static
+Dynamic
+(a) Cloud offloading cost
+0
+20
+40
+GPUs
+0
+200
+400
+Value
+(USD/day)
+Γ
+(b) Placement value
+Fig. 2: GPU capacity thresholds and placement value on a
+Synthetic test day. The shaded region indicates [𝐺dyn, 𝐺stat).
+value. Under equal cloud values and divisible capacity, comono-
+tone demands yield zero placement value for every fleet size. Thus,
+the relative timing of model-specific demands, rather than demand
+variability alone, governs opportunities for temporal GPU reuse.
+5.3
+Impact of Instance Granularity and Loading Delays
+We next consider whole model instances by retaining Assump-
+tion 1 except for capacity divisibility. Let R(𝐺) := {𝑟∈Z|M|
++
+:
+∑︁
+𝑚𝑛𝑚𝑟𝑚≤𝐺} and 𝑤𝑡
+𝑚:= ⌈Λ𝑡
+𝑚/(𝑛𝑚𝜃𝑚)⌉, where 𝑤𝑡
+𝑚denotes the
+number of instances required to serve model 𝑚’s demand in period
+𝑡.
+Define 𝐶dyn
+int (𝐺) and 𝐶stat
+int (𝐺) by (7a)–(7b) with 𝑔𝑚= 𝑛𝑚𝑟𝑚
+and 𝑟∈R(𝐺), retaining the actual GPU demands 𝑢𝑡
+𝑚in the cost
+functions. Parts (i)–(ii) of Theorem 1 continue to hold for the
+integer-instance placement value, with zero-offloading thresholds
+𝐺dyn
+int := max
+𝑡
+∑︁
+𝑚
+𝑛𝑚𝑤𝑡
+𝑚,
+𝐺stat
+int :=
+∑︁
+𝑚
+𝑛𝑚max
+𝑡
+𝑤𝑡
+𝑚.
+We also write Γ(𝐺) for 𝐶stat
+int (𝐺) −𝐶dyn
+int (𝐺) when considering
+whole instances. However, part (iii) does not generally extend:
+integer instance granularity alone can create positive placement
+value even under comonotone demands (Appendix A). This
+distinction is particularly relevant to LLM serving, where het-
+erogeneous model memory requirements create indivisible GPU
+allocation units and model-dependent capacity fragmentation.
+The preceding thresholds assume instantaneous loading. De-
+ploying additional instances temporarily reduces inference capac-
+ity, motivating the following loading-aware capacity requirements.
+Corollary 2 (Full edge service with loading delays). Consider the
+pooled integer-instance reference without bandwidth or holding-
+time constraints. Let 0 ≤ℓ𝑚≤1 and let 𝑟−1 be feasible and fully
+loaded, with 𝑟−1
+𝑚≥𝑤0
+𝑚. Set 𝑤−1
+𝑚= 𝑤0
+𝑚and 𝑤𝑇+1
+𝑚
+= 𝑤𝑇
+𝑚. Full edge
+service is feasible under either condition:
+𝐺≥𝐺dyn
+pre := max
+𝑡
+∑︁
+𝑚
+𝑛𝑚max{𝑤𝑡
+𝑚, 𝑤𝑡+1
+𝑚},
+(8a)
+𝐺≥max
+𝑡
+∑︁
+𝑚
+𝑛𝑚
+⌈︂
+𝑤𝑡
+𝑚+ ℓ𝑚(𝑤𝑡
+𝑚−𝑤𝑡−1
+𝑚)+
+1 −ℓ𝑚
+⌉︂
+.
+(8b)
+Condition
+(8a)
+requires
+one-period
+demand
+look-ahead,
+whereas (8b) uses same-period loading and requires ℓ𝑚< 1 for
+all 𝑚.
+Corollary 2 identifies two mechanisms for compensating for
+loading-induced capacity losses: preloading reserves capacity for
+upcoming demand, whereas same-period loading provisions addi-
+tional instances to compensate for reduced first-period inference
+capacity. These thresholds are sufficient rather than necessary and
+exclude bandwidth and holding-time restrictions. Condition (8a)
+also holds for ℓ𝑚= 1 under the single-period loading approxima-
+tion, whereas (8b) requires ℓ𝑚< 1.
+5.4
+Economic Break-Even Conditions
+Although dynamic placement can reduce cloud offloading, the
+resulting savings may not justify instance-loading overhead. The
+following result accounts for both direct loading fees and lost
+inference capacity.
+Corollary 3 (Economic break-even with loading costs). Consider
+the pooled integer-instance reference with loading fees 𝑐load ≥0
+and loading fractions 0 ≤ℓ𝑚≤1, but without bandwidth and
+holding-time constraints or edge energy and GPU reconfiguration
+costs. Let 𝑐off
+𝑚≥0, let 𝑟−1 be feasible and fully loaded, and let
+𝑟= (𝑟𝑡) satisfy budget 𝐺. Denote its frictionless cloud offloading
+cost by 𝐶𝑟and define 𝑁𝑚:= ∑︁𝑇
+𝑡=0(𝑟𝑡
+𝑚−𝑟𝑡−1
+𝑚)+. Let 𝐶stat
+int (𝐺)
+be the minimum static integer-instance offloading cost defined
+above. The minimum cost of executing 𝑟from 𝑟−1, including
+cloud offloading and loading fees, is lower than that of every
+static integer-instance placement within budget 𝐺, regardless of
+its feasible initial allocation, if
+𝐶stat
+int (𝐺) −𝐶𝑟> ∑︁
+𝑚𝑁𝑚
+(︁𝑐load + 𝑣𝑚𝑛𝑚ℓ𝑚Δ)︁.
+(9)
+The left-hand side of (9) represents the potential cloud offloading
+savings of schedule 𝑟, while the right-hand side upper-bounds
+its loading overhead, including direct loading fees and the worst-
+case cloud expenditure associated with lost inference capacity. A
+positive difference between these sides certifies that executing 𝑟
+with minimum cloud offloading cost is economically preferable to
+every static placement in the pooled reference model. A nonposi-
+tive difference is inconclusive because loading-induced offloading
+costs are conservatively bounded.
+For a frictionless per-period optimal schedule, this difference
+provides a lower bound on the hindsight savings achievable by exe-
+cuting that schedule with loading losses and fees while minimizing
+cloud offloading costs. The diagnostic in Section 7.3 starts from its
+first allocation (𝑟−1 = 𝑟0), thereby excluding initial loading costs.
+This diagnostic is specific to the pooled reference model and does
+not guarantee savings for the rolling-horizon controller.
+The proofs of Theorem 1 and Corollaries 2–3 are provided in
+Appendix A.
+6
+PLACEMENT CONTROLLERS
+6.1
+Rolling-Horizon Optimization
+The rolling-horizon controller restricts (6) to periods 𝑡, . . . , 𝑡+
+𝑊𝑡−1, where 𝑊𝑡:= min{𝑊,𝑇−𝑡+ 1}, using the inherited state
+ξ𝑡, current-period inputs, and forecasts for subsequent periods. It
+solves the window problem and implements the first-period place-
+ment, routing, offloading, and energy decisions (Algorithm 1).
+In the observed-period replay, the controller receives real-
+ized current-period processed demand and energy inputs; only
+subsequent periods are forecast. Demand forecasts scale current
+demand componentwise according to the previous day’s profile:
+ˆΛ𝑡′ = Λ𝑡clip[0.5,2](Λ𝑡′
+prev/max{Λ𝑡
+prev, 10−6}). These forecasts use
+no subsequent observations of the processed demand sequence,
+although preprocessing for some traces uses future raw arrivals
+(Section 7.1). Future electricity prices, carbon intensities, and
+
+
+--- Page 7 ---
+7
+renewable generation are generated by perturbing realized val-
+ues under a prescribed error model shared across policies (Ap-
+pendix D). Section 7.5 evaluates placement using only demand
+reported before each decision.
+6.2
+Safeguarded Control and Performance Guarantees
+Building on constrained block optimization [38], we develop a
+safeguard accounting for inherited battery states, model instance
+counts, and remaining holding times. Partition the horizon into
+disjoint consecutive blocks B, each containing at most 𝑊periods.
+Assumption 2 (Feasible extension). Cloud offloading is unre-
+stricted, inherited states satisfy the inventory and battery bounds,
+and
+¯𝑃g
+𝑗≥𝑃cool
+𝑗
++ ∑︁
+𝑘𝑃idle
+𝑘
+¯𝐺𝑗,𝑘
+∀𝑗.
+(10)
+This assumption permits extending any feasible plan by retaining
+its final instances, offloading all requests, maintaining battery
+charge, and supplying idle and cooling power from the grid.
+For block 𝐵, let 𝐿𝐵be a certified solver lower bound on
+the free-start relaxation. The relaxation allows the initial battery
+charge to vary within its state-of-charge bounds, bounds each
+inherited GPU allocation individually by its node’s inventory, and
+sets inherited holding times to zero. Let 𝑈𝐵(ξ𝐵) be the cost of any
+feasible block plan from the actual inherited state. Define
+𝛼𝐵:= 𝑈𝐵(ξ𝐵) −𝐿𝐵≥0.
+(11)
+Both problems retain loading, bandwidth, and within-block
+holding-time constraints. The allowance 𝛼𝐵accounts for inherited-
+state restrictions and solver optimality gaps.
+Lemma 4 (Block lower bounds). The free-start bounds computed
+using realized data satisfy ∑︁
+𝐵∈B 𝐿𝐵≤𝑧★
+0,𝑇, where 𝑧★
+0,𝑇is the
+full-horizon offline optimum.
+Theorem 5 (Instance-dependent additive guarantee). Under As-
+sumption 2, use realized data in the block problems and in-
+block portions of optimization windows. Each window covers all
+remaining periods of its current block, and implemented deci-
+sions follow the modeled state transitions. For 𝛿𝐵≥0, impose
+𝐹𝐵+∑︁
+𝑠∈𝐵: 𝑠≥𝑡𝑓𝑠≤𝑈𝐵(ξ𝐵)+𝛿𝐵in each window starting at 𝑡∈𝐵,
+where 𝐹𝐵is the cumulative implemented cost in block 𝐵. The first
+window of each block is feasible, and implementing the first period
+of a feasible plan preserves feasibility of the next window within
+𝐵. If every solve returns a feasible budget-constrained plan, then
+∑︁
+𝑡𝑓𝑡≤𝑧★
+0,𝑇+ ∑︁
+𝐵∈B(𝛼𝐵+ 𝛿𝐵).
+(12)
+The guarantee does not require optimal block or window solutions.
+Under forecast updates, let ˆ𝐿𝐵and ˆ𝑈𝐵denote the block-start
+lower bound and feasible inherited-start plan cost, respectively,
+with ˆ𝛼𝐵:= ˆ𝑈𝐵−ˆ𝐿𝐵and budget 𝛽𝐵:= ˆ𝑈𝐵+ 𝛿𝐵. Let 𝐶𝐵be the
+realized block cost and 𝑅𝐵:= (𝐶𝐵−𝛽𝐵)+ the realized budget
+excess.
+Proposition 6 (Forecast and fallback accounting). For any ex-
+ecuted schedule with well-defined realized costs, feasible block-
+start plans, and certified lower bounds, compute ˆ𝐿𝐵, ˆ𝑈𝐵at its
+block starts and 𝐿𝐵using realized data. With or without enforcing
+the safeguard budget,
+∑︁
+𝑡𝑓𝑡≤𝑧★
+0,𝑇+ ∑︁
+𝐵∈B
+[︁
+ˆ𝛼𝐵+ 𝛿𝐵+ ( ˆ𝐿𝐵−𝐿𝐵)+ + 𝑅𝐵
+]︁
+.
+(13)
+Algorithm 1 Rolling-horizon model instance placement
+Require: Window 𝑊, forecaster, initial state ξ0; optional slack 𝛿𝐵≥
+0, schedule, and penalty 𝑐dev
+1: for 𝑡= 0, 1, . . . ,𝑇do
+2:
+Obtain current inputs and forecasts; 𝑊𝑡←min{𝑊,𝑇−𝑡+ 1}
+3:
+if safeguard and 𝑡starts block 𝐵then
+4:
+Compute feasible plan cost ˆ𝑈𝐵and finite bound ˆ𝐿𝐵
+5:
+If either is unavailable, return solver failure
+6:
+Set 𝛽𝐵←ˆ𝑈𝐵+ 𝛿𝐵, 𝐹𝐵←0
+7:
+end if
+8:
+Form window problem P from ξ𝑡; add 𝑐dev ∑︁|𝑟−𝑟sched| if a
+schedule is given
+9:
+if safeguard then
+10:
+Add 𝐹𝐵+ ∑︁
+𝑠∈𝐵: 𝑠≥𝑡𝑓𝑠≤𝛽𝐵to P
+11:
+end if
+12:
+Solve P
+13:
+if safeguard and no feasible incumbent returned then
+14:
+Remove only the cost budget and solve once more
+15:
+end if
+16:
+if no acceptable plan is available then
+17:
+return solver failure before committing a decision
+18:
+end if
+19:
+Commit first-period decisions of the feasible plan; ξ𝑡+1 ←ζ𝑡
+20:
+if safeguard then
+21:
+𝐹𝐵←𝐹𝐵+ 𝑓𝑡; if 𝑡ends 𝐵, set 𝑅𝐵←(𝐹𝐵−𝛽𝐵)+
+22:
+end if
+23: end for
+Remark 3 (Scope of the performance certificate). Proposition 6
+bounds the computable certificate ∑︁
+𝐵(𝐶𝐵−𝐿𝐵) ≥∑︁
+𝑡𝑓𝑡−𝑧★
+0,𝑇,
+which upper-bounds the optimality gap for physically feasible
+schedules. The term ( ˆ𝐿𝐵−𝐿𝐵)+ can reflect forecast discrepancies
+and differences in solver gaps. Since realized data are required,
+the certificate provides an a posteriori assessment rather than an a
+priori guarantee under forecast uncertainty.
+The proofs are in Appendix A. The optional safeguard accepts
+a solver-feasible incumbent. If the guarded solve returns none, it
+retries once with the same state, forecasts, and physical constraints,
+removing only the cost budget. The replay stops before committing
+a decision if that retry returns no incumbent. Appendix D gives
+the solver acceptance rules.
+6.3
+Implementation and Computational Complexity
+The optional two-timescale variant prepares hourly instance sched-
+ules from historical demand and penalizes deviations during
+rolling-horizon optimization at 𝑐dev per instance-period. This
+decision-only penalty is excluded from reported operating costs.
+A window of 𝑊periods contains 𝑊|J | ∑︁
+𝑚|K𝑚| instance-
+count variables, 2𝑊|J ||M| binary indicators, and 𝑊|I||J ||M|
+edge-routing variables, plus offloading, loading, and energy vari-
+ables. The formulation size grows polynomially with system
+dimensions, although solving the MILP remains NP-hard. The
+safeguard adds two solves per block, while the two-timescale
+variant adds one planning problem per hour (Appendix D).
+Across the four original workloads, mean amortized controller
+runtime ranges from 0.31 to 0.60 s per 15-minute period, including
+forecasting, model construction, optimization, and state updates
+(Appendix D.2).
+7
+PERFORMANCE EVALUATION
+H100-calibrated, trace-driven experiments investigate how de-
+mand composition, GPU scarcity, routing flexibility, loading over-
+head, reporting delays, and placement update intervals govern
+operating costs and GPU capacity requirements.
+
+
+--- Page 8 ---
+8
+TABLE 3: H100 model configurations, inference capacities, and
+measured restart times. Load fractions are rounded from the
+replay inputs.
+Slot Model (Qwen2.5)
+In/out
+tokens 𝑛𝑚
+𝜃𝑚
+(req/s/GPU)
+Load
+time
+ℓ𝑚
+70B 72B, BF16
+256/512
+2
+1.0 313.05 s 0.35
+34B Coder-32B, FP8
+512/1024
+1
+3.0 141.60 s 0.16
+7B
+7B, BF16
+128/256
+1
+60.0 113.45 s 0.13
+TABLE 4: Evaluation parameters for the original workload
+cohort.
+Parameter
+Value
+Horizon; period Δ
+24 h; 15 min
+Window 𝑊; hold time 𝑇hold
+6 periods (1.5 h); 3 periods
+Nodes; regions
+4; 3
+Mean-delay budget ¯𝐿
+20 ms
+GPU
+H100, 80 GB; 0.15 kW idle
+Battery
+7.5–12.5 kWh/GPU (node-specific)
+Grid price; carbon price
+$0.01–$1.09/kWh; $0.10/kg
+Cloud price
+$4.79/H100-h at 50% utilization
+Loading fee 𝑐load
+$0.10 per instance addition
+7.1
+Experimental Setup
+We solve the replay MILPs using Gurobi.1 Independent validation
+reconstructs costs and checks physical constraints across 11,244
+original-cohort policy-day trajectories (Appendix C).
+Testbed calibration. We calibrate inference capacity and loading
+times on two 80 GB H100 SXM GPUs running the vLLM 0.32.0
+V1 engine [19]. The 70B, 34B, and 7B slots use Qwen2.5-72B-
+Instruct with two-way tensor parallelism, Qwen2.5-Coder-32B-
+Instruct, and Qwen2.5-7B-Instruct, respectively. For each model
+we select the highest tested Poisson offered rate with 90th-
+percentile TPOT and TTFT at most 50 ms and 1 s, respectively,
+at the token lengths in Table 3. The 34B slot uses 8-bit floating-
+point (FP8) weights to free more cache memory. The other slots
+use bfloat16 (BF16). Loading time averages two isolated restarts
+from process launch through a one-token completion, with cached
+compilation and the weights reread from storage. Each measured
+load finishes within one period.
+Edge infrastructure. We simulate four H100-equipped edge nodes
+serving three user regions, with propagation delays of 5–18 ms to
+each region’s two nearest nodes and 20–35 ms to the remaining
+nodes. The 20 ms mean-delay budget permits partial routing to
+distant nodes. Each node has renewable generation, cooling, bat-
+tery storage, and a synthetic time-of-use electricity price profile.
+Renewable output, cooling, battery ratings, and grid power limits
+scale with installed GPU inventory (Table 4). Battery capacities
+are (12.5, 9.375, 7.5, 9.375) kWh per installed GPU across nodes,
+with initial and minimum states of charge (SOCs) of 50% and
+10%, respectively. The daily objective imposes neither terminal-
+SOC restoration nor salvage value; acquisition and replenishment
+of initial charge lie outside the accounting horizon.
+Original workload cohort. We evaluate Synthetic (15 days),
+Azure [3] (3 days), WildChat [39] (12 days), and BurstGPT [4] (46
+days). The original replay observes current-period processed de-
+mand. Recorded traces are normalized by model and day to isolate
+within-day demand patterns; four-bin smoothing for WildChat and
+BurstGPT includes up to 30 minutes of future arrivals. In contrast,
+ServeGen and Chutes use training-fitted scaling preserving cross-
+1. Gurobi Optimizer, https://docs.gurobi.com/projects/optimizer/en/current/.
+day demand variation. Section 7.5 evaluates delayed reports.
+Appendix C and Supplementary Fig. 10 detail preprocessing and
+demand profiles.
+With fixed inventory within each workload, the pooled fleet
+lies below 𝐺dyn on 45 of 76 days, within [𝐺dyn, 𝐺stat) on eight
+days, and at or above 𝐺stat on 23 days. These divisible-capacity
+thresholds exclude geographical, integer-instance, loading, and
+holding-time constraints (Supplementary Table 9).
+Additional production workloads. ServeGen [5] provides 162,
+109, and 43 clients for anonymous large, medium, and small
+model groups, respectively. We aggregate all clients within each
+group and integrate their 10-minute rates into 15-minute bins,
+preserving arrival volume. The groups map to the calibrated 70B,
+34B, and 7B slots, transferring arrival patterns rather than serving
+performance. One scaling factor per slot is fitted on the first three
+days to match the original workload means; all 11 remaining
+days are evaluated without daily renormalization or smoothing.
+All modeling choices, including six GPUs per node, are fixed
+before testing, preserving cross-day variations in demand volume
+and model composition. Relative timestamp grids are treated
+as aligned, although their absolute common clock is unverified.
+Supplementary Table 9 and Section C.2 report further results. We
+also evaluate 21 Chutes test days [40] using training-fitted scaling
+(Appendix B). The six workloads comprise 108 test days under
+their respective replay protocols.
+Pricing. We fix the reference serverless H100 tariff at $4.79/h
+based on RunPod pricing2 and assume 50% utilization to account
+for cold starts and idle timeouts. At $9.58 per H100-hour of
+inference work, the offloading prices are approximately $0.0027,
+$0.00089, and $0.000044 per request for the 70B, 34B, and 7B
+slots. We vary the tariff and test per-token application program-
+ming interface (API) prices3 as fixed experimental inputs. We also
+vary the default $0.10 loading fee per instance addition.
+Baselines. We compare the following placement policies:
+•
+Dynamic: The rolling-horizon controller of Section 6,
+observing current-period processed demand in the original
+replay.
+•
+Previous-day static: Fixed daily placement optimized us-
+ing previous-day demand without additional headroom.
+•
+Hindsight static: Fixed daily placement optimized using
+realized test-day demand. Hindsight dynamic uses the
+same demand and constraints but permits period-boundary
+placement changes.
+•
+Reactive autoscaling: A reference heuristic motivated by
+existing serving systems [2]4 that sizes instances every 15
+minutes from observed demand without headroom, grant-
+ing GPUs by avoided cloud cost per GPU. Instances are
+packed within reach groups using a 70B reference model
+(34B for Chutes) and repaired under common holding-
+time, inventory, and loading constraints.
+•
+Forecast-aware autoscaling: Uses peak forecast demand
+over the holding time, adds instances only when avoided
+cloud costs cover loading fees and lost inference capacity,
+and retains idle instances until their GPUs are needed. A
+1 𝜇s reach tolerance joins all four nodes. Both autoscalers
+are matched reference heuristics, with the forecast-aware
+rule evaluated in Section 7.5.
+2. RunPod GPU cloud pricing, https://www.runpod.io/pricing.
+3. Together AI serverless inference pricing, https://www.together.ai/pricing.
+4. Knative Serving, https://knative.dev/docs/serving/autoscaling.
+
+
+--- Page 9 ---
+9
+•
+Block re-planning: Reoptimizes placement at 1–24-hour
+block boundaries using current forecasts, fixing instance
+counts within each block.
+•
+Historical hourly planning: Optimizes hourly placements
+without additional headroom using previous-day demand
+(previous-day hourly) or the mean of up to seven pre-
+ceding retained days (multi-day hourly). Block problems
+inherit execution states. The two-timescale variant permits
+penalized deviations from historical schedules.
+Supplementary Table 10 details policy information, update
+intervals, and execution conditions. Within each replay, paired
+policies share initial instances, battery states, GPU inventory,
+holding times, loading fees, and loading constraints. Original-
+replay historical plans use realized energy inputs and execute
+under common forecast errors; the battery and loading controls
+use common initial energy forecasts (Appendix E).
+Performance metrics. Total operating cost includes electricity,
+carbon, battery degradation, instance loading, and cloud offload-
+ing, excluding GPU acquisition and rental costs. Paired cost com-
+parisons use identical installed inventories; hardware requirements
+are compared separately using the smallest tested fleets achieving
+a common service target. Edge-served compute measures the
+fraction of offered GPU-time workload served at the edge under
+the mean network-delay constraint, assigning a 70B request 60
+times the weight of a 7B request. Request coverage is the un-
+weighted edge-served request fraction. Daily percentage savings
+are 100(𝐶base −𝐶dyn)/𝐶base, where 𝐶dyn and 𝐶base denote dynamic
+and comparator costs. We report median paired daily savings,
+interquartile ranges, and the number of days with savings ex-
+ceeding 0.1%. Service shares, loading counts, capacity thresholds,
+and hardware requirements use across-day means unless otherwise
+specified; median diagnostics and aggregate-cost comparisons are
+identified explicitly.
+7.2
+Economic and Hardware Benefits
+Fig. 3 illustrates temporal GPU reuse. On Synthetic, dynamic
+placement reallocates GPUs from 34B to cover the evening 70B
+peak. Previous-day static reserves 18 GPUs for 70B and six for
+34B, offloading all 7B demand and part of the 34B peak. On
+BurstGPT, we select the day with the largest pooled divisible-
+capacity placement value at the headline fleet size. Dynamic
+placement expands 34B capacity for the early burst and later
+reallocates GPUs to 70B. It saves 64.36% over previous-day static,
+which retains 32 GPUs for 34B. Loading and routing constraints
+can increase offloading beyond the nominal shortfalls shown.
+Operating cost savings. Cloud offloading costs account for the
+largest reductions among median cost components, and additional
+loading fees are small by comparison (Table 5). Across the four
+original workloads, median daily savings over previous-day static
+range from 14.78% to 79.82%, with savings above 0.1% on 70 of
+76 test days (Table 6). Savings vary more widely on WildChat and
+BurstGPT than on Synthetic, where the model mix changes more
+regularly (Fig. 4(a)).
+Placement value under scarce capacity. With observed-period
+BurstGPT demand and eight GPUs per node, dynamic placement
+achieves median daily savings of 28.62% over hindsight static.
+Savings diminish as static placement accommodates more indi-
+vidual model-demand peaks (Fig. 6).
+ServeGen and Chutes. Dynamic placement achieves median daily
+savings of 19.22% over hindsight static on ServeGen. A single
+0
+6
+12
+18
+24
+Hour
+0
+10
+20
+GPUs
+70B
+34B
+7B
+GPUs
+Need
+(a) Synthetic: dynamic
+0
+6
+12
+18
+24
+Hour
+0
+10
+20
+GPUs
+70B
+34B
+7B
+GPUs
+Need
+(b) Synthetic: static
+0
+6
+12
+18
+24
+Hour
+0
+20
+40
+60
+GPUs
+70B
+34B
+7B
+GPUs
+Need
+(c) BurstGPT: dynamic
+0
+6
+12
+18
+24
+Hour
+0
+20
+40
+60
+GPUs
+70B
+34B
+7B
+GPUs
+Need
+(d) BurstGPT: static
+Fig. 3: Pooled GPU allocations (solid) and GPU demand (dashed)
+by model. Shading indicates nominal capacity shortfalls.
+TABLE 5: Median daily operating-cost components ($), dynamic
+/ previous-day static. ServeGen uses training-fitted scaling.
+Component medians need not sum to the median total.
+Component
+Synth.
+Azure
+WildChat
+BurstGPT
+ServeGen
+Electricity
+29.94 / 30.92
+20.77 / 20.52
+33.42 / 35.27
+67.43 / 73.11
+30.77 / 31.48
+Carbon
+23.41 / 24.33
+16.71 / 16.59
+26.73 / 28.14
+54.26 / 58.84
+23.74 / 24.30
+Battery degradation
+2.26 / 2.32
+1.67 / 1.69
+2.55 / 2.59
+5.30 / 5.50
+2.17 / 2.20
+Instance loading
+3.40 / 0.00
+2.10 / 0.00
+4.40 / 0.00
+10.40 / 0.00
+4.90 / 0.00
+Cloud offloading
+49.34 / 485.12 399.10 / 469.71
+4.36 / 84.99
+26.81 / 113.59
+15.32 / 66.67
+Total
+109.47 / 544.11 440.14 / 508.32 74.08 / 154.14 167.68 / 249.34 74.62 / 124.28
+model dominates demand on Chutes [40], limiting opportunities
+for temporal reuse. Mean daily savings over hindsight static are
+1.38% (Appendices C and B).
+GPU capacity savings. With observed current-period demand,
+previous-day static requires 20.00–50.00% more GPUs than dy-
+namic placement at the smallest tested fleets achieving 95% mean
+edge-served compute (Fig. 5). The dynamic/static fleet sizes are
+6/8 GPUs per node on Synthetic, 5/6 on Azure, 6/9 on WildChat,
+and 13/17 on BurstGPT. Section 7.5 examines capacity under
+delayed observations, unsmoothed arrivals, and sequential loading.
+7.3
+Factors Governing Placement Value
+Fixed model-demand shares make GPU demands vary propor-
+tionally, yielding zero placement value in the pooled reference
+with divisible capacity and equal cloud values per GPU-second.
+For each Synthetic day, Fig. 4(b) interpolates between fixed and
+original shares using 𝑢𝑡
+𝑚(𝜍) := (1 −𝜍) ¯𝑠𝑚𝑈𝑡+ 𝜍𝑢𝑡
+𝑚, where ¯𝑠𝑚is
+model 𝑚’s daily share of offered GPU work. Values 𝜍= 0, 0.5, 1
+preserve period-wise aggregate GPU demand and model-specific
+daily GPU work. We normalize capacity by each day’s 𝐺dyn and
+average the daily ratios of Γ to full cloud offloading cost.
+Under the original shares, placement value peaks at 14.67% of
+full offloading cost at 0.70 𝐺dyn. Dynamic placement directs scarce
+GPUs toward models experiencing higher demand. Placement
+value vanishes once a static placement accommodates all indi-
+vidual peaks (Theorem 1). Appendix C reports further sensitivity
+results.
+
+
+--- Page 10 ---
+10
+TABLE 6: Dynamic versus previous-day static. The interquartile
+range (IQR) describes paired daily percentage savings. Edge
+compute is the mean edge-served share (dynamic / static). Days
+won have savings above 0.1%.
+Trace
+Days
+Median
+(%)
+IQR
+(%)
+Median
+($/day)
+Edge compute
+(%)
+Days
+won
+Synthetic
+15
+79.82 79.38–80.11
+434.34
+98.54 / 86.23
+15
+Azure
+3
+14.78 13.83–17.01
+76.30
+89.03 / 86.71
+3
+WildChat
+12
+39.03
+5.62–53.85
+64.19
+96.51 / 93.89
+11
+BurstGPT
+46
+26.50
+9.62–36.82
+65.88
+97.45 / 94.73
+41
+ServeGen
+11
+24.53 22.96–47.59
+44.96
+99.43 / 97.17
+11
+0
+40
+80
+Daily saving (%)
+0.0
+0.4
+0.8
+CDF over days
+Synthetic
+Azure
+WildChat
+BurstGPT
+(a) Original test days
+0.5
+1.0
+1.5
+Capacity G/Gdyn
+0
+5
+10
+15
+Offload value (%)
+Original
+Half
+Fixed
+(b) Demand composition and
+capacity
+Fig. 4: Distribution of paired daily savings over previous-day
+static (a) and mean pooled placement value on Synthetic relative
+to full offloading cost (b), under fixed, half-strength, and original
+demand-share variation.
+GPU scarcity and loading overhead. Larger fleets leave less cloud
+offloading to offset loading costs. Across 46 paired BurstGPT
+days with observed-period demand, the median daily saving over
+hindsight static falls from $152.84 at eight GPUs per node to
+−$9.92 at the largest plotted fleet of 24 GPUs per node (Fig. 6(a)).
+For WildChat and BurstGPT, the median worst-case loading
+overhead of the frictionless schedule exceeds the median pooled
+placement value. This diagnostic starts from a warm allocation
+and upper-bounds loading-induced offloading costs; a nonpositive
+net value is therefore inconclusive (Corollary 3 and Remark 5).
+Appendix C reports both pooling configurations and execution
+results. In the observed-period BurstGPT sweep with 15-minute
+updates, increasing the loading fee from $0.10 to $1 per instance
+reduces mean daily loads from 106.98 to 102.50 and median
+daily savings over previous-day static from 26.50% to −11.07%
+(Supplementary Fig. 11). Thus, loading costs can outweigh poten-
+tial offloading savings. Supplementary Table 12 examines cloud
+offloading prices.
+Controlled demand-composition experiments. We compare orig-
+inal demand with transformed demand maintaining each model’s
+daily share throughout the day, preserving period-wise aggregate
+GPU demand and model-specific daily GPU work. Both traces in-
+herit identical instance counts, holding timers, and battery charge
+from unmodified historical demand. For each trace, hindsight
+static and dynamic placement share realized demand and identical
+routing, loading, holding-time, and energy constraints, with static
+placement additionally fixing instance counts throughout the day.
+We evaluate twelve previously studied non-pilot BurstGPT days
+and ten ServeGen days at the smaller fleet sizes. The transforma-
+tion changes both individual model-demand peak magnitudes and
+temporal share variation.
+4
+8
+12
+GPUs per node
+60
+80
+100
+Mean edge
+compute (%)
+Synthetic
+Azure
+(a) Diurnal workloads
+8
+16
+24
+GPUs per node
+80
+88
+96
+Mean edge
+compute (%)
+WildChat
+BurstGPT
+(b) Bursty workloads
+Fig. 5: Mean edge-served compute versus GPU fleet size with
+observed-period demand. Solid: dynamic placement. Dashed:
+previous-day static placement. Dotted: 95% target.
+0.6
+1.2
+1.8
+Capacity / mean Gdyn
+0
+200
+400
+Saving
+(USD/day)
+Synthetic
+Azure
+WildChat
+BurstGPT
+(a) Realized savings
+0.6
+1.2
+1.8
+Capacity / mean Gdyn
+0
+200
+400
+Reference Γ
+(USD/day)
+Synthetic
+Azure
+WildChat
+BurstGPT
+(b) Integer-instance reference
+Fig. 6: Median daily savings over hindsight static and pooled
+integer-instance placement value Γ. Fleet size is normalized by
+the trace-mean 𝐺dyn.
+In the feasible hindsight schedules, restoring the original
+shares increases median daily savings over static placement from
+5.48% to 26.42% on BurstGPT and from 3.82% to 27.44% on
+ServeGen (Fig. 7). Solver bounds certify greater optimal dollar
+savings under original shares on 11 of 12 BurstGPT days and
+9 of 10 ServeGen days (Supplementary Table 16). These results
+demonstrate the importance of temporal demand composition
+when period-wise aggregate GPU demand and model-specific
+daily GPU work remain unchanged.
+On BurstGPT, restoring the original shares increases mean
+daily cloud offloading savings relative to hindsight static by
+$61.06, while additional loading fees increase by only $2.91,
+illustrating how temporal GPU reuse can economically justify
+additional instance loads.
+Geographical routing flexibility. Wider routing reach allows
+smaller static fleets to access already loaded instances at other
+nodes, generally reducing placement value. With larger fleets,
+static placement already serves nearly all GPU work at the edge,
+so additional routing flexibility primarily redistributes workloads
+(Supplementary Table 14). Spatial resource pooling can therefore
+diminish the value of temporal GPU reuse.
+Realizing hindsight placement value requires identifying de-
+mand shifts sufficiently early to justify instance loading. In a
+separate sweep using transformed historical demand, the observed-
+period controller with persistence forecasts incurs higher median
+daily costs than hindsight static in all tested BurstGPT configura-
+tions (Appendix C). Thus, substantial hindsight placement value
+does not necessarily translate into achievable savings under limited
+demand information.
+7.4
+Performance of Rolling-Horizon Placement
+Observed-period comparisons. Joint placement achieves lower
+operating costs than reactive autoscaling on every original test day.
+
+
+--- Page 11 ---
+11
+Fixed shares
+Original shares
+0
+10
+20
+30
+40
+Cost saving (%)
+(a) BurstGPT, 8 GPUs/node
+Fixed shares
+Original shares
+0
+10
+20
+30
+40
+Cost saving (%)
+(b) ServeGen, 6 GPUs/node
+Fig. 7: Paired daily savings over hindsight static under fixed and
+original demand shares from a common starting state. Gray lines
+connect results for the same day; blue lines connect medians.
+TABLE 7: Median paired cost premium 100(𝐶policy −𝐶dyn)/𝐶dyn
+(%). Percentage savings elsewhere use the comparator cost as the
+denominator.
+Policy
+Synth.
+Azure WildChat BurstGPT
+Reactive autoscaling +170.71 +40.71
++60.92
++81.86
+Re-plan every hour
++12.24
++1.08
++68.41
++86.40
+Prev.-day hourly
++7.11
++5.00
++413.83
++325.73
+Prev.-day static
++395.45 +17.34
++64.21
++36.05
+Hindsight static
++395.45 +17.34
++8.10
++2.30
+This comparison captures the combined effects of demand group-
+ing, GPU allocation, instance packing, and loading decisions.
+Previous-day hourly planning performs comparably on Synthetic
+and Azure but incurs substantially higher costs on WildChat and
+BurstGPT, where demand bursts can shift across days (Table 7).
+Value of look-ahead. New instances may recover loading costs
+through subsequent offloading savings. At the same update fre-
+quency, restricting optimization to the current period increases
+operating costs by a paired mean of 9.93% on BurstGPT and
+8.89% on Synthetic (Supplementary Table 15).
+Placement savings without battery storage. With batteries dis-
+abled for both policies, reduced cloud offloading accounts for
+nearly all cost savings over previous-day static. Median paired
+daily savings remain 78.00% on Synthetic and 24.52% on Burst-
+GPT across their original test days (Supplementary Section C.4).
+Block budgets with forecast updates. With 10% slack and exact
+block data, the safeguard retains the budget in all 384 windows
+across four diagnostic days. Under refreshed forecasts, increasing
+slack from zero to 10% of the inherited-start plan’s cost reduces
+budget removals from 181 to 80 windows (Supplementary Ta-
+ble 13). The fallback continues to enforce physical constraints.
+Instance-dependent allowances can be large relative to operating
+costs, particularly under forecast updates, reflecting inherited-state
+restrictions and potentially loose free-start lower bounds.
+7.5
+Impact of Delayed Demand Observations
+With reporting delay 𝑑, a placement decision at minute 𝑠𝑡uses
+forecasts based only on arrivals before minute 𝑠𝑡−𝑑. The period-
+level replay isolates delayed placement decisions by fixing place-
+ment, reoptimizing routing and energy dispatch using realized
+period demand, and accounting for minute-level overflow. We
+evaluate one- and five-minute delays on BurstGPT and WildChat
+and a one-period delay on BurstGPT, WildChat, and ServeGen
+(Appendix E). The sequential replay instead dispatches each
+minute’s arrivals using the instances ready in that minute.
+Capacity retention. Delayed observations can prompt premature
+instance removal. A per-node GPU allocation floor limits reduc-
+tions in allocated capacity while allowing model shares to change.
+At a one-period delay in the period-level replay, the floor reverses
+the negative median daily savings over previous-day static in all
+four configurations (Supplementary Table 17). When allocated
+GPU-hours are priced, unconstrained placement costs less than
+placement with the floor on the tested BurstGPT and WildChat
+days.
+Matched retention and dispatch. Joint planning and forecast-
+aware autoscaling share the previous-day static starting placement,
+whose GPU allocation establishes a per-node floor; either policy
+may retain additional instances. Both use persistence forecasts,
+repeating each model’s latest reported 15-minute mean demand
+over the forecast window. Nodes transfer weights sequentially and
+initialize each engine after transfer. Both planners approximate
+loading losses at the period level and share the minute-level
+dispatcher, with fixed daily grid prices and batteries and local
+renewable generation disabled.
+Operating cost savings. At a 15-minute reporting delay under
+nominal arrivals, joint planning achieves median paired daily
+savings over previous-day static of 12.14% on BurstGPT with
+eight GPUs per node and 13.32% on ServeGen with six GPUs
+per node. Relative to forecast-aware autoscaling, aggregate cost
+savings are 2.09% and 1.08%, respectively. On ServeGen, joint
+planning allocates more GPU time to 7B and less to 34B; addi-
+tional 34B offloading costs and loading fees offset most of the
+7B offloading savings, yielding a median paired daily saving of
+−0.45% (Supplementary Table 18).
+On the larger fleets, autoscaling allocates more GPUs and
+loads fewer instances. Joint planning incurs aggregate costs 3.29%
+higher on BurstGPT and 5.70% higher on ServeGen, with addi-
+tional cloud offloading outweighing grid savings on BurstGPT.
+Aggregate-cost comparisons give greater weight to days with
+higher comparator costs. At the 15-minute delay under nominal
+arrivals, paired-day 95% bootstrap confidence intervals for median
+daily savings over autoscaling include zero on all four fleets,
+providing no conclusive evidence of a difference in median daily
+cost (Appendix E).
+On BurstGPT with eight GPUs per node, increasing the re-
+porting delay from zero to 15 minutes reduces aggregate savings
+over autoscaling from 6.26% to 2.09%. Reduced 70B offloading
+savings account for nearly three quarters of the decline in cloud
+savings on each smaller fleet. Replacing nominal arrivals with
+scaled trace minute counts at the 15-minute delay makes joint
+planning 0.96% more expensive on the smaller BurstGPT fleet,
+primarily because of additional cloud offloading. Thus, achievable
+savings depend on both demand information and arrival patterns
+(Fig. 8 and Appendix E).
+GPU capacity requirements. We vary fleet size across twelve
+BurstGPT days using unsmoothed, training-scaled minute counts,
+a one-period reporting delay, and common initial placement,
+sequential loading, and dispatch. The highest mean edge-served
+compute is 94.24%, achieved by forecast-aware autoscaling and
+below the 95% target (Supplementary Table 20). Thus, the hard-
+ware savings in Section 7.2 are not established under this proto-
+col, which combines delayed observations, unsmoothed arrivals,
+and sequential loading and dispatch. Despite matching allocation
+floors, autoscaling retains more capacity, serves more GPU work
+
+
+--- Page 12 ---
+12
+92
+96
+Edge compute (%)
+200
+300
+400
+Cost (USD/day)
+(a) BurstGPT, 8 GPUs/node
+92
+96
+100
+Edge compute (%)
+300
+400
+Cost (USD/day)
+(b) BurstGPT, 15 GPUs/node
+96.0
+97.5
+Edge compute (%)
+120
+180
+240
+Cost (USD/day)
+(c) ServeGen, 6 GPUs/node
+96
+98
+100
+Edge compute (%)
+180
+240
+Cost (USD/day)
+(d) ServeGen, 9 GPUs/node
+Fig. 8: Median daily cost and mean daily edge-served compute
+with Poisson arrivals and sequential dispatch. Circles and squares
+show joint planning and forecast-aware autoscaling with the
+allocation floor. Triangles show previous-day static and crosses
+show joint planning without the floor. Open and filled markers
+denote 0- and 15-minute reporting delays.
+locally, and incurs lower cloud offloading costs. At the largest
+tested fleet, it allocates 12.99 GPUs per node on average, compared
+with 11.78 for joint placement.
+Equal GPU occupancy. To distinguish placement decisions from
+differences in allocated capacity, we compare both policies with
+exactly eight of twelve installed GPUs allocated per node. At stan-
+dard loading speed and a $0.10 loading fee, joint planning costs
+4.31% less than autoscaling during forecast-selected demand-shift
+periods in the reserved BurstGPT group, but 1.05% more in the
+discovery group. Full-day comparisons and loading sensitivities
+are reported in Supplementary Table 21.
+In a retrospectively selected BurstGPT case with fourfold
+loading speed and a $1 loading fee, joint planning removes 70B
+capacity before its demand increases. Retaining the inherited
+placement for the same 45 minutes reduces cost from $59.87 to
+$29.09, serving more GPU work but fewer requests because more
+capacity remains allocated to 70B (Appendix E). This example
+illustrates that premature removal of model-specific capacity can
+increase cloud offloading even after newly deployed instances be-
+come ready; faster loading alone cannot compensate for inaccurate
+demand forecasts.
+7.6
+Impact of Placement Update Intervals
+We vary placement update intervals from 15 minutes to four
+hours in a continuous replay of ten ServeGen days repeated
+over three cycles. Both policies share a 90-minute forecast win-
+dow, an execution-period GPU allocation floor, and minute-level
+dispatch (Appendix E). The autoscaler sizes its target over the
+45-minute hold time and repairs it over the full window. Each
+policy holds placement until its next update, including when the
+interval exceeds the forecast window. Forecast-aware autoscaling
+achieves lower operating cost and higher edge-served compute in
+all eight fleet–interval configurations, including in the first cycle.
+With nine GPUs per node and 15-minute updates, joint planning
+assigns fewer GPU-hours to 70B and 34B and incurs $1,032.62 in
+additional cloud offloading costs (Supplementary Table 22).
+15 min
+1 h
+2 h
+4 h
+Update interval
+0
+10
+20
+30
+Cost change (%)
+Joint placement
+Autoscaler
+(a) Six GPUs per node
+15 min
+1 h
+2 h
+4 h
+Update interval
+0
+20
+40
+Cost change (%)
+Joint placement
+Autoscaler
+(b) Nine GPUs per node
+Fig. 9: ServeGen cost changes relative to each policy’s cost with
+15-minute updates.
+At six GPUs per node, extending joint planning’s update
+interval from 15 minutes to four hours reduces loading fees by
+$65.10 and adds $2,004.93 in cloud costs over the replay. Retained
+instances can also serve recurring demand peaks. With nine GPUs
+per node, the two-hour autoscaler keeps its first-cycle mix through
+the last two cycles (Fig. 9).
+8
+CONCLUSION
+Pooled capacity thresholds and a loading-cost condition explain
+when rotating model instances can reduce the GPU fleet and
+its operating bill. Restoring time-varying model shares in the
+paired BurstGPT and ServeGen replays increases the savings over
+hindsight static placement by creating opportunities to reuse scarce
+GPUs. Wider routing and larger fleets can cover peaks with already
+loaded instances, leaving fewer cloud charges to offset the cost
+of moving capacity. Current-period demand information supports
+hardware savings on the tested fleet grid. Under delayed reports, a
+new instance may miss the demand peak, and the displaced model
+may need its capacity again. In these conditions retaining capacity,
+as forecast-aware autoscaling does, can lower costs.
+REFERENCES
+[1]
+G. Qu, Q. Chen, W. Wei, Z. Lin, X. Chen, and K. Huang, “Mobile edge
+intelligence for large language models: A contemporary survey,” IEEE
+Commun. Surveys Tuts., vol. 27, no. 6, pp. 3820–3860, 2025.
+[2]
+Y. Fu, L. Xue, Y. Huang, A.-O. Brabete, D. Ustiugov, Y. Patel, and
+L. Mai, “ServerlessLLM: Low-latency serverless inference for large
+language models,” in Proc. USENIX OSDI, 2024, pp. 135–153.
+[3]
+J. Stojkovic, C. Zhang, Í. Goiri, J. Torrellas, and E. Choukse, “Dy-
+namoLLM: Designing LLM inference clusters for performance and
+energy efficiency,” in Proc. IEEE HPCA, 2025, pp. 1348–1362.
+[4]
+Y. Wang, Y. Chen, Z. Li, X. Kang, Y. Fang, Y. Zhou, Y. Zheng, Z. Tang,
+X. He, R. Guo, X. Wang, Q. Wang, A. C. Zhou, and X. Chu, “BurstGPT:
+A real-world workload dataset to optimize LLM serving systems,” in
+Proc. ACM SIGKDD, 2025, pp. 5831–5841.
+[5]
+Y. Xiang, X. Li, K. Qian, Y. Zhang, W. Yu, E. Zhai, X. Jin, and J. Zhou,
+“ServeGen: Workload characterization and generation of large language
+model serving in production,” in Proc. USENIX NSDI, 2026, pp. 1845–
+1859.
+[6]
+J. Cheng and D. T. Nguyen, “Green-LLM: Optimal workload alloca-
+tion for environmentally-aware distributed inference,” arXiv:2507.09942,
+2025.
+[7]
+Z. Liu, M. Lin, A. Wierman, S. H. Low, and L. L. H. Andrew, “Greening
+geographical load balancing,” in Proc. ACM SIGMETRICS, 2011, pp.
+233–244.
+[8]
+R. Urgaonkar, B. Urgaonkar, M. J. Neely, and A. Sivasubramaniam,
+“Optimal power cost management using stored energy in data centers,”
+in Proc. ACM SIGMETRICS, 2011, pp. 221–232.
+[9]
+A. Radovanović, R. Koningstein, I. Schneider, B. Chen, A. Duarte,
+B. Roy, D. Xiao, M. Haridasan, P. Hung, N. Care, S. Talukdar, E. Mullen,
+K. Smith, M. Cottman, and W. Cirne, “Carbon-aware computing for
+datacenters,” IEEE Trans. Power Syst., vol. 38, no. 2, pp. 1270–1280,
+2023.
+
+
+--- Page 13 ---
+13
+[10] W. A. Hanafy, Q. Liang, N. Bashir, D. Irwin, and P. Shenoy, “Car-
+bonScaler: Leveraging cloud workload elasticity for optimizing carbon-
+efficiency,” Proc. ACM Meas. Anal. Comput. Syst., vol. 7, no. 3, Art.
+no. 57, 2023.
+[11] J. Xu, L. Chen, and P. Zhou, “Joint service caching and task offloading for
+mobile edge computing in dense networks,” in Proc. IEEE INFOCOM,
+2018, pp. 207–215.
+[12] K. Poularakis, J. Llorca, A. M. Tulino, I. Taylor, and L. Tassiulas,
+“Joint service placement and request routing in multi-cell mobile edge
+computing networks,” in Proc. IEEE INFOCOM, 2019, pp. 10–18.
+[13] S. Wang, R. Urgaonkar, T. He, K. Chan, M. Zafer, and K. K. Leung,
+“Dynamic service placement for mobile micro-clouds with predicted
+future costs,” IEEE Trans. Parallel Distrib. Syst., vol. 28, no. 4, pp. 1002–
+1016, 2017.
+[14] T. Zhao, I.-H. Hou, S. Wang, and K. Chan, “Red/LeD: An asymptotically
+optimal and scalable online algorithm for service caching at the edge,”
+IEEE J. Sel. Areas Commun., vol. 36, no. 8, pp. 1857–1870, 2018.
+[15] T. Ouyang, Z. Zhou, and X. Chen, “Follow me at the edge: Mobility-
+aware dynamic service placement for mobile edge computing,” IEEE J.
+Sel. Areas Commun., vol. 36, no. 10, pp. 2333–2345, 2018.
+[16] Z. Li, L. Zheng, Y. Zhong, V. Liu, Y. Sheng, X. Jin, Y. Huang,
+Z. Chen, H. Zhang, J. E. Gonzalez, and I. Stoica, “AlpaServe: Statistical
+multiplexing with model parallelism for deep learning serving,” in Proc.
+USENIX OSDI, 2023, pp. 663–679.
+[17] J. Duan, R. Lu, H. Duanmu, X. Li, X. Zhang, D. Lin, I. Stoica,
+and H. Zhang, “MuxServe: Flexible spatial-temporal multiplexing for
+multiple LLM serving,” in Proc. ICML, ser. PMLR, vol. 235, 2024, pp.
+11 905–11 917.
+[18] D. Zhang, H. Wang, Y. Liu, X. Wei, Y. Shan, R. Chen, and H. Chen,
+“BlitzScale: Fast and live large model autoscaling with 𝑂(1) host
+caching,” in Proc. USENIX OSDI, 2025, pp. 275–293.
+[19] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E.
+Gonzalez, H. Zhang, and I. Stoica, “Efficient memory management for
+large language model serving with PagedAttention,” in Proc. ACM SOSP,
+2023, pp. 611–626.
+[20] Y. Zhong, S. Liu, J. Chen, J. Hu, Y. Zhu, X. Liu, X. Jin, and H. Zhang,
+“DistServe: Disaggregating prefill and decoding for goodput-optimized
+large language model serving,” in Proc. USENIX OSDI, 2024, pp. 193–
+210.
+[21] Y. Zhao, J. Chen, P. Sun, L. Li, X. Liu, and X. Jin, “SeaLLM: Service-
+aware and latency-optimized resource sharing for large language model
+inference,” arXiv:2504.15720, 2025.
+[22] Y. Xiang et al., “Aegaeon: Effective GPU pooling for concurrent LLM
+serving on the market,” in Proc. ACM SOSP, 2025, pp. 1030–1045.
+[23] C. Du, Z. Yu, H. Xu, H. Wang, B. Liu, and J. Li, “Temporal-aware
+GPU resource allocation for distributed LLM inference via reinforcement
+learning,” IEEE Trans. Cloud Comput., vol. 14, no. 3, pp. 2181–2194,
+2026.
+[24] F. Mou, Z. Tang, W. Jia, and W. Zhao, “Adaptive request scheduling and
+load balancing for edge deployed large language models,” IEEE Trans.
+Services Comput., vol. 19, no. 2, pp. 934–947, 2026.
+[25] X. Zhang, X. Xie, Z. He, X. Yin, X. Lin, B. Liang, Z. Cheng, P. Huang,
+and G. Chen, “Cross-model autoscaling for shared LLM serving,”
+arXiv:2609.29160, 2026.
+[26] C. Lou et al., “HydraServe: Minimizing cold start latency for serverless
+LLM serving in public clouds,” in Proc. USENIX NSDI, 2026, pp. 415–
+430.
+[27] Z. Mao, T. Xia, Z. Wu, W.-L. Chiang, T. Griggs, R. Bhardwaj, Z. Yang,
+S. Shenker, and I. Stoica, “SkyServe: Serving AI models across regions
+and clouds with spot instances,” in Proc. ACM EuroSys, 2025, pp. 159–
+175.
+[28] T. Griggs, X. Liu, J. Yu, D. Kim, W.-L. Chiang, A. Cheung, and I. Stoica,
+“Mélange: Cost efficient large language model serving by exploiting GPU
+heterogeneity,” arXiv:2404.14527, 2024.
+[29] I. Ong, A. Almahairi, V. Wu, W.-L. Chiang, T. Wu, J. E. Gonzalez,
+M. W. Kadous, and I. Stoica, “RouteLLM: Learning to route LLMs from
+preference data,” in Proc. ICLR, 2025.
+[30] J. Cheng and D. T. Nguyen, “Scalable joint resource allocation
+for SLO-constrained LLM inference in heterogeneous GPU clouds,”
+arXiv:2604.07472, 2026.
+[31] J. Cheng, D. T. A. Nguyen, and D. T. Nguyen, “Robust dynamic edge
+service placement under spatio-temporal correlated demand uncertainty,”
+IEEE Trans. Services Comput., vol. 18, no. 4, pp. 2372–2387, 2025.
+[32] G. Qu, Z. Lin, F. Liu, X. Chen, and K. Huang, “TrimCaching: Parameter-
+sharing AI model caching in wireless edge networks,” in Proc. IEEE
+ICDCS, 2024, pp. 36–46.
+[33] X. Xu, G. Feng, Y. Liu, S. Qin, J. Wang, and Y. Wang, “Joint inference
+offloading and model caching for small and large language model col-
+laboration,” IEEE Trans. Mobile Comput., vol. 25, no. 2, pp. 2691–2706,
+2026.
+[34] A. Qureshi, R. Weber, H. Balakrishnan, J. Guttag, and B. Maggs,
+“Cutting the electric bill for internet-scale systems,” in Proc. ACM
+SIGCOMM, 2009, pp. 123–134.
+[35] D. T. A. Nguyen, J. Cheng, N. Trieu, and D. T. Nguyen, “Optimal
+workload allocation for distributed edge clouds with renewable energy
+and battery storage,” in Proc. IEEE ICNC, 2024, pp. 700–705.
+[36] J. Cheng and D. T. Nguyen, “Checkpoint-aware coordination of LLM
+training loads for power grid flexibility,” arXiv:2611.36850, 2026.
+[37] M. Lin, A. Wierman, L. L. H. Andrew, and E. Thereska, “Dynamic right-
+sizing for power-proportional data centers,” IEEE/ACM Trans. Netw.,
+vol. 21, no. 5, pp. 1378–1391, 2013.
+[38] L. Glomb, F. Liers, and F. Rösel, “A rolling-horizon approach for multi-
+period optimization,” Eur. J. Oper. Res., vol. 300, no. 1, pp. 189–206,
+2022.
+[39] W. Zhao, X. Ren, J. Hessel, C. Cardie, Y. Choi, and Y. Deng, “WildChat:
+1M ChatGPT interaction logs in the wild,” in Proc. ICLR, 2024.
+[40] W. Nixon, J. Durbin, F. Standhartinger, H. S. Gunawi, and J. Yang, “A
+year in LLM serving: Workload evolution, caching and load-balancing,”
+arXiv:2608.13573, 2026.
+[41] M. R. Garey and D. S. Johnson, Computers and Intractability: A Guide
+to the Theory of NP-Completeness San Francisco, CA, USA: W. H.
+Freeman, 1979.
+
+
+--- Page 14 ---
+14
+APPENDIX A
+PROOFS
+NP-hardness of (6). For a 0–1 knapsack decision instance with
+item weights 𝜒𝑚∈Z>0, positive integer values 𝜈𝑚, capacity 𝑄,
+and target value 𝑉, use one period and one node with 𝑄unit-
+memory GPUs. Set 𝛾𝑚= 𝜒𝑚, so 𝑛𝑚= 𝜒𝑚. Set 𝑆𝑚= 1, BWload =
+2|M|, 𝑡init
+𝑚
+= 0, and Δ = 1, giving ℓ= 1/(2|M|). Start empty,
+with demand 1 req/s per model and 𝜃𝑚= 1/[𝜒𝑚(1 −ℓ)]. Set
+cloud prices to 𝜈𝑚and all other costs to zero. Choose the latency
+budget to admit the node and the grid cap to cover maximum
+idle, serving, and cooling power. Set BWreq = ∑︁
+𝑚(ℎ𝑚+ 𝑓𝑚)𝜏so
+that (2d) admits all demand. The one-period hold constraint allows
+an initial change. Any knapsack subset loads one instance per
+selected model within the load bandwidth limit, and each instance
+can serve all of its model’s demand. Its cost is ∑︁
+𝑚𝜈𝑚minus the
+subset value. Conversely, the models with at least one instance in
+any feasible placement form a subset of weight at most 𝑄, and
+unplaced models incur their full offload cost. Hence a feasible
+plan costs at most ∑︁
+𝑚𝜈𝑚−𝑉if and only if a subset of value
+at least 𝑉fits. The construction has polynomial rational encoding
+length [41].
+□
+Proof of Theorem 1. Write 𝜙𝑡(𝑔) := ∑︁
+𝑚𝑣𝑚(𝑢𝑡
+𝑚−𝑔𝑚)+ and ¯𝑣:=
+max𝑚𝑣𝑚. The continuous costs attain their minima because 𝜙𝑡is
+continuous and G(𝐺) is compact and nonempty.
+(i) For every 𝑔∈G(𝐺), ∑︁
+𝑡𝜙𝑡(𝑔) ≥∑︁
+𝑡min𝑔′∈G(𝐺) 𝜙𝑡(𝑔′).
+Minimizing the left-hand side over 𝑔gives 𝐶stat(𝐺) ≥𝐶dyn(𝐺).
+For the upper bound, 𝑔= 0 gives 𝐶stat(𝐺) ≤Δ ∑︁
+𝑡
+∑︁
+𝑚𝑣𝑚𝑢𝑡
+𝑚. For
+every 𝑔∈G(𝐺),
+𝜙𝑡(𝑔) ≥∑︁
+𝑚𝑣𝑚𝑢𝑡
+𝑚−∑︁
+𝑚𝑣𝑚𝑔𝑚≥∑︁
+𝑚𝑣𝑚𝑢𝑡
+𝑚−¯𝑣𝐺,
+so 𝐶dyn(𝐺) ≥Δ ∑︁
+𝑡
+∑︁
+𝑚𝑣𝑚𝑢𝑡
+𝑚−|T |Δ¯𝑣𝐺. Subtracting the two
+bounds gives Γ(𝐺) ≤|T |Δ¯𝑣𝐺.
+(ii) Because 𝑣𝑚> 0, 𝜙𝑡(𝑔) = 0 if and only if 𝑔≥𝑢𝑡
+componentwise. Hence 𝐶dyn(𝐺) = 0 if and only if for every
+𝑡some 𝑔∈G(𝐺) satisfies 𝑔≥𝑢𝑡, that is, 𝑈𝑡
+≤𝐺for
+every 𝑡, or 𝐺≥𝐺dyn. Likewise 𝐶stat(𝐺) = 0 if and only
+if a single 𝑔
+∈
+G(𝐺) satisfies 𝑔𝑚
+≥max𝑡𝑢𝑡
+𝑚for all 𝑚,
+that is, 𝐺≥𝐺stat. On 𝐺dyn ≤𝐺< 𝐺stat we therefore have
+𝐶dyn(𝐺) = 0 < 𝐶stat(𝐺). For the bounds on 𝜅, max𝑡
+∑︁
+𝑚𝑢𝑡
+𝑚≤
+∑︁
+𝑚max𝑡𝑢𝑡
+𝑚≤|M| max𝑚max𝑡𝑢𝑡
+𝑚≤|M| max𝑡𝑈𝑡.
+(iii) With 𝑣𝑚
+=
+𝜋, any feasible 𝑔must leave at least
+(𝑈𝑡−𝐺)+ uncovered. This bound is attained by allocating up to
+𝑢𝑡
+𝑚to each model until min(𝐺,𝑈𝑡) is assigned, so 𝐶dyn(𝐺) =
+𝜋Δ ∑︁
+𝑡(𝑈𝑡−𝐺)+. Let 𝜎order periods so that every 𝑢𝑚is
+nondecreasing. Then 𝑈is nondecreasing and all models peak in
+the last period, so 𝐺stat = 𝐺dyn. For 𝐺≥𝐺dyn, part (ii) gives
+zero cost for both placements. Otherwise, prepend a zero-demand
+dummy period and take the last rank 𝜌for which 𝑈𝜎(𝜌) ≤𝐺.
+The next rank has 𝑈𝜎(𝜌+1) > 𝐺, even when some earlier totals
+tie. Set 𝜗:= (𝐺−𝑈𝜎(𝜌))/(𝑈𝜎(𝜌+1) −𝑈𝜎(𝜌)) ∈[0, 1) and
+𝑔𝑚:= (1 −𝜗)𝑢𝜎(𝜌)
+𝑚
++ 𝜗𝑢𝜎(𝜌+1)
+𝑚
+. Then 𝑔≥0, ∑︁
+𝑚𝑔𝑚= 𝐺, and 𝑔
+dominates each need vector through rank 𝜌and is dominated by
+each later vector. Thus 𝜙𝑡(𝑔) = 𝜋(𝑈𝑡−𝐺)+ in every period, so
+this single allocation attains the dynamic cost.
+□
+Proof of Theorem 1 for whole instances. Write 𝜓𝑡(𝑟) := 𝜙𝑡(𝑛◦
+𝑟) = ∑︁
+𝑚𝑣𝑚(𝑢𝑡
+𝑚−𝑛𝑚𝑟𝑚)+, where 𝑛◦𝑟has entries 𝑛𝑚𝑟𝑚.
+(i) The argument for (i) uses only that the feasible set is the
+same in every period and contains 0. Both hold for R(𝐺), and
+every 𝑟∈R(𝐺) satisfies ∑︁
+𝑚𝑣𝑚𝑛𝑚𝑟𝑚≤¯𝑣𝐺. Hence 0 ≤Γ(𝐺) ≤
+|T |Δ¯𝑣𝐺.
+(ii) Because 𝑣𝑚> 0, 𝜓𝑡(𝑟) = 0 if and only if 𝑛𝑚𝑟𝑚≥𝑢𝑡
+𝑚
+for all 𝑚. Since 𝑟𝑚is an integer and 𝑢𝑡
+𝑚/𝑛𝑚= Λ𝑡
+𝑚/(𝑛𝑚𝜃𝑚),
+this is equivalent to 𝑟≥𝑤𝑡componentwise. If 𝑟≥𝑤𝑡, then
+∑︁
+𝑚𝑛𝑚𝑟𝑚≥∑︁
+𝑚𝑛𝑚𝑤𝑡
+𝑚, and 𝑟= 𝑤𝑡attains equality. Hence
+some 𝑟∈R(𝐺) has 𝜓𝑡(𝑟) = 0 if and only if ∑︁
+𝑚𝑛𝑚𝑤𝑡
+𝑚≤𝐺,
+and 𝐶dyn
+int (𝐺) = 0 if and only if 𝐺≥𝐺dyn
+int . Likewise, one
+𝑟
+∈R(𝐺) has 𝜓𝑡(𝑟)
+= 0 in every period if and only if
+𝑟𝑚≥max𝑡𝑤𝑡
+𝑚for all 𝑚, so 𝐶stat
+int (𝐺) = 0 if and only if 𝐺≥𝐺stat
+int .
+Both costs are nonnegative, so Γ(𝐺) > 0 on [𝐺dyn
+int , 𝐺stat
+int ) and
+Γ(𝐺) = 0 for 𝐺≥𝐺stat
+int . The ratio bound follows as before:
+max𝑡
+∑︁
+𝑚𝑛𝑚𝑤𝑡
+𝑚≤∑︁
+𝑚𝑛𝑚max𝑡𝑤𝑡
+𝑚≤|M| max𝑡
+∑︁
+𝑚𝑛𝑚𝑤𝑡
+𝑚. Fi-
+nally, 𝑢𝑡
+𝑚≤𝑛𝑚𝑤𝑡
+𝑚< 𝑢𝑡
+𝑚+ 𝑛𝑚gives 𝐺dyn ≤𝐺dyn
+int < 𝐺dyn + ∑︁
+𝑚𝑛𝑚
+and 𝐺stat ≤𝐺stat
+int < 𝐺stat + ∑︁
+𝑚𝑛𝑚.
+Part (iii) does not generally extend to whole instances. Con-
+sider Δ = 1, 𝑣𝑚= 1, 𝐺= 2, and two models with 𝑛1 = 2,
+𝑛2 = 1, and comonotone demand sequences (𝑢0
+1, 𝑢1
+1) = (1, 1)
+and (𝑢0
+2, 𝑢1
+2) = (0, 2). With divisible capacity, the value is zero:
+𝑈= (1, 3), so 𝐶dyn(2) = 1, and the static 𝑔= (1, 1) also costs
+1. With whole instances, R(2) = {(0, 0), (0, 1), (0, 2), (1, 0)}.
+Dynamic placement uses 𝑟= (1, 0), then 𝑟= (0, 2), for cost
+0 + 1 = 1. The best static allocations, (1, 0) and (0, 2), each cost
+2, so Γ(2) = 1.
+□
+Proof of Corollary 2. In the pooled reference, a schedule 𝑟loads
+(𝑟𝑡
+𝑚−𝑟𝑡−1
+𝑚)+ instances of 𝑚in period 𝑡. Setting 𝑎𝑡
+𝑚:= 𝑛𝑚(𝑟𝑡
+𝑚−
+𝑟𝑡−1
+𝑚)+ satisfies (3b), so (3a) allows serving rate 𝑛𝑚𝜃𝑚[𝑟𝑡
+𝑚−
+ℓ𝑚(𝑟𝑡
+𝑚−𝑟𝑡−1
+𝑚)+]. Because 𝑤𝑡
+𝑚≥Λ𝑡
+𝑚/(𝑛𝑚𝜃𝑚), model 𝑚is fully
+served in period 𝑡if
+𝑟𝑡
+𝑚−ℓ𝑚(𝑟𝑡
+𝑚−𝑟𝑡−1
+𝑚)+ ≥𝑤𝑡
+𝑚.
+(14)
+If 𝑟𝑡
+𝑚≤𝑟𝑡−1
+𝑚, (14) reduces to 𝑟𝑡
+𝑚≥𝑤𝑡
+𝑚. If 𝑟𝑡
+𝑚> 𝑟𝑡−1
+𝑚, it reads
+(1 −ℓ𝑚)𝑟𝑡
+𝑚+ ℓ𝑚𝑟𝑡−1
+𝑚
+≥𝑤𝑡
+𝑚. In both constructions below, 𝑟𝑡
+𝑚≥𝑤𝑡
+𝑚
+for 𝑡≥0, and 𝑟−1
+𝑚≥𝑤0
+𝑚= 𝑤−1
+𝑚by assumption.
+For (8a), take 𝑟𝑡
+𝑚:= max{𝑤𝑡
+𝑚, 𝑤𝑡+1
+𝑚} for 𝑡= 0, . . . ,𝑇. Then
+𝑟𝑡−1
+𝑚
+≥𝑤𝑡
+𝑚for every 𝑡≥0: for 𝑡≥1 by construction, for 𝑡= 0 by
+assumption. If 𝑟𝑡
+𝑚> 𝑟𝑡−1
+𝑚, then ℓ𝑚≤1 gives (1−ℓ𝑚)𝑟𝑡
+𝑚+ℓ𝑚𝑟𝑡−1
+𝑚
+≥
+𝑟𝑡−1
+𝑚
+≥𝑤𝑡
+𝑚.
+For (8b), take 𝑟𝑡
+𝑚:= ⌈𝑤𝑡
+𝑚+ ℓ𝑚(𝑤𝑡
+𝑚−𝑤𝑡−1
+𝑚)+/(1 −ℓ𝑚)⌉. If
+𝑟𝑡
+𝑚> 𝑟𝑡−1
+𝑚, the condition is equivalent to 𝑟𝑡
+𝑚≥𝑤𝑡
+𝑚+ ℓ𝑚(𝑤𝑡
+𝑚−
+𝑟𝑡−1
+𝑚)/(1−ℓ𝑚), using ℓ𝑚< 1. Because 𝑟𝑡−1
+𝑚
+≥𝑤𝑡−1
+𝑚, the right-hand
+side is at most 𝑤𝑡
+𝑚+ ℓ𝑚(𝑤𝑡
+𝑚−𝑤𝑡−1
+𝑚)+/(1 −ℓ𝑚) ≤𝑟𝑡
+𝑚.
+Both schedules are integral and satisfy ∑︁
+𝑚𝑛𝑚𝑟𝑡
+𝑚≤𝐺for
+every 𝑡whenever 𝐺is at least the stated maximum. The conclusion
+also holds for any load fraction not exceeding ℓ𝑚. Condition (8a)
+needs only ℓ𝑚≤1.
+□
+Remark 4 (Hold time). Corollary 2 extends to (4c) when no hold
+is inherited. Split 0, . . . ,𝑇into consecutive segments H0, H1, . . .
+of 𝑇hold periods (the last may be shorter), let ¯𝑤ℎ
+𝑚:= max𝑡∈Hℎ𝑤𝑡
+𝑚,
+¯𝑤−1
+𝑚
+:= ¯𝑤0
+𝑚, and keep 𝑟𝑚constant within each segment. Each
+model then changes at most once in any 𝑇hold consecutive pe-
+riods, and only the first period of a segment can lose capacity
+to loading. The proof above, applied to segments, gives full
+service if 𝑟−1
+𝑚≥¯𝑤0
+𝑚and 𝐺≥maxℎ
+∑︁
+𝑚𝑛𝑚max{ ¯𝑤ℎ
+𝑚, ¯𝑤ℎ+1
+𝑚} (with
+¯𝑤ℎ+1
+𝑚
+:= ¯𝑤ℎ
+𝑚for the last segment), or 𝐺≥maxℎ
+∑︁
+𝑚𝑛𝑚⌈¯𝑤ℎ
+𝑚+
+ℓ𝑚( ¯𝑤ℎ
+𝑚−¯𝑤ℎ−1
+𝑚)+/(1 −ℓ𝑚)⌉. At each segment start, same-segment
+loading uses this segment’s peak (up to 𝑇hold −1 periods ahead),
+and preloading also uses the next segment’s peak (up to 2𝑇hold −1
+
+
+--- Page 15 ---
+15
+periods ahead). The second condition requires ℓ𝑚< 1 for all 𝑚.
+Load bandwidth (4b) is still not enforced.
+Proof of Corollary 3. Let 𝛿𝑡
+𝑚:= (𝑟𝑡
+𝑚−𝑟𝑡−1
+𝑚)+ and execute 𝑟from
+𝑟−1 with 𝑎𝑡
+𝑚= 𝑛𝑚𝛿𝑡
+𝑚, which satisfies (3b). The fee in (1) is
+𝑐load𝛿𝑡
+𝑚. The throughput in (3a) is 𝑛𝑚𝜃𝑚(𝑟𝑡
+𝑚−ℓ𝑚𝛿𝑡
+𝑚) ≥0 since
+𝛿𝑡
+𝑚≤𝑟𝑡
+𝑚and ℓ𝑚≤1. Serving up to this rate, (𝑥+ 𝑦)+ ≤𝑥+ + 𝑦for
+𝑦≥0 bounds the offloaded rate by
+(Λ𝑡
+𝑚−𝑛𝑚𝜃𝑚𝑟𝑡
+𝑚)+ + 𝑛𝑚𝜃𝑚ℓ𝑚𝛿𝑡
+𝑚.
+Multiplying by 𝑐off
+𝑚Δ ≥0 and using 𝑣𝑚= 𝑐off
+𝑚𝜃𝑚bounds the period
+offload cost by 𝑣𝑚Δ(𝑢𝑡
+𝑚−𝑛𝑚𝑟𝑡
+𝑚)+ + 𝑣𝑚𝑛𝑚ℓ𝑚Δ 𝛿𝑡
+𝑚. Summing over
+𝑚and 𝑡, and adding the fees, the executed cost of 𝑟is at most
+𝐶𝑟+ ∑︁
+𝑚𝑁𝑚(𝑐load + 𝑣𝑚𝑛𝑚ℓ𝑚Δ).
+Now let ¯𝑟∈R(𝐺) be static and start from any feasible initial
+allocation. Loading in the first period can only reduce serving
+capacity below 𝑛𝑚𝜃𝑚¯𝑟𝑚, and fees are nonnegative. Its cost is
+therefore at least Δ ∑︁
+𝑡𝜓𝑡(¯𝑟) ≥𝐶stat
+int (𝐺). If (9) holds, then
+𝐶𝑟+ ∑︁
+𝑚𝑁𝑚(𝑐load + 𝑣𝑚𝑛𝑚ℓ𝑚Δ) < 𝐶stat
+int (𝐺),
+which proves the claim. The conclusion also holds for any load
+fraction not exceeding ℓ𝑚. With 𝑐rec
+𝑘
+> 0, the right-hand side of (9)
+would also include ∑︁
+𝑚,𝑡𝑐rec
+𝑘𝑛𝑚|𝑟𝑡
+𝑚−𝑟𝑡−1
+𝑚|, with 𝑘the pooled GPU
+type.
+□
+Remark 5 (Nonpositive net value). Let NV(𝑟) be the left-hand
+side of (9) minus its right-hand side. The test is inconclusive when
+NV(𝑟) ≤0 because it charges a worst-case loading loss. If 𝑟−1 =
+𝑟0, as in Section 7.3, a best static allocation held over the horizon
+has 𝑁𝑚= 0 and NV = 0. The maximum over such warm-started
+schedules is therefore nonnegative. If 𝐺≥𝐺stat
+int , then 𝐶stat
+int (𝐺) = 0,
+so NV(𝑟) ≤0 for every 𝑟. It is strictly negative if 𝐶𝑟> 0 or some
+loaded model has 𝑐load + 𝑣𝑚𝑛𝑚ℓ𝑚Δ > 0. At this capacity the best
+static placement already incurs zero offload and loading cost in the
+reference when started warm.
+Proof of Lemma 4. Restrict an optimal feasible full-horizon of-
+fline solution to block 𝐵. Its initial battery charge and GPU
+allocation satisfy the free-start bounds. Relaxing the inherited
+holding times preserves feasibility of the restricted trajectory. The
+relaxation optimum, and hence its certified solver lower bound 𝐿𝐵,
+is at most the offline cost on the block. Summing over disjoint
+blocks gives ∑︁
+𝐵𝐿𝐵≤𝑧★
+0,𝑇. The relaxation also contains the
+feasible inherited-start plan, so 𝐿𝐵≤𝑈𝐵and 𝛼𝐵≥0.
+□
+Proof of Theorem 5. Every window started in 𝐵covers the re-
+maining block because |𝐵| ≤𝑊. Initially 𝐹𝐵= 0, and the feasible
+inherited-start plan satisfies the budget as 𝛿𝐵≥0. To extend past
+the block, set 𝑎= 𝜔= 𝑥= 0, 𝑞= 1, keep the placements and
+battery unchanged, and supply idle and cooling power from the
+grid under Assumption 2. Suppose a feasible guarded window plan
+is returned and its first period is executed. If the block continues,
+the next window inherits the plan’s battery, placements, and hold
+times. Its remaining in-block data are identical, so the previous
+plan’s in-block tail is feasible. The committed cost increases by
+the cost of the executed period, and the tail’s cost falls by the
+same amount. The tail therefore satisfies the same budget, and
+Assumption 2 extends it beyond 𝐵as needed. By induction, if each
+guarded solve returns a feasible plan, the last budget constraint
+yields 𝐶𝐵≤𝑈𝐵+ 𝛿𝐵. Using Lemma 4 gives
+∑︁
+𝐵𝐶𝐵≤∑︁
+𝐵(𝐿𝐵+ 𝛼𝐵+ 𝛿𝐵) ≤𝑧★
+0,𝑇+ ∑︁
+𝐵(𝛼𝐵+ 𝛿𝐵).
+The induction establishes feasibility along guarded commitments.
+The execution bound requires feasible solutions under the budget
+and uses certified lower bounds, so exact optimization of either
+block MILP is unnecessary.
+□
+Proof of Proposition 6. By definition of the nonnegative excess,
+𝐶𝐵≤𝛽𝐵+ 𝑅𝐵= ˆ𝐿𝐵+ ˆ𝛼𝐵+𝛿𝐵+ 𝑅𝐵. Also ˆ𝐿𝐵≤𝐿𝐵+ ( ˆ𝐿𝐵−𝐿𝐵)+.
+Therefore
+𝐶𝐵≤𝐿𝐵+ ˆ𝛼𝐵+ 𝛿𝐵+ ( ˆ𝐿𝐵−𝐿𝐵)+ + 𝑅𝐵.
+Subtract 𝐿𝐵and sum to bound the certified gap ∑︁
+𝐵(𝐶𝐵−𝐿𝐵).
+Lemma 4 then gives (13). The certificate uses realized costs and
+lower bounds together with the forecast bounds recorded at block
+start.
+□
+APPENDIX B
+CHUTES REPLAY AND LOAD-LEVEL PROTOCOL
+The Chutes replay uses relative days 338–344 to fit a common
+scale, select models, and set load cutoffs. All 21 days from 345
+through 365 use six GPUs per node, current-bin observations,
+and the previous-day profile forecast. Aliases are merged by
+weight identity. Qwen3-32B uses the 34B calibration profile, while
+Qwen2.5-72B-Instruct and DeepSeek-R1-Distill-Llama-70B use
+the 70B profile. Common scaling preserves model shares and daily
+demand variation. Geographic and energy inputs are simulated,
+timestamps are relative, and hindsight-static planning gaps are
+below 0.1%.
+The selected models cover 41.7% of test chat/completion traf-
+fic, and Qwen3-32B supplies 99.5% of their requests. Hindsight
+static serves 98.81% of GPU work at the edge. Dynamic placement
+saves a mean of 1.38% over hindsight static across paired days.
+Training terciles at 0.535 and 0.646 split the ratio of pooled
+GPU demand to fleet size. Table 8 sums costs within those levels
+from full-day schedules. At high load, extra loading outweighs the
+offload savings.
+TABLE 8: Chutes savings versus hindsight static, summed by
+load level. Other includes energy, carbon, and battery.
+Load
+Intervals
+Days
+positive
+Saving
+(%)
+Cloud
+($)
+Loading
+($)
+Other
+($)
+Low
+96
+9/10
++8.18
++4.85
+−0.90
++2.09
+Middle
+514
+19/20
++14.86
++67.02
+−16.10
++2.98
+High
+1406
+9/21
+−0.41
++69.03
+−76.60
++0.18
+APPENDIX C
+EVALUATION PROTOCOL AND REPRODUCIBILITY
+Trace construction. Synthetic demand shifts from 34B during
+working hours to 70B in the evening, using 15 fixed seeded day
+pairs. Azure uses the May 2024 inference trace [3]. Conversation
+drives the 70B and 7B slots, and code drives 34B. The WildChat-
+4.8M release5 of WildChat [39] maps gpt-4o, o1-mini, and gpt-
+4o-mini request timestamps to the 70B, 34B, and 7B slots, respec-
+tively. It uses November 2–17, 2024, excluding November 3 and
+4 during preprocessing. The BurstGPT-1 release maps ChatGPT
+conversation, ChatGPT API, and GPT-4 traffic to the same three
+slots, respectively [4]. Recorded tests include every retained day
+with a consecutive preceding day for planning and forecasts.
+5. https://huggingface.co/datasets/allenai/WildChat-4.8M.
+
+
+--- Page 16 ---
+16
+TABLE 9: Pooled divisible-GPU capacity thresholds. The
+thresholds are across-day means. The table gives the mean daily
+ratio 𝜅and its range in parentheses.
+Trace
+Days Fleet
+𝐺dyn
+𝐺stat
+𝜅
+Synthetic
+15
+24 25.30 33.97 1.34 (1.33–1.36)
+Azure
+3
+16 23.42 25.80 1.10 (1.07–1.16)
+WildChat
+12
+28 31.66 37.83 1.20 (1.02–1.62)
+BurstGPT
+46
+60 61.17 73.49 1.22 (1.02–1.67)
+ServeGen
+11
+24 24.20 26.18 1.09 (1.02–1.20)
+0
+12
+24
+Hour
+0.8
+1.6
+Demand /
+daily mean
+70B
+34B
+7B
+(a) Synthetic
+0
+12
+24
+Hour
+0.8
+1.6
+2.4
+Demand /
+daily mean
+70B
+34B
+7B
+(b) Azure
+0
+12
+24
+Hour
+0.0
+1.5
+3.0
+Demand /
+daily mean
+70B
+34B
+7B
+(c) WildChat
+0
+12
+24
+Hour
+0.0
+2.5
+5.0
+Demand /
+daily mean
+70B
+34B
+7B
+(d) BurstGPT
+Fig. 10: Per-model demand divided by its daily mean on one day
+per trace.
+WildChat and BurstGPT use complete days with at least 300
+requests per model slot. For each slot, the rate in 15-minute bin
+𝑡averages raw bins 𝑡−2, . . . , 𝑡+ 1, spanning 30 minutes before
+and after the bin’s start. Zero-padding the recorded series lowers
+the final bin on the last test day in both traces. Azure uses aligned
+15-minute conversation and code profiles without smoothing. For
+all three recorded traces, each day and model is divided by its
+own daily mean and scaled to the Synthetic nominal mean. This
+removes day-to-day variation in per-model volume, so previous-
+day plans and forecasts face only within-day shape errors.
+The original cohort uses 15 Synthetic, 3 Azure, 12 WildChat,
+and 46 BurstGPT test days with the H100 calibration in Table 3.
+Each day contains 96 periods of 15 min. Table 11 lists the
+remaining parameters. We derive integer-second startup inputs
+by subtracting the modeled transfer time at 1 GB/s from the
+measured isolated restart time and rounding to the nearest second.
+For the 34B slot, vLLM quantizes a bfloat16 (BF16) checkpoint
+on load. The replay assumes a 34 GB packed 8-bit floating-
+point (FP8) checkpoint and uses a 108 s initialization term. Here
+ℓ𝑚= (𝑡init
+𝑚+ 𝑆𝑚/BWload)/Δ, which approximates lost capacity
+when multiple loads share the node’s bandwidth.
+Fig. 10 shows one test day of each trace. Synthetic rotates
+the model mix smoothly; Azure shifts the 34B peak against the
+coinciding 70B and 7B curves; WildChat and BurstGPT add bursts
+of individual models.
+Price sensitivity. At a fixed 15-minute update interval, Table 12
+varies the cloud tariff, and Fig. 11 varies the load fee. BurstGPT’s
+0
+.25
+.5
+.75
+1
+Load fee (USD)
+0
+40
+80
+Median saving (%)
+Synthetic
+Azure
+WildChat
+BurstGPT
+Fig. 11: Median saving over previous-day static by load fee.
+median saving over previous-day static turns negative at $1 per
+load.
+Historical hourly plans inherit the execution state and re-plan
+from the preceding day’s demand. All in-hour offsets keep the
+selected placement.
+The original experiment archive contains 11,244 accepted
+policy-day trajectories across the core evaluation and sensitivity
+studies. Independent validation reconstructs costs, physical loads,
+and request and compute service levels, and checks routing,
+loading, hold, power, and battery constraints over all 1,079,424
+intervals. The maximum normalized residual is below 1.6 × 10−7,
+within the fixed 2 × 10−6 tolerance. Separate ServeGen, Chutes,
+and safeguard studies retain their own cohorts and protocols; they
+are not pooled into the original 76-day headline. The reported
+comparisons retain all tested days, capacity points, and negative
+outcomes.
+The reactive comparisons separately evaluate the same zero-
+margin rule on all 108 test days across the six workload sources,
+with common demand inputs and initial states within each policy
+comparison. These replays are independently validated and are
+excluded from the original 11,244-trajectory count. The target
+groups guide instance selection; they are not hard partitions of
+the execution router’s mean-delay feasible set.
+Pooled placement diagnostics. The reference tariff of $9.58 per
+H100-hour gives equal cloud values per GPU-time across models.
+On the sensitivity grid underlying Fig. 4(b), the Synthetic refer-
+ence stays below 0.50% at every tested capacity for 𝜍≤0.25. With
+original shares it peaks at 14.67% ($520.00 per day) at 0.70 𝐺dyn.
+The mean daily static-to-dynamic threshold ratio is 1.34. On
+the same grid, the corresponding peaks on Azure, WildChat,
+BurstGPT, and ServeGen range from 3.03% to 6.61%.
+At six GPUs per node on Synthetic, the median realized
+saving over hindsight static is $434.34 per day and the pooled
+integer-instance value is $457.01. At 8, 13, 15, and 20 GPUs
+per node on BurstGPT, the corresponding realized savings are
+$152.84, $31.26, $3.12, and −$5.51 per day, with pooled reference
+values of $166.68, $52.46, $34.25, and $0.00. At eight GPUs per
+node, dynamic placement serves a mean 90.25% of GPU work at
+the edge. At the 24-GPU endpoint, the median paired saving is
+−$9.92 per day (−4.17%) over hindsight static and $33.23 per day
+(12.76%) over previous-day static, across the same 46 days.
+For the loading test in Corollary 3, we pool the four nodes
+as in the reach-group graph with a 1 𝜇s tolerance. Starting warm,
+we charge the frictionless integer schedule for positive instance
+additions and worst-case cloud costs from lost service. The median
+net values are $415, $62, −$28, and −$69 per day on Synthetic,
+
+
+--- Page 17 ---
+17
+TABLE 10: Demand information and update timing by policy. O denotes the observed-period replay. D denotes the delayed-report
+replay with period-level redispatch.
+Policy
+Demand for placement
+Updates
+Placement rule
+Previous-day static (O, D)
+Previous-day bins
+Fixed all day
+Optimize one full-day composition.
+Hindsight static (O, D)
+Realized test day
+At 𝑡= 0
+Optimize one full-day composition and pay the initial loads.
+Reactive autoscaling (O)
+Current processed bin
+15 min
+Size instances from demand within each strict reach group. Keep idle
+instances for one period.
+Forecast-aware autoscaling
+(D)
+Peak forecast over the hold time
+15 min
+Add instances if forecast cloud savings cover the load fee and lost
+service. Keep idle instances while GPUs are free.
+Block re-planning (O)
+Current bin and forecast
+1–24 h
+Plan using the block length as the horizon and hold its composition
+fixed.
+Historical hourly (O)
+Previous day or mean of up to
+seven preceding days
+1 h
+Solve hourly blocks from the inherited state. Hold the mix within each
+hour.
+𝑊= 1 (O)
+Current processed bin
+15 min
+Optimize one period. A load must pay back within that period.
+Dynamic (O, D)
+Current processed bin (O) or
+latest report (D), with forecasts
+15 min
+Solve the 𝑊= 6 placement, routing, and energy problem and commit
+the first period.
+Capacity floor (D)
+As dynamic
+15 min
+At each node and window period, match or exceed the previous-day
+static allocation, counting GPUs that are loading.
+Hedged dynamic (D)
+Forecast with per-model
+headroom
+15 min
+Scale the forecast by the training-day 80th percentile of
+realized-to-forecast demand, clipped to [1, 3]. The oracle uses a factor
+of one.
+Shared conditions. Within each replay, policies share the starting instances and battery state, hold time, load fee, loss, and bandwidth. Headroom applies only
+to hedged dynamic. Static plans use realized energy in O and the initial forecast in D. The previous-day plan in D uses bins up to 60 min before midnight and
+carries the last reported bin through the final hour.
+Autoscaling. Both rules grant GPUs by avoided cloud cost per GPU, pack instances on the node with the most free GPUs in the reach group, and repair targets
+under common constraints. The reactive rule targets ⌈demand/(𝑛𝑚𝜃𝑚)⌉instances. The forecast-aware rule uses its forecast to break repair ties. The strict cutoff
+𝐷𝑚0
+𝑖, 𝑗≤¯𝐿uses reference model 𝑚0 (70B in the original cohort and 34B in Chutes). A 1 𝜇s tolerance joins all four nodes in the forecast-aware comparisons.
+Dispatch. In O, the common 𝑊= 6 dispatch window fixes all static offsets, the current block for block and historical plans, and only the current offset for
+reactive autoscaling. Dynamic and 𝑊= 1 use their own MILP solutions. In D, routing and energy are re-solved on realized period demand with placements
+fixed, then a minute-level flow sends overflow to the cloud.
+TABLE 11: Simulation parameters. Cooling, grid capacity, and
+battery power are listed per installed GPU.
+Parameter
+Value
+Weights 𝑆𝑚(70B/34B/7B)
+140/34/14 GB
+Startup 𝑡init
+𝑚(70B/34B/7B)
+173/108/99 s
+Serving energy 𝜀𝑚(70B/34B/7B) 0.05/0.035/0.01 kW s/request
+Load bandwidth BWload
+1 GB/s
+Cooling 𝑃cool
+𝑗
+; grid cap ¯𝑃g
+𝑗
+1.6–2.2 kW; 15.6–21.9 kW
+Battery power ¯𝑃c
+𝑗= ¯𝑃d
+𝑗; 𝜂c = 𝜂d
+2.5–3.75 kW; 0.95
+Battery degradation 𝐵deg
+$0.012/kWh
+Propagation delay 𝐷prop
+𝑖, 𝑗
+5–35 ms
+Link bandwidth BWlink; 𝜏
+10 GB/s; 4 bytes/token
+Request bandwidth BWreq
+𝑗
+10 GB/s per node
+TABLE 12: Median saving (%) over the previous-day static plan
+by cloud price model.
+Cloud price
+Synth. Azure WildChat BurstGPT
+RunPod ×0.25
+59.88
+11.15
+12.63
+11.14
+RunPod ×0.5
+72.01
+13.34
+22.87
+18.14
+RunPod ×1 (headline)
+79.82
+14.78
+39.03
+26.50
+RunPod ×2
+84.47
+15.67
+53.95
+35.62
+RunPod ×4
+87.01
+16.11
+61.35
+38.61
+Per-token API prices
+59.63
+50.71
+23.27
+25.47
+Azure, WildChat, and BurstGPT. The condition holds on 15 of 15,
+3 of 3, 5 of 12, and 12 of 46 days, respectively. For WildChat and
+BurstGPT, the median offload values ($11 and $34) are below the
+median loading charges ($42 and $100). Treating the strict reach
+groups separately gives median net values of $337, $46, $23, and
+−$42.
+The executed controller beats hindsight static on 10 of 12
+WildChat and 27 of 46 BurstGPT days. On 3 WildChat and 18
+TABLE 13: Safeguard diagnostics on four fixed days. Allowance
+percentages use each variant’s daily cost.
+Synth. Azure WildChat BurstGPT
+Forecast cost vs. unguarded (%)
++0.09
+0.00
++1.05
++0.40
+Relaxed / 96 windows
+19
+23
+13
+25
+Relaxed, exact data
+0
+0
+0
+0
+Exact-data allowance ($)
+56.46
+77.25
+69.98
+185.36
+Forecast allowance ($)
+66.29 112.51
+335.06
+671.35
+budget excess ∑︁
+𝐵𝑅𝐵($)
+2.64
+18.14
+10.02
+551.79
+Exact allowance / exact cost (%)
+55.81
+17.45
+56.98
+28.52
+Forecast allowance / forecast cost (%)
+63.87
+25.41
+251.83
+98.71
+Unguarded runtime (s/day)
+14.26
+24.58
+10.96
+5.05
+Safeguarded runtime (s/day)
+23.14
+47.30
+17.02
+7.36
+BurstGPT days, the pooled fleet reaches the integer static threshold
+and Γ = 0. The executed controller wins on only 1 and 2 of
+those days, respectively. The pooled diagnostic omits geography,
+hold constraints, and loading feasibility. The previous-day static
+comparison additionally includes mismatch between planning and
+actual demand.
+C.1
+Routing Reach and GPU Capacity
+We take alternate dates from the fixed-start cohorts, starting with
+the first date. The relative day identifiers are 13, 20, 27, 35, 45, and
+55 for BurstGPT and 004, 006, 008, 010, and 012 for ServeGen.
+Both policies see the same realized 15-minute rates. Each date
+and fleet starts from a placement planned from the preceding
+day’s reported demand at 20 ms and reused across budgets. The
+grid-only replay disables batteries and on-site generation and fixes
+each site’s electricity tariff and carbon intensity at their first-period
+values. Cooling and site grid limits use the larger fleet’s settings
+at both capacities.
+
+
+--- Page 18 ---
+18
+West, Central, and East receive shares (1, 0.8, 1.2)/3 of ev-
+ery model’s demand in every period. In that row order, the
+propagation delays to Arizona, Texas, Oregon, and Virginia are
+(︂5 20 15 35
+20 8 25 15
+35 18 30 5
+)︂
+ms. The network-delay budget also includes model-
+dependent serialization. We assign Arizona and Oregon to West
+when measuring cross-region work. Instance loads count positive
+changes in replica counts, including at the start of the day.
+With shared transfer bandwidth and period-averaged serving
+capacity, start times within a period can affect when replicas
+become ready. In three of 24 dynamic runs at 20 GPUs per site
+on BurstGPT, a node adds six 70B replicas in one period. At
+1 GB/s, the six transfers take at least 840 s and the last replica
+needs another 173 s for initialization. Thus the earliest completion
+of the batch is 1,013 s, longer than the 900 s period. The cases are
+day 20 at 40 ms and day 35 at 30 and 40 ms. Such loads can carry
+over beyond the capacity loss represented in the period model.
+On the first ServeGen day at six GPUs per site, relaxing the
+routing budget with both 10 ms placements fixed reduces the static
+cloud bill by $68.06 and the dynamic cloud bill by $27.67. This
+comparison changes routing while retaining each schedule’s ready
+capacity.
+For these dates, solver bounds bracket the change in mean op-
+timal placement savings from 10 to 40 ms in dollars per day. These
+intervals are [−12.80, −1.11] and [0.45, 0.64] for the smaller and
+larger BurstGPT fleets, and [−27.23, −24.09] and [−1.52, −1.35]
+for ServeGen.
+From 10 to 40 ms, mean placement savings fall by $6.72 per
+day at eight GPUs per site on BurstGPT and by $26.14 per day
+at six GPUs per site on ServeGen. The change is negative on four
+of six BurstGPT days and four of five ServeGen days. Omitting
+any single date leaves the mean change negative for both traces.
+The smaller ServeGen fleet’s static cloud bill falls by $64.08
+per day over the full relaxation, compared with $35.81 per day
+under dynamic placement. Between 30 and 40 ms, static cloud
+charges change little and dynamic cloud charges fall further on
+both smaller fleets, so mean placement savings rise again.
+At 20 GPUs per site on BurstGPT, static placement already
+serves 99.22% of GPU work at the edge at 10 ms. Widening the
+budget to 40 ms sends another 154.78 GPU-hours per day across
+regions and cuts its cloud bill by $0.06 per day. Electricity and
+carbon together account for $0.38 of the $0.54 per day increase
+in placement savings. The larger ServeGen fleet serves virtually
+all GPU work at the edge from 20 ms onward, leaving little cloud
+cost for either policy to avoid. At the larger fleets, the 10-to-40 ms
+change is negative on three of six BurstGPT days and two of
+five ServeGen days. Omitting the most influential date for each
+trace reverses the sign of the mean, yielding −$0.35 per day on
+BurstGPT and changing ServeGen from −$1.50 to $0.09 per day.
+The network study’s p1_protocol.json specifies the 88
+date–fleet–budget cases. The run_placement_value_vali
+dation.py script runs them with --network-sweep, and
+report_network_budget_sensitivity.py computes
+the paired metrics from the policy-day ledger.
+C.2
+Placement Savings on ServeGen
+We fit one multiplier per model group on the first three ServeGen
+days and replay the next 11 at six GPUs per node without
+daily renormalization or smoothing. Dynamic placement uses the
+current processed-period rate. The static comparators fix one mix
+from either previous-day or full test-day demand. The paired daily
+TABLE 14: Mean paired daily savings in dollars and percent.
+Cloud cost, edge compute, and instance loads give hindsight
+static/dynamic values.
+Trace
+GPUs/site ms Saving ($, %)
+Cloud ($)
+Edge (%)
+Loads/day
+BurstGPT
+8
+10
+88.93/14.72 260.17/168.91
+92.24/95.06
+5.00/50.33
+8
+20
+83.72/15.01 209.09/124.17
+93.87/96.47
+3.17/47.83
+8
+30
+79.85/14.16 204.78/123.63
+94.02/96.47
+3.67/51.50
+8
+40
+82.21/14.62 204.72/121.54
+94.02/96.55
+2.67/48.83
+20
+10
+10.88/2.90
+29.03/23.89
+99.22/99.35 21.83/38.83
+20
+20
+11.02/2.88
+28.97/23.70
+99.22/99.36 15.17/31.00
+20
+30
+11.27/2.97
+28.97/23.66
+99.22/99.36 15.33/31.33
+20
+40
+11.42/3.01
+28.97/23.66
+99.22/99.36 15.33/32.50
+ServeGen
+6
+10
+48.77/20.69
+100.84/50.48
+97.25/98.65
+5.40/25.00
+6
+20
+23.11/11.86
+44.80/21.21
+98.81/99.45
+0.80/18.20
+6
+30
+19.60/9.87
+36.76/16.79
+99.05/99.57
+2.60/21.60
+6
+40
+22.63/11.21
+36.76/14.67
+99.05/99.62
+1.40/12.20
+9
+10
+3.78/2.63
+3.81/1.03
+99.90/99.97
+6.80/13.00
+9
+20
+2.17/1.65
+0.11/0.02 100.00/100.00
+1.60/6.00
+9
+30
+2.21/1.68
+0.11/0.05 100.00/100.00
+2.40/7.20
+9
+40
+2.28/1.73
+0.11/0.03 100.00/100.00
+2.20/7.00
+TABLE 15: Paired mean cost increases (%) and changes in
+request coverage (percentage points) when mechanisms are
+removed.
+Synthetic
+BurstGPT
+Removed
+Cost
+Served
+Cost
+Served
+Dynamic model instances +392.78 −39.41
++41.41
+−2.70
+Online re-placement†
++7.26
+−1.13 +348.93 −21.69
+Look-ahead (𝑊=1)
++8.89
++0.49
++9.93
+−0.50
+Battery
++11.43
++0.11
++16.13
+−0.07
+†Replaced by previous-day hourly planning.
+median savings are 24.53% over previous-day static and 19.22%
+over hindsight static. Dynamic placement is cheaper than hindsight
+static on 9 of 11 test days.
+C.3
+Safeguard Diagnostics
+Table 13 uses Synthetic seed 42, Azure May 14, 2024, WildChat
+November 6, 2024, and BurstGPT relative day 31. The exact-data
+and forecast variants in the table use 10% slack. The forecast
+replay observes the current period and constructs energy forecasts
+by perturbing realized future inputs. The a posteriori allowance
+can exceed daily operating cost. Timings cover the controller and
+its block-bound solves.
+C.4
+Placement, Look-Ahead, and Dispatch
+Table 15 reports paired mean cost and request-coverage changes
+when individual mechanisms are removed from the full controller.
+On Synthetic, fixing the instances for the day is the most expensive
+ablation because the active model rotates through the day. On
+BurstGPT, hourly plans based on yesterday are especially costly.
+They change compositions during the day but can reserve the
+wrong model for a burst. Removing storage raises energy-related
+costs on both traces, with little change in the share of requests
+served.
+Storage boundaries. The battery-free ablation sets the battery’s
+initial charge, capacity, and power limits to zero for both policies.
+Appendix E reports a separate nine-day control with daily state-
+of-charge restoration. The initial-reserve comparison excludes the
+cost of acquiring and replenishing the prescribed initial charge.
+C.5
+Controlled Demand-Composition Experiments
+In the fixed-start replay of Fig. 7, only the test-day demand is
+transformed, while the historical demand used for initialization
+
+
+--- Page 19 ---
+19
+TABLE 16: Median paired daily percentage savings over feasible
+hindsight static placement. Certified counts days with a
+solver-certified increase in optimal dollar savings under original
+shares.
+Trace
+GPUs/node Fixed shares Original shares Certified
+BurstGPT
+8
+5.48%
+26.42%
+11/12
+ServeGen
+6
+3.82%
+27.44%
+9/10
+remains unchanged. The dynamic MILP is warm-started with the
+feasible static solution.
+For each demand-share condition, let 𝐿𝑠,𝑈𝑠and 𝐿𝑑,𝑈𝑑
+denote certified lower and upper bounds on the optimal static
+and dynamic costs, respectively. Since the dynamic feasible set
+contains the static feasible set, the optimal dollar savings satisfy
+max{0, 𝐿𝑠−𝑈𝑑} ≤𝐶★
+𝑠−𝐶★
+𝑑≤𝑈𝑠−𝐿𝑑,
+(15)
+where 𝐶★
+𝑠and 𝐶★
+𝑑denote the corresponding optimal costs. A
+positive difference between the lower bound under original shares
+and the upper bound under fixed shares certifies an increase in
+optimal placement savings for that day. Table 16 reports the
+paired results. We independently verify the common starting
+state, demand-volume preservation, and physical feasibility of the
+schedules.
+A separate archived fleet sweep also transforms the historical
+demand used for initialization. Within each experimental config-
+uration, both hindsight schedules share the same starting state.
+The rolling-horizon controller observes the current-period mean
+demand and uses persistence forecasts for subsequent periods. Its
+median daily cost exceeds that of hindsight static in all nine Burst-
+GPT configurations, illustrating that potential placement savings
+need not translate into achievable savings under limited demand
+information.
+APPENDIX D
+CONTROLLER IMPLEMENTATION AND RUNTIME
+D.1
+Controller Implementation
+Forecasting protocol. Demand forecasts follow the previous-
+day profile scaling in Section 6.1, with a denominator floor of
+10−6 req/s to prevent division by zero. Electricity price, carbon
+intensity, and renewable generation forecasts follow a prescribed
+error model rather than a trained forecaster. Each future value is
+the realized value multiplied by 1+𝜎f
+√
+𝑡′ −𝑡𝑧, where 𝑧∼N (0, 1)
+is drawn per node and future period and redrawn at each decision
+epoch, and 𝜎f = 3%, 5%, and 25%, respectively. Forecasts are
+floored at zero (prices at a small positive value). Perturbations
+are centered on the realized series before truncation, and all
+policies on a day share the same draws. First-period decisions
+are implemented with the modeled loading losses.
+A practical deployment requires advance demand estimates or
+lagged observations. Section 7.5 evaluates placement using only
+demand reported before each decision, with an additional per-node
+GPU allocation floor.
+Block budgets and historical schedules. Algorithm 2 summarizes
+the block-budget and day-ahead computations. The inherited-start
+problem retains the actual battery state, model instance counts,
+and remaining holding times; its feasible incumbent defines the
+budget. The free-start relaxation supplies a certified lower bound
+for the performance certificate. For the two-timescale variant, each
+Algorithm 2 Block budgets and day-ahead schedules
+Require: Block forecasts, inherited state ξ𝐵, nonnegative slack 𝛿𝐵;
+optional planning trace Λplan
+1: for each block 𝐵, at its start do
+2:
+Solve the block problem from ξ𝐵; let
+ˆ𝑈𝐵be a feasible
+incumbent cost
+3:
+Solve the free-start relaxation; let ˆ𝐿𝐵be its certified lower
+bound
+4:
+𝛽𝐵←ˆ𝑈𝐵+ 𝛿𝐵; ˆ𝛼𝐵←ˆ𝑈𝐵−ˆ𝐿𝐵
+5: end for
+6: for each planning hour ℎdo
+⊲two-timescale variant
+7:
+𝑟sched
+ℎ
+←solution of the hourly planning problem on Λplan
+from the inherited planning state, with instance counts constant
+within ℎ
+8:
+Update the planning state
+9: end for
+hourly planning problem inherits the preceding hour’s end state.
+Setting 𝑐dev = 0 recovers the default objective.
+Implementation size. In the homogeneous H100 evaluation, four
+nodes, three models, and 𝑊= 6 give 72 nonfixed model instance-
+count variables and 144 binary indicators. The implementation
+also creates variables for zero-inventory GPU types and dependent
+GPU counts, resulting in a larger raw solver model.
+D.2
+Runtime Analysis
+Across the four original workloads, mean controller runtimes
+range from 30 to 57 s per simulated day, with a maximum observed
+daily runtime of 72 s. Measurements use an Intel Core i7-11700KF
+CPU on Windows, with three concurrent cases. Each of the 76
+replay days contributes its measured controller wall time divided
+by 96 periods, yielding mean amortized runtimes of 0.31–0.60 s
+per 15-minute period across workloads. Timing includes scenario
+initialization, forecasting, model construction, optimization, and
+state updates, but excludes initial shared scenario preparation,
+validation, and reporting. These measurements quantify amortized
+controller overhead rather than individual-window runtime or per-
+request inference latency.
+APPENDIX E
+OPERATIONAL ROBUSTNESS CHECKS
+Past-only replay. The replay uses the raw request timestamps of
+BurstGPT and WildChat and the released ServeGen rate curves,
+separately from the original processed cohort. One scale per model
+slot is fitted on three training days, and a full day separates training
+and testing. Test days are 43 BurstGPT, 10 WildChat, and 10
+ServeGen days. Three BurstGPT and three WildChat days were
+used in an earlier pilot that motivated the capacity floor; they
+are excluded, leaving 40, 7, and 10 reported days. Excluding the
+two smoke-test days changes the floor’s medians by at most 2.25
+percentage points in the past-only cases and 3.62 points including
+observed-period cases. Fleets are eight and 15 (BurstGPT), seven
+(WildChat), and six (ServeGen) GPUs per node.
+Demand and information. We draw minute arrivals from a
+Poisson distribution using a centered one-hour average of the
+BurstGPT and WildChat trace rates or the released ServeGen rates.
+Controllers observe the generated arrivals. At decision minute 𝑠𝑡,
+placement uses the mean arrival rate over [𝑠𝑡−𝑑−15, 𝑠𝑡−𝑑) and the
+previous-day profile, carrying forward bins not yet reported. For
+each trace and delay, training-day error selects among persistence,
+previous-day ratios clipped to [0.5, 2] or [0.25, 4], and the mean
+
+
+--- Page 20 ---
+20
+TABLE 17: Capacity floor with 15-minute reporting delay and
+Poisson arrivals. Entries are paired median daily savings over
+previous-day static (%).
+Trace
+GPUs/node
+Days
+No floor
+With floor
+BurstGPT
+8
+40
+−60.56
+20.09
+BurstGPT
+15
+40
+−68.92
+11.28
+WildChat
+7
+7
+−25.67
+17.08
+ServeGen
+6
+10
+−40.70
+17.50
+of persistence and the [0.5, 2] forecast. Persistence is selected in
+every Poisson cell. The oracle condition gives the realized current-
+period mean. Energy forecasts keep the simulated forecast-error
+scenario.
+Dispatch. Given the instances loaded in a period, including the
+loading loss, routing, cloud offload, and energy are re-solved on
+the realized period demand. Minute arrivals are then routed by a
+maximum flow under the mean-delay budget; overflow beyond a
+minute’s capacity is charged at the cloud price less the edge energy
+it would have used. No request queue is modeled.
+Policies. All policies share hold times, loading, fees, battery,
+and initial state. Previous-day static and hindsight static fix one
+composition for the day. Dynamic is the controller of Section 6.
+The capacity floor adds, for every window period and node, the
+constraint that allocated GPUs are at least the previous-day static
+plan’s; it never became infeasible. A hedged variant multiplies the
+demand forecast by the 80th percentile of the realized-to-forecast
+rate ratio on the training days, clipped to [1, 3]. The forecast-aware
+autoscaler works per connected component of the region–node
+graph 𝐷𝑚0
+𝑖, 𝑗≤¯𝐿, as in reactive autoscaling, with a 1 𝜇s tolerance. It
+targets the peak forecast over the hold time, grants GPUs by cloud
+cost avoided per GPU, adds an instance only when forecast avoided
+cost covers the load fee and lost serving, keeps idle instances while
+GPUs are free, and executes the nearest feasible target with ties
+broken on the forecast.
+Table 17 isolates the effect of the capacity floor at the common
+15-minute delay.
+Robustness. As a stress test, BurstGPT and WildChat demand is
+the trace’s own minute counts scaled by the training factor, so
+each logged request stands for hundreds of modeled requests and
+minute noise is far larger; ServeGen uses its released curve without
+Poisson sampling. Savings shrink on BurstGPT and WildChat:
+at 𝑑= 0 the floor saves 7.6% and 6.1% on BurstGPT at eight
+and 15 GPUs per node, 11.1% on WildChat, and 22.8% on
+ServeGen. At 𝑑= 15 with scaled counts and nominal loading,
+direct comparisons with forecast autoscaling give the floor a 4.53%
+saving on the summed WildChat bill and a 0.56% paired daily
+median saving. On BurstGPT at 15 GPUs per node the floor’s
+summed bill is 2.22% higher and its paired daily median saving is
+near zero. Unconstrained dynamic beats static on at most two of
+40 BurstGPT days at any past-only delay. Doubling engine startup
+time leaves the floor’s 𝑑= 15 saving on BurstGPT at 15 GPUs
+per node at 11.7% (11.3% nominal); the floor loads a mean of
+about ten instances per day, so this tests loading only weakly. On
+20 and 32 BurstGPT days and all WildChat and ServeGen days,
+replacing the floor by the full fleet changes savings by a median
+paired difference of at most 4.1 points. A $1 per GPU-hour charge
+in planning and accounting was tested on two to six days per trace
+at 𝑑= 15. Unconstrained control then beats previous-day static
+by a median 29–31% on BurstGPT and 26% on WildChat and
+is cheaper than the floor on both; on the two ServeGen days the
+floor is 1.9 points cheaper. The floor still beats static in all four
+trace–fleet cases.
+Checks. All 8,028 trajectories, and 1,252 autoscaler trajectories
+rerun after its tie-break was changed from realized to forecast
+demand (reported medians change by at most 0.22 points), pass
+cost reconstruction and physical checks. Sixteen sampled runs re-
+produce exactly. Raising arrivals after the reporting cutoff tenfold
+leaves every probed placement unchanged, and an independent
+minute-level linear program reproduces the overflow costs. Three
+design changes were made on two smoke-test days before the full
+run: aligning the forecast with the observation time, keeping idle
+autoscaler instances, and selecting the forecaster on training days.
+Matched retention study. We replay both adaptive policies with
+and without the prior-day allocation floor at reporting delays
+of zero and 15 minutes. The floor counts all allocated GPUs,
+including those being loaded. Joint planning imposes it throughout
+its window, and autoscaling imposes it in the first period of target
+repair. Both policies satisfy it in execution. The 12 BurstGPT
+and 10 ServeGen test days start independently from the loaded
+previous-day static mix. Each pair shares the forecast selected on
+the training days, the minute arrivals, the loading parameters, and
+the grid-only dispatcher. Nominal arrivals use Poisson sampling.
+The stress tests use scaled BurstGPT minute counts, unsampled
+ServeGen rates, or doubled engine startup time. The audit recon-
+structed costs and ready capacity for all 792 policy-day results. All
+replica loads finished within their starting period.
+Cost by model. Each hourly bill sums minute-level cloud and
+grid costs and charges the load fee when a load begins. We
+sum the paired hourly differences across the same test days for
+Table 18. Under nominal arrivals and a 15-minute lag, paired-
+day 95% bootstrap intervals for median savings over autoscaling
+include zero on all four fleets. On ServeGen at six GPUs per
+node, joint planning saves $142.42 in 7B cloud charges, incurs
+$109.92 more in 34B cloud charges, and pays $15.20 more in load
+fees. Increasing the lag from zero to 15 minutes reduces the 70B
+cloud savings by $80.52 on BurstGPT at eight GPUs per node and
+$50.03 on ServeGen at six GPUs per node.
+Delayed hardware sweep. The hardware sweep uses unsmoothed
+BurstGPT minute counts scaled by constants fitted on training
+days. The scale factors are shared across all test days. The report-
+ing lag is 15 minutes. All policies start from the previous-day static
+mix, computed from data available one hour before midnight and
+warmed before the replay. The adaptive policies share the training-
+selected forecast and the execution floor described above. We
+retain the grid-only tariffs, routing constraints, and serial weight
+transfer and startup used in the matched retention study. Twelve
+instance loads finish after the period in which they start. The
+dispatcher excludes each copy until it is ready. Across 180 policy-
+days, independent checks reconstruct costs and edge shares, check
+hold and fleet limits, and verify common starting allocations.
+Mutating demand after selected report cutoffs leaves the forecasts
+unchanged.
+Equal-occupancy replay. Both policies start from the same
+previous-day composition and constrain each node to exactly eight
+of the twelve installed GPUs throughout the planning and repair
+windows. They share a time-of-day forecast with a 15-minute
+reporting lag, the serial loader, and minute dispatch. The fourfold
+loading profile quadruples transfer bandwidth and quarters engine
+startup time. We flag a period when the total variation distance
+between the current forecast bin’s model shares of GPU work and
+those of any later bin in the 90-minute forecast window reaches
+
+
+--- Page 21 ---
+21
+TABLE 18: Common executed GPU floor and 15-minute delay. Hours compare joint planning with forecast autoscaling. Gross saving
+and extra cost sum the corresponding hourly differences. Net percentage uses the autoscaler’s total bill. Daily median uses paired daily
+percentages.
+Trace, GPUs/node
+Replay
+Days
+Lower/higher hours
+Gross saving ($)
+Extra cost ($)
+Net saving ($)
+Net (%)
+Daily median (%)
+BurstGPT, 8
+Nominal
+12
+134/60
+192.60
+130.65
+61.95
+2.09
+3.81
+BurstGPT, 8
+Trace counts
+12
+126/115
+241.36
+313.23
+−71.86
+−0.96
+0.00
+BurstGPT, 8
+Slower startup
+12
+131/64
+215.46
+147.51
+67.95
+2.25
+4.69
+BurstGPT, 15
+Nominal
+12
+136/37
+64.38
+169.41
+−105.03
+−3.29
+−1.38
+ServeGen, 6
+Nominal
+10
+150/60
+192.49
+174.66
+17.82
+1.08
+−0.45
+ServeGen, 6
+Released rates
+10
+146/59
+186.82
+177.08
+9.75
+0.60
+−2.06
+ServeGen, 6
+Slower startup
+10
+152/59
+185.75
+177.07
+8.68
+0.52
+−1.59
+ServeGen, 9
+Nominal
+10
+65/45
+8.17
+93.56
+−85.40
+−5.70
+−0.84
+TABLE 19: Three predetermined days per trace. Costs and offloaded compute fractions are across-day means. Savings are paired daily
+medians over static.
+Trace
+Storage regime
+Dynamic cost ($)
+Static cost ($)
+Dynamic offload (%)
+Static offload (%)
+Saving (%)
+BurstGPT
+Initial reserve
+207.84
+271.59
+1.92
+3.74
+30.87
+BurstGPT
+Daily restoration
+232.87
+289.82
+2.10
+3.74
+28.25
+BurstGPT
+No battery
+256.87
+302.31
+2.41
+3.74
+19.64
+WildChat
+Initial reserve
+88.62
+158.31
+0.60
+2.59
+4.24
+WildChat
+Daily restoration
+96.99
+166.74
+0.60
+2.59
+3.83
+WildChat
+No battery
+103.15
+172.86
+0.61
+2.59
+4.55
+ServeGen
+Initial reserve
+99.56
+270.56
+0.88
+5.26
+23.89
+ServeGen
+Daily restoration
+107.08
+278.02
+0.88
+5.26
+22.98
+ServeGen
+No battery
+114.59
+284.60
+0.91
+5.26
+22.51
+TABLE 20: BurstGPT fleet sweep with delayed reports. Edge
+work is mean daily edge-served compute, with days reaching
+95% in parentheses (12 tested). Savings are paired daily medians
+over previous-day static.
+Edge work (%)
+Cost saving (%)
+GPUs/node
+Static
+Joint Autoscale Joint
+Autoscale
+12 91.77 (2) 91.75 (4)
+92.33 (3)
+0.18
+4.22
+13 91.98 (3) 92.15 (4)
+93.17 (4)
+3.79
+9.32
+15 92.39 (4) 92.67 (4)
+93.95 (5)
+1.14
+9.56
+17 92.39 (4) 92.63 (4)
+94.12 (6)
+2.32
+10.74
+19 92.39 (4) 92.68 (4)
+94.24 (6)
+1.97
+11.65
+TABLE 21: Joint planning savings over forecast autoscaling at
+equal occupancy (% of autoscaler’s summed bill). Flags select
+forecast model-mix shifts.
+Discovery
+Reserved
+Speed Fee ($) Flagged Full days Flagged Full days
+1×
+0.10
+−1.05
+−0.97
+4.31
+2.78
+1×
+1.00
+−0.31
+−0.23
+6.92
+0.93
+4×
+1.00
+−0.24
+−1.81
+9.97
+2.54
+0.15. Bins with zero predicted work are omitted.
+A discovery sweep varied occupancy, load fee, and forecast
+rule. Table 21 uses the same seasonal forecast and flags 32 of
+576 periods in each six-day group. The standard-speed, $0.10
+comparison reuses the original reserved dates as a fee sensitivity.
+At fourfold speed and a $1 fee, joint planning cost $356.62 and
+forecast autoscaling cost $396.12 across the same 32 periods of
+the reserved group. In discovery, joint planning cost $0.82 more
+over the 32 periods identified by the same rule. At the standard
+speed and fee, most of the full-day saving in the reserved group
+came from lower cloud charges.
+Same-state case replay. We selected this BurstGPT discovery state
+retrospectively at 4× loading speed and a $1 fee. At 15:15 on
+day 35, joint planning moves ten GPUs away from 70B, whose
+realized workload required the equivalent of 29 GPUs against a
+forecast of 16. We score the recorded decisions and a branch
+holding the inherited mix for three periods, using the same realized
+minute arrivals, per-node GPU counts, and loading parameters.
+The recorded decisions cost $59.87 and retaining the inherited
+placement cost $29.09. Retention saves $20.77 in cloud charges
+and $10 in loading fees. Edge GPU-work coverage rises from
+73.1% to 85.6%, while request coverage falls from 59.1% to
+35.1%.
+Update-interval replay. We use ten released ServeGen test days in
+order and repeat them three times at their stored rates. Placement,
+hold timers, and pending loads carry across days and repeti-
+tions. Both policies start from the same previous-day allocation
+and share a per-node execution floor. The joint plan enforces it
+throughout its window, while autoscaling enforces it at the first
+period of target repair. Grid tariffs are held at their first-day levels
+throughout the replay. Each decision uses the mean rate over the 15
+minutes ending 15 minutes before the update and repeats it in the
+planner without a growth factor. We hold the planner’s look-ahead
+at 90 minutes for all update intervals. Once selected, a composition
+remains in place until the next update, including when the update
+interval exceeds the planning window. The load fee stays at $0.10
+per instance and minute dispatch continues throughout. Table 22
+reports the full replay totals. Edge compute is the fraction of all
+offered GPU work served at the edge. At nine GPUs per node and
+15-minute updates, joint planning saves $117.51 in grid charges
+and pays $61.40 more in loading fees. Its larger cloud bill comes
+mainly from 70B and 34B.
+With nine GPUs per node, the autoscaler’s two-hour policy
+carries its first-cycle mix into the last two cycles and lowers the
+full-replay bill (Fig. 9).
+Battery and loading controls. Before these runs, we selected
+the first, middle, and last day of each original BurstGPT and
+WildChat cohort and of the ServeGen test cohort. The nine days
+
+
+--- Page 22 ---
+22
+TABLE 22: ServeGen update-interval replay. Each cell gives
+joint placement / forecast autoscaling over 30 days.
+GPUs/node Minutes
+Cost ($)
+Cloud ($)
+Loads Edge compute (%)
+6
+15 5235.01 / 4753.33 2561.70 / 2121.48 839 / 199
+97.61 / 98.02
+6
+60 5906.22 / 4825.83 3275.21 / 2202.71 415 / 101
+96.95 / 97.95
+6
+120 6669.38 / 4955.18 4051.45 / 2335.02
+270 / 82
+96.22 / 97.82
+6
+240 7174.33 / 5380.56 4566.63 / 2765.18
+188 / 51
+95.74 / 97.42
+9
+15 5574.93 / 4598.42
+1756.58 / 723.95
+628 / 14
+98.36 / 99.33
+9
+60 6399.68 / 4653.00
+2619.95 / 782.21
+347 / 14
+97.56 / 99.27
+9
+120 7525.47 / 4111.86
+3746.81 / 280.43
+268 / 7
+96.51 / 99.74
+9
+240 8091.93 / 4155.50
+4321.37 / 324.42
+194 / 7
+95.97 / 99.70
+use their original preprocessing and an observed-current-period
+protocol separate from the past-only replay. Demand, fleet, model
+inventory initialization, forecasts, and physical constraints are
+matched within each comparison. Historical composition planning
+uses the same initial energy forecast as dynamic control. The no-
+battery control disables storage and starts at zero SoC; the other
+two regimes share the same initial SoC. Daily restoration imposes
+𝐵𝑇+1
+𝑗
+= 𝐵0
+𝑗and remaining-day charging/discharging reachability
+bounds in truncated windows, rather than restoring SoC at every
+window end. All daily targets are met within the fixed feasibility
+tolerance.
+The loading control doubles calibrated engine startup times
+or reduces shared load bandwidth from 1 to 0.5 GB/s, retaining
+the $0.10 load fee. The nominal 70B/34B/7B load times of
+313/142/113 s become 486/250/212 s and 453/176/127 s, respec-
+tively. Reduced bandwidth changes both lost serving capacity and
+the aggregate byte budget for simultaneous additions. All per-
+instance load-time parameters stay below the 900 s period; this
+does not establish completion times under concurrent loading.
+The trajectories add up to 14 instances at one node in one period
+and use up to 98.2% of its byte budget. Startup parameters reuse
+the testbed calibration, whereas shared bandwidth and simulta-
+neous transfer accounting are model assumptions; multi-period
+completion and contention within a loader queue are outside the
+model. Mean dynamic cost rises under both stresses on each
+trace, although individual-day outcomes and medians need not be
+monotone after reoptimization.
+TABLE 23: Median paired saving over static (%) under loading
+stress on the same predetermined three days per trace.
+Loading
+BurstGPT
+WildChat
+ServeGen
+Nominal
+30.87
+4.24
+23.89
+Startup ×2
+23.40
+4.47
+22.35
+Bandwidth ×0.5
+27.89
+5.04
+20.16
+The past-only, storage, and loading studies remain separate
+from the original 11,244 trajectories. Independent checks recon-
+struct costs, instance additions, service shares, and physical fea-
+sibility; observation-cutoff and future-input mutation checks also
+cover calibration, historical profiles, and initialization. All failure
+records and adverse outcomes are retained. The refined hardware
+comparison separately adds the 12-day WildChat static nine-GPU
+point and six service-matched anchor runs; those anchors do not
+reproduce every energy-cost trajectory exactly.

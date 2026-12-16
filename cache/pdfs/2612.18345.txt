@@ -1,0 +1,3599 @@
+--- Page 1 ---
+Constrained Online Feature Refreshing for Distributed Inference with Stale Inputs
+Min-Su Kim1∗, Seong-Ho Park1∗, Hyun-Suk Lee1,2†
+1Department of AI & Robotics, Sejong University, Seoul, Republic of Korea
+2AI Robotics Institute (AIRI), Sejong University, Seoul, Republic of Korea
+{minsukim, shneal}@sju.ac.kr, hyunsuk@sejong.ac.kr
+Abstract
+Refreshing every feature before each prediction is costly when
+features are distributed across sensors, edge devices, agents, or
+remote feature stores. We study which stale features an infer-
+ence node should refresh online under a communication bud-
+get when predicting from a cached vector. Freshness-based
+scheduling focuses on information age, while active feature
+acquisition typically treats features as one-shot missing vari-
+ables. Local sensitivity and stale-gap growth bounds define an
+ideal stale-risk reduction reward. Since this reward is generally
+unknown before scheduling, our Lagrangian primal-dual al-
+gorithm uses bounded plug-in estimates of the corresponding
+scores. A priced trajectory-conditioned average-budget bench-
+mark evaluates alternative actions on the scheduler-induced
+staleness trajectory. We bound the ideal reward gap by an
+online primal-dual optimization term plus a plug-in reward-
+error term uniform over feasible actions, without assuming
+any particular hand-crafted freshness or feature-importance
+surrogate is correct. In the linear random-walk case, the or-
+acle score reduces to an AoI-like prediction-aware freshness
+score. Synthetic experiments validate the separation and bud-
+get regulation. On the CHL water-quality dataset, the pro-
+posed scheduler achieves 33.1% lower normalized stale-input
+prediction discrepancy than LinUCB under the same commu-
+nication budget.
+Code — https://github.com/kmsuysh/FSR-PS
+Introduction
+Many deployed inference systems consume features gener-
+ated outside the model-serving node, as in distributed sens-
+ing, wearable monitoring, cooperative perception, and on-
+line feature stores. Feature-store systems separate offline
+training data from low-latency online serving and support
+training–serving consistency and point-in-time correctness
+(de la Rúa Martínez et al. 2024). Yet their online features
+may originate from geographically distributed sensors, edge
+devices, or remote stores that are costly or unreliable to query.
+The serving node must then predict from a cache and choose
+a limited subset of sources to refresh.
+Cached inference differs from both feature selection and
+active feature acquisition. The predictor and feature set are
+∗These authors contributed equally.
+†Corresponding author.
+fixed. Only the availability of current feature values changes
+over time. Before observing those values, the scheduler se-
+lects refresh requests subject to stochastic failures, heteroge-
+neous costs, and a long-term average communication con-
+straint. Active feature acquisition, by comparison, usually
+reveals missing or costly features for a single instance (Saar-
+Tsechansky, Melville, and Provost 2009; Shim, Hwang, and
+Yang 2018; Covert et al. 2023; Rahbar et al. 2023; Rahbar,
+Aronsson, and Haghir Chehreghani 2025). Repeated infer-
+ence makes each refresh decision part of an evolving cache-
+maintenance problem.
+Age of Information (AoI) measures how long ago a source
+was updated, and remote-estimation work relates update tim-
+ing to reconstruction error for time-varying processes (Kaul,
+Yates, and Gruteser 2012; Yates et al. 2021; Sun, Polyan-
+skiy, and Uysal 2020; Ornee and Sun 2023). These metrics
+do not by themselves capture how input staleness propagates
+through a fixed predictor. The effect of a stale feature de-
+pends on predictor sensitivity and source variation as well
+as age. Communication-efficient edge AI addresses model
+partitioning, early exits, co-inference, and feature compres-
+sion (Teerapittayanon, McDanel, and Kung 2016; Kang et al.
+2017; Li, Zhou, and Chen 2018; Eshratifar, Esmaili, and Pe-
+dram 2019; Shi et al. 2020; Yang et al. 2020), but focuses on
+model execution or representation transmission. It does not
+provide a scheduling objective for task-dependent refreshes
+whose current values are hidden before the decision and
+whose cost is constrained in the long-term average.
+The prediction-relevant value of a refresh is unavailable
+when the scheduling decision is made. We address this miss-
+ing information by distinguishing an ideal stale-risk objective
+from the score available to the scheduler. Local-sensitivity
+and stale-gap growth bounds define the ideal score gk,t
+and stale-risk reduction reward rt(q). The proposed La-
+grangian primal-dual algorithm acts on a bounded nonneg-
+ative pre-decision estimate ˆgk,t and regulates communica-
+tion through a virtual queue. We analyze the policy against
+a priced trajectory-conditioned average-budget benchmark
+on the scheduler-induced staleness trajectory. The analysis
+accommodates any admissible plug-in score and accounts
+explicitly for its uniform action-level reward error.
+Contributions.
+1. A constrained online formulation captures cached in-
+arXiv:2612.18345v1  [cs.LG]  11 Dec 2026
+
+
+--- Page 2 ---
+ference inputs, stochastic refresh success, heterogeneous
+costs, and a long-term average communication budget.
+2. Local sensitivity and stale-gap growth bounds yield the
+ideal stale-risk score gk,t and reward rt(q). For a La-
+grangian primal-dual scheduler using bounded nonnega-
+tive plug-in estimates ˆgk,t, the ideal reward-gap bound
+against a priced trajectory-conditioned average-budget
+benchmark separates into the primal-dual term B/V and
+the plug-in reward-error term 2∆T . The expected average
+budget violation vanishes for fixed V .
+3. Synthetic experiments examine the reward-gap decom-
+position and budget regulation. A real distributed sensing
+benchmark measures prediction performance and com-
+munication cost on sensor traces.
+Related Work
+Feature stores and ML platforms manage feature defini-
+tions, historical training data, and low-latency online serving,
+with emphasis on reuse, governance, training-serving con-
+sistency, and point-in-time correctness (de la Rúa Martínez
+et al. 2024). Active feature acquisition studies the trade-off
+between feature cost and prediction quality, often by se-
+quentially revealing missing features for an individual in-
+stance (Saar-Tsechansky, Melville, and Provost 2009; Lizotte,
+Madani, and Greiner 2003; Shim, Hwang, and Yang 2018;
+Covert et al. 2023; Rahbar et al. 2023; Rahbar, Aronsson,
+and Haghir Chehreghani 2025). Data-stream variants also
+consider feature drift (Beyer et al. 2020). Communication-
+efficient edge inference instead reduces the cost of distributed
+model execution or transmitting intermediate representations
+through model partitioning, split inference, offloading, and
+compression (Teerapittayanon, McDanel, and Kung 2016;
+Kang et al. 2017; Li, Zhou, and Chen 2018; Eshratifar, Es-
+maili, and Pedram 2019; Shi et al. 2020; Mwase et al. 2022;
+Yang et al. 2020).
+Age of Information (AoI) measures the freshness of sta-
+tus updates (Kaul, Yates, and Gruteser 2012; Yates et al.
+2021), while remote-estimation work connects sampling de-
+cisions to process reconstruction error (Ornee and Sun 2023;
+Sun, Polyanskiy, and Uysal 2020). In timely inference, AoI-
+based scheduling relates the age of observations to inference
+error. When age-dependent penalties are unknown, some
+approaches use inference-loss feedback to learn scheduling
+policies online. In our feature-level cache setting, age and ob-
+served variability indicate how much each feature may have
+changed since its last refresh, while feature-wise predictor
+sensitivity indicates how strongly that change may affect the
+prediction. Together, these quantities allow the scheduler to
+estimate each feature’s refresh value and prioritize updates
+without online inference-loss feedback. The linear random-
+walk setting recovers an AoI-like prediction-aware freshness
+score as a special case. The setting considered here combines
+time-indexed features already present in a cache, stochas-
+tic refresh success, and a long-term average communication
+budget.
+Application-specific scheduling methods often optimize
+a fixed time-aware feature-importance proxy. Long-term re-
+source constraints connect such scheduling problems to Lya-
+punov optimization (Neely 2010) and online optimization
+with long-term constraints (Mahdavi, Jin, and Yang 2012;
+Yi et al. 2021). In the present setting, a virtual queue sup-
+plies the communication price, and each primal step max-
+imizes estimated stale-risk reduction under that price. The
+ideal per-slot score, however, is unavailable before the re-
+fresh decision. This additional estimation layer distinguishes
+the problem from methods that optimize a fixed, directly
+available scheduling reward.
+Problem Formulation and Ideal Stale Risk
+This section formulates online refreshing with stale cached
+inputs and derives the ideal stale-risk reward used for
+scheduling. Proofs of both theorems are provided in Ap-
+pendix.
+System Model
+We consider a time-slotted system with K distributed feature
+sources. At time t, the fresh feature vector is
+xt = (x1,t, . . . , xK,t) ∈X ⊆RK.
+(1)
+The inference node stores a cached vector ˜xt. A fixed predic-
+tor f : X →Rdout, where dout ≥1, produces vector-valued
+predictions; scalar prediction is the special case dout = 1.
+Ideally, the reference prediction would be f(xt). However,
+after refresh decisions, the deployed prediction is f(˜x+
+t ),
+where ˜x+
+t denotes the post-refresh cache.
+The refresh scheduler selects qt ∈{0, 1}K, where qk,t =
+1 requests source k. The decision must lie in a possibly time-
+varying feasible set
+Qt = {q ∈{0, 1}K : c⊤
+t q ≤bt},
+(2)
+where ck,t ≥0 is the refresh cost and bt ≥0, so the zero-
+refresh action is always feasible. A requested feature suc-
+ceeds with conditional probability pk,t. Let ξk,t ∈{0, 1}
+denote the success indicator with E[ξk,t | Ft] = pk,t. We
+assume refresh success is conditionally independent of the
+unobserved stale gaps, equivalently the fresh feature values
+given the cache, conditional on Ft.
+The post-refresh cache is
+˜x+
+k,t = qk,tξk,txk,t + (1 −qk,tξk,t)˜xk,t.
+(3)
+The age of feature k evolves as
+Ak,t+1 =
+{︃1,
+qk,tξk,t = 1,
+Ak,t + 1,
+otherwise.
+(4)
+The pre-decision information Ft contains the cache, ages,
+costs, link reliabilities, history, and any policy-internal ran-
+dom seed used before selecting qt. It does not contain the
+fresh vector xt before the decision.
+Objective of Online Feature Refreshing
+The stale-input discrepancy is defined as
+ℓt(qt, ξt) = 1
+2⃦⃦
+f(˜x+
+t ) −f(xt)⃦⃦
+2
+2 .
+(5)
+
+
+--- Page 3 ---
+The original goal of online feature refreshing is to minimize
+the long-term degradation subject to a long-term average
+budget:
+minimize
+π
+lim sup
+T →∞
+1
+T
+T
+∑︂
+t=1
+E[ℓt(qt, ξt)]
+(6)
+subject to
+lim sup
+T →∞
+1
+T
+T
+∑︂
+t=1
+E[c⊤
+t qt] ≤η,
+(7)
+qt ∈Qt,
+qt is Ft-measurable.
+(8)
+In this stochastic-control objective, each policy π induces its
+own cache, age, and refresh-success trajectory. The expec-
+tations are taken over the corresponding exogenous feature
+process, refresh successes, and any policy randomization.
+Thus, the budget in this formulation is an expected long-
+term communication budget rather than a sample-path hard
+budget. Because xt is hidden before scheduling, the per-slot
+degradation cannot be evaluated when qt is selected. We
+therefore derive a pre-decision upper bound on this degrada-
+tion and use its estimated reduction as the online scheduling
+reward.
+Ideal Stale-Risk Scores
+Let dk,t = xk,t −˜xk,t be the pre-refresh stale gap. After the
+decision, the post-refresh stale gap is given by
+xk,t −˜x+
+k,t = (1 −qk,tξk,t)dk,t.
+(9)
+To bound prediction degradation from reusing cached in-
+puts, we relate each stale gap to its effect on the predictor
+output. Assumption 1 bounds the effect of feature-wise in-
+put differences on the output, and Assumption 2 bounds the
+history-conditioned mean-squared gap in terms of age and
+feature variability. Together, these bounds yield the ideal
+stale-risk scores used in the analysis. The scheduler can op-
+erate on plug-in estimates of these scores without computing
+either bound.
+Assumption 1 (Local prediction sensitivity). For each time
+t, there exist nonnegative Ft-measurable local sensitivity
+bounds Lk,t and an Ft-measurable set Nt ⊆X containing
+the conditional support of the fresh vector and every feasible
+post-refresh cache such that
+∥f(x) −f(x′)∥2
+2 ≤
+K
+∑︂
+k=1
+L2
+k,t(xk −x′
+k)2,
+∀x, x′ ∈Nt.
+(10)
+For differentiable models, this is a pre-decision weighted-
+Lipschitz certificate over the conditional stale-to-fresh region
+traversed by the cache. A global weighted-Lipschitz bound
+is a sufficient special case. If only bounds on the Jacobian-
+column norms ∥∂f(x)/∂xk∥2 are available, a coordinate-
+wise telescoping argument gives a possibly looser certificate.
+Neural-network Lipschitz estimation methods provide tools
+for constructing conservative sensitivity bounds (Scaman and
+Virmaux 2018).
+Assumption 2 (Stale-gap growth). There are nondecreas-
+ing functions ψk and nonnegative Ft-measurable variability
+terms ϑk,t such that
+E[d2
+k,t | Ft] ≤ψk(Ak,t)ϑk,t.
+(11)
+Assumption 2 requires only a conditional second-moment
+envelope. It permits nonlinear and nonstationary dynamics
+without a Markov or Gaussian model. The function ψk rep-
+resents growth with age, and ϑk,t accounts for the current
+pre-decision variability scale. Bounded-increment and sub-
+Gaussian processes, for example, admit such age-dependent
+envelopes.
+Theorem 1 (Stale-input degradation upper bound). Under
+the system model and Assumptions 1 and 2, for any Ft-
+measurable qt ∈Qt,
+E[ℓt(qt, ξt) | Ft] ≤1
+2
+K
+∑︂
+k=1
+(1 −qk,tpk,t)gk,t,
+(12)
+where
+gk,t = L2
+k,tψk(Ak,t)ϑk,t.
+(13)
+The theorem defines the ideal stale-risk score gk,t. Re-
+freshing feature k reduces the residual bound by pk,tgk,t in
+expectation. Therefore, define the ideal stale-risk reduction
+reward
+rt(q) =
+K
+∑︂
+k=1
+qkpk,tgk,t.
+(14)
+Maximizing this reward is equivalent to minimizing the
+residual upper bound in (12).
+The scalar-output linear random-walk model, correspond-
+ing to dout = 1, provides a special case that connects the
+general score to an AoI-like coefficient. If f(x) = w⊤x
+and xk,t+1 = xk,t + σkzk,t with independent zero-mean
+unit-variance innovations, then E[d2
+k,t | Ft] = σ2
+kAk,t. Con-
+ditional cross terms vanish, so
+E[(f(xt) −f(˜x+
+t ))2 | Ft] =
+K
+∑︂
+k=1
+(1 −qk,tpk,t)w2
+kσ2
+kAk,t.
+(15)
+Thus, the reward coefficient pk,tw2
+kσ2
+kAk,t is recovered in this
+diagnostic model, which provides an environment where the
+oracle stale-risk and reward scores are known.
+Plug-in Primal-Dual Refreshing
+The ideal score gk,t is a well-defined oracle conditional score,
+but it is generally unknown to the algorithm. Let ˆgk,t be any
+bounded nonnegative Ft-measurable estimate and define
+ˆrt(q) =
+K
+∑︂
+k=1
+qkpk,tˆgk,t.
+(16)
+One possible implementation mirrors the factors in the ideal
+score:
+ˆgk,t = ˆL2
+k,t ˆϑk,t ˆψk(Ak,t).
+(17)
+The sensitivity factor ˆLk,t may be obtained from a Jacobian-
+column norm, permutation importance, SHAP-style attribu-
+tion, or a learned sensitivity predictor (Lundberg and Lee
+
+
+--- Page 4 ---
+Algorithm 1: Plug-in Primal-Dual Feature Refreshing
+1: Initialize cache ˜x1, ages A1, queue Z1 = 0.
+2: for t = 1, 2, . . . , T do
+3:
+Observe
+the
+pre-decision
+state
+(˜xt, At, pt, ct, Zt, history).
+4:
+Estimate stale-risk scores ˆgk,t and reward ˆrt(q) =
+∑︁
+k qkpk,tˆgk,t.
+5:
+Select qt by (19).
+6:
+Attempt refreshes; observe ξk,t for selected features.
+7:
+Update cache and ages.
+8:
+Update Zt+1 = [Zt + c⊤
+t qt −η]+.
+9: end for
+2017). For scalar outputs, the Jacobian-column norm reduces
+to the magnitude of the corresponding partial derivative.
+The variability factor ˆϑk,t may use an EWMA of observed
+increments or a learned drift estimator, and ˆψk encodes age-
+dependent mismatch growth. The multiplicative construction
+is optional. The algorithm and analysis admit any bounded
+nonnegative Ft-measurable plug-in estimate, including an
+additive score.
+Following virtual-queue control for long-term average
+constraints (Neely 2010), the scheduler maintains Zt ≥0
+as part of its pre-decision state:
+Zt+1 =
+[︁
+Zt + c⊤
+t qt −η
+]︁+ .
+(18)
+At each slot, the algorithm solves
+qt ∈arg max
+q∈Qt
+{︁
+V ˆrt(q) −Ztc⊤
+t q
+}︁
+.
+(19)
+Here V > 0 controls the reward–budget trade-off, and Zt/V
+is the communication price in the Lagrangian primal-dual
+update. Under uniform costs and a cardinality constraint, the
+rule selects the largest positive adjusted scores. Heteroge-
+neous costs produce a knapsack problem.
+Theoretical Guarantees
+Assume η ≥0 and 0 ∈Qt for all t. Let Rmax and Cmax
+be finite bounds such that 0 ≤rt(q), ˆrt(q) ≤Rmax and
+0 ≤c⊤
+t q ≤Cmax for all q ∈Qt. Define
+B = 1
+2 max{η2, (Cmax −η)2}.
+(20)
+Under general feature dynamics and partial observation, each
+policy’s refresh decisions shape its future cache, feature ages,
+and observation history. Because stale-risk scores depend on
+the cache and age, comparing policies on their own trajecto-
+ries would require accounting for the resulting differences in
+future scores. To isolate per-slot decision quality, we evaluate
+alternative actions on the pre-decision trajectory generated
+by Algorithm 1. A trajectory-conditioned rule may select a
+different Ft-measurable action on this fixed sequence, but
+it does not alter the cache, age, or queue values used in
+subsequent evaluations. Expectations in this subsection are
+over the algorithm-induced trajectory and any comparator
+randomization.
+Let Atc
+η denote trajectory-conditioned benchmark action
+rules whose actions are Ft-measurable, lie in Qt almost
+surely, and satisfy the same expected average budget over the
+horizon,
+Atc
+η =
+⎧
+⎪
+⎨
+⎪
+⎩
+α :
+qα
+t ∈Qt, qα
+t is Ft-measurable for all t,
+1
+T
+T
+∑︂
+t=1
+E[c⊤
+t qα
+t ] ≤η
+⎫
+⎪
+⎬
+⎪
+⎭
+.
+(21)
+This definition does not require c⊤
+t qα
+t ≤η at each time. A
+benchmark may spend more than η in some slots and less in
+others, as long as its horizon-average expected cost satisfies
+the budget.
+For any α ∈Atc
+η , define its queue-weighted budget mis-
+match with respect to the algorithm’s virtual queue as
+ΓT (α) =
+1
+V T
+T
+∑︂
+t=1
+E
+[︁
+Zt(c⊤
+t qα
+t −η)
+]︁
+.
+(22)
+The quantity ΓT (α) measures how the comparator’s tempo-
+ral spending pattern aligns with the algorithm’s queue prices.
+Positive contributions arise when the comparator spends
+above η in slots with large Zt. The term changes the bench-
+mark value but imposes no additional feasibility condition.
+Define the best priced trajectory-conditioned reward as
+¯r⋆
+T,tc = sup
+α∈Atc
+η
+{︄
+1
+T
+T
+∑︂
+t=1
+E[rt(qα
+t )] −ΓT (α)
+}︄
+.
+(23)
+Finally, define the average uniform plug-in error
+∆T = 1
+T
+T
+∑︂
+t=1
+E
+[︃
+sup
+q∈Qt
+|rt(q) −ˆrt(q)|
+]︃
+.
+(24)
+Theorem 2 (Plug-in primal-dual guarantee against priced
+trajectory-conditioned benchmarks). Run Algorithm 1 with
+exact per-slot maximization. For any horizon T,
+1
+T
+T
+∑︂
+t=1
+E[rt(qt)] ≥¯r⋆
+T,tc −B
+V −2∆T ,
+(25)
+Moreover, the expected average budget violation satisfies
+[︄
+1
+T
+T
+∑︂
+t=1
+E[c⊤
+t qt] −η
+]︄
++
+≤E[ZT +1]
+T
+≤
+√︃
+2(B + V Rmax)
+T
+.
+(26)
+Equivalently, E[Z2
+T +1] ≤2T(B + V Rmax), so the expected
+average budget violation vanishes for fixed V .
+Theorem 2 applies to any admissible plug-in score. For
+the factorized estimator, ∆T can remain small when training
+data reflect deployment conditions, feature changes are pre-
+dictable from the observed history, and successful refreshes
+keep variability estimates current. Persistent overestimation
+or underestimation of the expected stale-risk reduction can
+make 2∆T the dominant term in the reward-gap bound. The
+expected average budget-violation bound does not depend
+explicitly on ∆T . Under the theorem’s assumptions, includ-
+ing bounded rewards and costs and the availability of the
+zero-refresh action, the expected average budget violation
+still vanishes as O(T −1/2) for fixed V .
+
+
+--- Page 5 ---
+End-to-End Prediction-Degradation Control
+For a trajectory-conditioned action rule α, define the residual
+stale-risk objective
+UT (α) = 1
+T
+T
+∑︂
+t=1
+E
+[︄K
+∑︂
+k=1
+(1 −qα
+k,tpk,t)gk,t
+]︄
+,
+(27)
+with the convention that UT (alg) uses the algorithm’s action
+qt. Let
+ST = 1
+T
+T
+∑︂
+t=1
+E
+[︄K
+∑︂
+k=1
+gk,t
+]︄
+.
+(28)
+For the trajectory-conditioned benchmark, let
+¯U ⋆
+T,tc =
+inf
+α∈Atc
+η
+{UT (α) + ΓT (α)} .
+(29)
+Since UT (α) = ST −1
+T
+∑︁T
+t=1 E[rt(qα
+t )] on the trajectory-
+conditioned pre-decision sequence, ¯U ⋆
+T,tc = ST −¯r⋆
+T,tc.
+Thus, reward optimality transfers directly to residual stale-
+risk optimality.
+Corollary 1 (Prediction-degradation upper-bound control).
+Under Theorems 1 and 2,
+1
+T
+T
+∑︂
+t=1
+E[ℓt(qt, ξt)] ≤1
+2
+(︃
+¯U ⋆
+T,tc + B
+V + 2∆T
+)︃
+,
+(30)
+where ¯U ⋆
+T,tc is the priced residual stale-risk objective of
+the best trajectory-conditioned average-budget benchmark
+evaluated on the algorithm-induced pre-decision trajectory.
+This corollary connects the analysis to the original degra-
+dation objective. The result controls degradation through the
+stale-risk upper bound. Since the benchmark evaluates alter-
+native actions on the scheduler’s trajectory, the bound does
+not quantify the gap in prediction degradation to the globally
+optimal dynamic policy operating on its own trajectory.
+Experiments
+We evaluate prediction discrepancy and average communica-
+tion cost on nonlinear synthetic data and real sensing traces.
+The supplement provides implementation details and addi-
+tional theory diagnostics.
+Baselines.
+In the experiments, Factorized Stale-Risk Plug-
+in Scheduler (FSR-PS) follows Algorithm 1 using a score
+that combines prediction sensitivity, online temporal vari-
+ability, and age-dependent staleness. Table 1 summarizes
+FSR-PS and its single-factor ablations. Whittle uses a
+Whittle-index AoI urgency score (Yates et al. 2021), while
+LinUCB learns a contextual source-wise update value on-
+line (Li et al. 2010). All controller-based policies share the
+feasible set, communication costs, Lagrangian budget con-
+troller, virtual-queue update, exact knapsack solver, and con-
+trol parameter V . Only the source-wise score varies.
+The score-free cardinality baselines are Random, which
+samples sources uniformly, and Round-Robin (RR), which
+follows a fixed cycle. The synthetic comparison also includes
+Max-Age and Max-Age/Cost, which rank sources by Ak,t
+and Ak,t/ck, respectively (Kaul, Yates, and Gruteser 2012).
+For policies without average-budget control, a greedy heuris-
+tic selects fixed-cardinality operating points with comparable
+empirical costs.
+Policy
+Sensitivity
+Variability
+Staleness
+FSR-PS
+✓
+✓
+✓
+Sens-PS
+✓
+–
+–
+Var-PS
+–
+✓
+–
+Age-PS
+–
+–
+✓
+Table 1: Risk score factors in FSR-PS and its ablations.
+Common Evaluation Protocol and Metrics.
+Within each
+experiment, policies share feature realizations, source costs,
+channel probabilities, and Bernoulli outcomes. Success-
+ful transmissions update the cache before evaluation. Each
+source’s success probability varies by slot with long-term
+mean ¯p = 0.5.
+The primary metric is normalized stale-input prediction
+discrepancy. For policy π, let xt be the fully fresh input and
+˜︁xπ,+
+t
+the cached input after the current-slot refresh outcomes.
+For the evaluation predictor feval, we report
+Dπ =
+∑︁T
+t=1⃦⃦feval(xt) −feval(˜︁xπ,+
+t
+)⃦⃦
+q
+2
+∑︁T
+t=1 ∥feval(xt)∥q
+2
+.
+(31)
+We report Dπ as a percentage, using (feval, q) = (f ⋆, 2)
+for synthetic data and (f, 1) for real data. Captured Error
+Reduction (CER) measures priority alignment by normaliz-
+ing the relevance captured by each policy’s top three sources
+by that of the reference top three, with experiment-specific
+definitions in the supplementary material.
+Synthetic Diagnostic with an Analytic Oracle
+In a controlled nonlinear environment, we compare FSR-PS
+with Oracle-PS at a representative operating point and eval-
+uate FSR-PS as prediction sensitivity, temporal variability,
+and channel heterogeneity vary separately.
+Synthetic Environment and Score Instantiation.
+The
+ground-truth predictor f ⋆: RK →RK applies the smooth
+nonlinear transformation ϕ(x) = [x + λ tanh(κx)]/(1 + λ)
+coordinate-wise, making local sensitivity state-dependent.
+It weights the transformed components by θk(a), obtained
+by softmax-normalizing a standardized sensitivity template,
+then couples the outputs through an orthogonal matrix U.
+Increasing a concentrates the unit-sum sensitivity weights.
+Each feature follows an independent stationary Gaussian
+AR(1) process with correlation ρ. We obtain the station-
+ary variances τ 2
+k(b) by applying an exponential tilt con-
+trolled by b to a fixed standardized variability template
+and normalizing across features. Increasing b spreads these
+variances while preserving their mean τ 2
+0 . The innovation
+variance τ 2
+k(b)(1 −ρ2) maintains the specified stationary
+variance for each feature. For each feature, equally likely
+channel states zk,t ∈{−1, +1} give success probability
+pk,t = 1/2 + (δ/2)zk,t. Increasing δ widens the probability
+gap at a fixed mean of 0.5, from a homogeneous channel
+at δ = 0 to probabilities of 0 and 1 at δ = 1. We use
+(a, b, δ) = (1.5, 1.5, 0.8) for the representative comparison
+and vary one parameter at a time with the other two set to
+
+
+--- Page 6 ---
+Figure 1: Normalized stale-input prediction discrepancy as sensitivity, variability, and channel heterogeneity vary.
+Policy
+Disc.(%) ↓
+Cost
+AoI std
+CER ↑
+Random
+54.46
+3.120
+0.609
+0.124
+RR
+45.08
+3.118
+0.277
+0.118
+Max-Age
+33.92
+3.118
+0.096
+0.218
+Max-Age/Cost
+34.54
+3.381
+3.403
+0.110
+Sens-PS
+26.81
+3.000 1252.108
+0.670
+Var-PS
+88.35
+2.999
+130.311
+0.296
+Age-PS
+22.68
+3.000
+1.901
+0.218
+Whittle
+21.26
+3.000
+1.123
+0.218
+LinUCB
+18.82
+3.000
+7.543
+0.798
+FSR-PS
+7.63
+3.000 1176.651
+0.991
+Oracle-PS
+7.25
+3.000 1273.868
+1.000
+Table 2: Main results in the synthetic diagnostic.
+zero. Randomly drawn source costs and other fixed source-
+specific quantities are shared across policies and sweeps.
+Oracle-PS computes the analytic stale-risk score using f ⋆
+and the feature-process parameters. FSR-PS plug-in score
+combines static sensitivity derived from a learned predictor,
+online variability estimates, and an age factor. In the main
+synthetic experiments, this age factor uses the ground-truth
+AR(1) coefficient ρofthefeatureprocess.Thesupplementary
+material provides the detailed settings and reports a compar-
+ison in which ρ is estimated separately for each feature from
+the training inputs.
+Main Results.
+Table 2 shows that FSR-PS approaches
+Oracle-PS in discrepancy and outperforms the other non-
+oracle policies at comparable average costs. Its near-oracle
+CER indicates that the plug-in score captures oracle prior-
+ities without the analytic score. LinUCB’s relatively high
+CER but higher discrepancy suggests that identifying high-
+value sources alone does not ensure effective slot-by-slot pri-
+oritization. Age-PS achieves the lowest discrepancy among
+the ablations, but its gap to FSR-PS suggests that sensitivity
+and variability complement staleness. Table 2 also shows no
+monotone relationship between AoI dispersion and predic-
+tion quality. Policies with relatively uniform freshness can
+still incur high discrepancy, while FSR-PS, Oracle-PS, and
+Sens-PS exhibit large dispersion despite markedly different
+discrepancies. What matters is refreshing sources with high
+current stale risk.
+Impact of Environmental Heterogeneity.
+Fig. 1(a)–
+(c) show the effects of prediction-sensitivity, temporal-
+variability, and channel heterogeneity, respectively. As a in-
+creases, Sens-PS and contextual LinUCB improve overall.
+As b increases, Var-PS and LinUCB benefit, whereas Age-
+PS deteriorates despite tracking staleness. As δ increases,
+controller-based policies exploit favorable channel states,
+while the cardinality-based policies respond less. Across
+all three variations, FSR-PS closely tracks Oracle-PS and
+consistently achieves lower discrepancy than LinUCB. Het-
+erogeneity benefits scheduling only when the decision rule
+identifies and exploits the component that varies.
+The three parameters create diversity through different
+mechanisms. The sensitivity parameter makes prediction im-
+pact uneven across features, the variability parameter makes
+equally aged features accumulate stale risk at different rates,
+and the channel parameter differentiates their current deliv-
+erability. Age-PS and Whittle cannot exploit the first two
+differences because age-based urgency encodes neither pre-
+diction impact nor feature dynamics. Consistent with this
+limitation, Age-PS worsens as b increases. Whittle can nev-
+ertheless benefit from channel heterogeneity because the
+current transmission-success probability enters the common
+controller directly. LinUCB learns a contextual source-wise
+update value and captures part of the resulting diversity
+gain. FSR-PS instead separates prediction sensitivity, on-
+line variability, and accumulated staleness before combining
+the stale-risk score with current channel reliability. Align-
+ing each score component with a distinct mechanism allows
+FSR-PS to exploit heterogeneity more consistently. The un-
+even performance of all three single-factor ablations con-
+firms that no single component is sufficient across the three
+environments.
+
+
+--- Page 7 ---
+Policy
+Disc.(%)↓MAE (×10−2)↓
+Cost
+CER↑Succ.↑
+Random
+14.54
+2.523
+1.186 0.082
+0.077
+RR
+13.51
+2.376
+1.186 0.088
+0.083
+Sens-PS
+23.35
+3.494
+1.182 0.161
+0.280
+Var-PS
+15.53
+2.759
+1.181 0.348
+0.373
+Age-PS
+10.68
+2.064
+1.182 0.093
+0.191
+Whittle
+11.24
+2.136
+1.182 0.097
+0.173
+LinUCB
+8.39
+1.985
+1.181 0.462
+0.749
+FSR-PS
+5.61
+1.843
+1.182 0.718
+0.914
+Table 3: Fixed-budget policy comparison on CHL.
+Real Distributed Sensing Benchmark
+Using real multivariate traces, a fixed learned predictor, and
+no analytic stale-risk oracle, we evaluate FSR-PS at a repre-
+sentative budget and across budget levels.
+Real Dataset and Score Instantiation.
+We treat the K =
+29 input features of the CHL water-quality dataset (Mozo
+et al. 2022) as separate sources, retaining their observed tem-
+poral variation and cross-feature dependence. A fixed, pre-
+trained soft sensor predicts contemporaneous chlorophyll.
+FSR-PS uses normalized absolute SHAP importance for sen-
+sitivity, an EWMA of squared measurement changes per
+elapsed slot for variability, and current AoI for staleness. We
+model packet delivery using simulated success probabilities
+and Bernoulli reception outcomes, with source-dependent
+transmission costs. With these randomly drawn costs held
+fixed, the default budget η = 1.18 approximately matches
+the empirical average cost of Random and RR when each
+selects two sources per slot.
+Because the ideal score gk,t is unavailable, Oracle-PS
+is not reported. In addition to stale-input discrepancy and
+cost, we report the mean absolute error (MAE) of the post-
+refresh soft-sensor prediction. On CHL, the positive marginal
+discrepancy reduction from counterfactually refreshing one
+source defines its retrospective oracle relevance. CER com-
+pares the relevance captured by the proxy-score top three with
+that of the oracle top three. Successful Recovery (Succ.) nor-
+malizes the success-probability-weighted relevance of sched-
+uled sources by that of a cost-matched oracle using the same
+weighting. Both metrics are computed offline after each roll-
+out and never enter the scheduling decisions. The supplemen-
+tary material provides further details on the CHL benchmark
+and reports experimental results on two additional datasets.
+Main Results.
+Table 3compares policies at nearlyidentical
+empirical costs, so performance differences reflect refresh
+prioritization. FSR-PS achieves the lowest discrepancy and
+MAE. Its leading CER indicates closer alignment with oracle
+marginal reductions, and its leading Succ. shows that this
+advantage persists under budget-constrained scheduling with
+heterogeneous channel reliability.
+LinUCB ranks second on all four metrics, suggesting that
+contextual learning captures time-varying refresh opportu-
+nities. Among the ablations, Age-PS has the lowest discrep-
+ancy and MAE, while Var-PS has the highest CER and Succ.
+Age tracks staleness but misses which source matters most,
+variability detects change but omits sensitivity and age, and
+Figure 2: Normalized stale-input prediction discrepancy on
+CHL across matched average budgets.
+static sensitivity cannot reveal drift. Combining these signals
+improves both recovery and prediction.
+Performance under different average budgets.
+We
+match four budget levels using m ∈{1, 2, 3, 4} for Random
+and RR and η ∈{0.60, 1.18, 1.77, 2.37} for controller-based
+policies. Fig. 2 shows that FSR-PS achieves the lowest dis-
+crepancy at every matched budget. Its margin is largest at the
+tightest budget, where a misranking displaces a high-value
+source. LinUCB is closest at lower budgets. At the high-
+est budget, broader coverage compensates for incomplete
+scores, helping Var-PS become the closest competitor. Sens-
+PS changes little, consistent with static importance ignoring
+current drift and accumulated staleness. We simulates sepa-
+rate feature requests without bundling, delays, or congestion.
+We leave validation in deployed sensing systems to future
+work.
+Discussion and Conclusion
+Feature refreshing is closed-loop because each action
+changes the cache-age state governing future stale risk. The
+priced trajectory-conditioned benchmark evaluates counter-
+factual actions on the fixed scheduler-induced trajectory
+while allowing uneven spending under the average bud-
+get. The proposed plug-in primal-dual scheduler defines
+ideal stale-risk reduction from local sensitivity and stale-
+gap growth but acts on bounded application-specific es-
+timates. The guarantee separates primal-dual optimization
+error from plug-in reward error while ensuring vanishing
+expected average-budget violation and upper-bounding pre-
+diction degradation. Synthetic results show near-oracle pri-
+oritization as different forms of heterogeneity vary. On real
+traces, FSR-PS has the lowest discrepancy across matched
+budgets and the lowest MAE at the representative budget.
+CER and Succ. support the intended selection mechanism.
+Acknowledgments
+This work was supported in part by the National Re-
+search Foundation of Korea(NRF) grant funded by the Ko-
+rea government(MSIT) (RS-2026-25482257), in part by the
+IITP(Institute of Information & Coummunications Tech-
+nology Planning & Evaluation)-ITRC(Information Technol-
+ogy Research Center) grant funded by the Korea govern-
+
+
+--- Page 8 ---
+ment(Ministry of Science and ICT)(IITP-2026-RS-2021-
+II211816), and in part by the Technology Innovation Pro-
+gram (RS-2022-00154678, Development of Intelligent Sen-
+sor Platform Technology for Connected Sensor) funded By
+the Ministry of Trade, Industry & Energy(MOTIE, Korea).
+We thank all reviewers for their valuable comments and sug-
+gestions. The authors declare no financial conflicts of interest
+related to this work.
+References
+Beyer, C.; Büttner, M.; Unnikrishnan, V.; Schleicher, M.;
+Ntoutsi, E.; and Spiliopoulou, M. 2020. Active feature acqui-
+sition on data streams under feature drift. Annals of Telecom-
+munications, 75: 597–611.
+Covert, I. C.; Qiu, W.; Lu, M.; Kim, N. Y.; White, N. J.; and
+Lee, S.-I. 2023. Learning to Maximize Mutual Information
+for Dynamic Feature Selection. In Proceedings of the 40th
+International Conference on Machine Learning, volume 202,
+6424–6447. PMLR.
+de la Rúa Martínez, J.; Buso, F.; Kouzoupis, A.; Ormenisan,
+A. A.; Niazi, S.; Bzhalava, D.; Mak, K.; Jouffrey, V.; Ron-
+ström, M.; Cunningham, R.; Zangis, R.; Mukhedkar, D.;
+Khazanchi, A.; Vlassov, V.; and Dowling, J. 2024.
+The
+Hopsworks Feature Store for Machine Learning. In Compan-
+ion of the 2024 International Conference on Management of
+Data, 135–147.
+Eshratifar, A. E.; Esmaili, A.; and Pedram, M. 2019. Bot-
+tleNet: A Deep Learning Architecture for Intelligent Mo-
+bile Cloud Computing Services.
+In Proceedings of the
+IEEE/ACM International Symposium on Low Power Elec-
+tronics and Design.
+Kang, Y.; Hauswald, J.; Gao, C.; Rovinski, A.; Mudge, T. N.;
+Mars, J.; and Tang, L. 2017. Neurosurgeon: Collaborative
+Intelligence Between the Cloud and Mobile Edge. In Pro-
+ceedings of the Twenty-Second International Conference on
+Architectural Support for Programming Languages and Op-
+erating Systems, 615–629.
+Kaul, S.; Yates, R.; and Gruteser, M. 2012. Real-time status:
+How often should one update? Proceedings IEEE INFO-
+COM, 2731–2735.
+Li, E.; Zhou, Z.; and Chen, X. 2018. Edge Intelligence: On-
+Demand Deep Learning Model Co-Inference with Device-
+Edge Synergy. In Proceedings of the 2018 Workshop on
+Mobile Edge Communications, 31–36.
+Li, L.; Chu, W.; Langford, J.; and Schapire, R. E. 2010. A
+Contextual-Bandit Approach to Personalized News Article
+Recommendation. In Proceedings of the 19th International
+Conference on World Wide Web, 661–670. ACM.
+Lizotte, D. J.; Madani, O.; and Greiner, R. 2003. Budgeted
+Learning of Naive-Bayes Classifiers. In Proceedings of the
+Nineteenth Conference on Uncertainty in Artificial Intelli-
+gence, 378–385.
+Lundberg, S. M.; and Lee, S.-I. 2017. A Unified Approach
+to Interpreting Model Predictions. In Advances in Neural
+Information Processing Systems, volume 30.
+Mahdavi, M.; Jin, R.; and Yang, T. 2012. Trading Regret
+for Efficiency: Online Convex Optimization with Long Term
+Constraints.
+Journal of Machine Learning Research, 13:
+2503–2528.
+Mozo, A.; Morón-López, J.; Vakaruk, S.; Pompa-Pernía,
+Á. G.; González-Prieto, Á.; Aguilar, J. A. P.; Gómez-
+Canaval, S.; and Ortiz, J. M. 2022. Chlorophyll soft-sensor
+based on machine learning models for algal bloom predic-
+tions. Scientific Reports, 12(1): 13529.
+Mwase, C.; Jin, Y.; Westerlund, T.; Tenhunen, H.; and Zou,
+Z. 2022. Communication-efficient distributed AI strategies
+for the IoT edge. Future Generation Computer Systems, 131:
+292–308.
+Neely, M. J. 2010. Stochastic Network Optimization with Ap-
+plication to Communication and Queueing Systems. Synthe-
+sis Lectures on Communication Networks. Morgan & Clay-
+pool Publishers.
+Ornee, T. Z.; and Sun, Y. 2023. Age of Information and
+Remote Estimation. In Age of Information, 259–282. Cam-
+bridge University Press.
+Rahbar, A.; Aronsson, L.; and Haghir Chehreghani, M. 2025.
+A Survey on Active Feature Acquisition Strategies. arXiv
+preprint arXiv:2502.11067.
+Rahbar, A.; Ye, Z.; Chen, Y.; and Haghir Chehreghani, M.
+2023. Efficient Online Decision Tree Learning with Active
+Feature Acquisition. In Proceedings of the Thirty-Second In-
+ternational Joint Conference on Artificial Intelligence, 4163–
+4171.
+Saar-Tsechansky, M.; Melville, P.; and Provost, F. 2009. Ac-
+tive Feature-Value Acquisition. Management Science, 55(4):
+664–684.
+Scaman, K.; and Virmaux, A. 2018. Lipschitz Regularity of
+Deep Neural Networks: Analysis and Efficient Estimation.
+In Advances in Neural Information Processing Systems, vol-
+ume 31, 3835–3844.
+Shi, Y.; Yang, K.; Jiang, T.; Zhang, J.; and Letaief, K. B.
+2020. Communication-Efficient Edge AI: Algorithms and
+Systems. IEEE Communications Surveys & Tutorials, 22(4):
+2167–2191.
+Shim, H.; Hwang, S. J.; and Yang, E. 2018. Joint Active
+Feature Acquisition and Classification with Variable-Size
+Set Encoding. In Advances in Neural Information Processing
+Systems, volume 31, 1368–1378.
+Sun, Y.; Polyanskiy, Y.; and Uysal, E. 2020. Sampling of the
+Wiener Process for Remote Estimation over a Channel with
+Random Delay. IEEE Transactions on Information Theory,
+66(2): 1118–1135.
+Teerapittayanon, S.; McDanel, B.; and Kung, H. T. 2016.
+BranchyNet: Fast Inference via Early Exiting from Deep
+Neural Networks. In Proceedings of the 23rd International
+Conference on Pattern Recognition, 2464–2469.
+Yang,
+K.;
+Zhou,
+Y.;
+Yang,
+Z.;
+and
+Shi,
+Y.
+2020.
+Communication-Efficient Edge AI Inference over Wireless
+Networks. ZTE Communications, 18(2): 31–39.
+Yates, R. D.; Sun, Y.; Brown, D. R.; Kaul, S. K.; Modiano, E.;
+and Ulukus, S. 2021. Age of Information: An Introduction
+and Survey. IEEE Journal on Selected Areas in Communi-
+cations, 39(5): 1183–1210.
+
+
+--- Page 9 ---
+Yi, X.; Li, X.; Yang, T.; Xie, L.; Chai, T.; and Johansson,
+K. H. 2021. Regret and Cumulative Constraint Violation
+Analysis for Distributed Online Constrained Convex Opti-
+mization. In Proceedings of the 38th International Confer-
+ence on Machine Learning, 11998–12008. PMLR.
+Proofs
+Proof of Theorem 1
+By local prediction sensitivity,
+(︁
+f(˜x+
+t ) −f(xt)
+)︁2 ≤
+K
+∑︂
+k=1
+L2
+k,t(1 −qk,tξk,t)d2
+k,t.
+(32)
+Taking conditional expectations and using the conditional
+independence of refresh success and stale gaps given Ft
+yields
+E[(1−qk,tξk,t)d2
+k,t | Ft] = (1−qk,tpk,t)E[d2
+k,t | Ft]. (33)
+Assumption 2 gives the result.
+Proof of Theorem 2
+The queue update gives the standard
+drift inequality
+1
+2(Z2
+t+1 −Z2
+t ) ≤B + Zt(c⊤
+t qt −η).
+(34)
+Because qt maximizes V ˆrt(q) −Ztc⊤
+t q, for any benchmark
+action qα
+t ,
+Zt(c⊤
+t qt −η)−V ˆrt(qt) ≤Zt(c⊤
+t qα
+t −η)−V ˆrt(qα
+t ). (35)
+Taking expectations, summing over t, and telescoping yields
+1
+T
+T
+∑︂
+t=1
+E[ˆrt(qt)] ≥1
+T
+T
+∑︂
+t=1
+E[ˆrt(qα
+t )] −B
+V −ΓT (α)
++ E[Z2
+T +1] −Z2
+1
+2V T
+.
+(36)
+Since Z1 = 0 and the terminal term is nonnegative, we
+may drop it. The definition of ∆T implies that replacing ˆrt
+by rt for both the algorithm reward and comparator reward
+changes the bound by at most 2∆T . Taking the supremum of
+the priced reward over α ∈Atc
+η yields
+1
+T
+T
+∑︂
+t=1
+E[rt(qt)] ≥¯r⋆
+T,tc −B
+V −2∆T .
+(37)
+For the constraint, the queue recursion implies
+Zt+1 ≥Zt + c⊤
+t qt −η.
+(38)
+Summing over t and using Z1 = 0 gives
+ZT +1 ≥
+T
+∑︂
+t=1
+(c⊤
+t qt −η).
+(39)
+Taking expectations,
+1
+T
+T
+∑︂
+t=1
+E[c⊤
+t qt] −η ≤E[ZT +1]
+T
+.
+(40)
+Applying the positive part gives the first inequality in
+[︄
+1
+T
+T
+∑︂
+t=1
+E[c⊤
+t qt] −η
+]︄
++
+≤E[ZT +1]
+T
+≤
+√︃
+2(B + V Rmax)
+T
+.
+(41)
+For the second inequality, compare the primal step with
+the zero-refresh action. Since 0 ∈Qt and ˆrt(0) = 0,
+Ztc⊤
+t qt −V ˆrt(qt) ≤0.
+(42)
+Therefore,
+1
+2(Z2
+t+1 −Z2
+t ) ≤B + Zt(c⊤
+t qt −η)
+= B +
+(︁
+Ztc⊤
+t qt −V ˆrt(qt)
+)︁
++ V ˆrt(qt) −ηZt
+≤B + V Rmax,
+(43)
+where we used η ≥0 and Zt ≥0. Taking expectations
+and summing over t gives E[Z2
+T +1] ≤2T(B + V Rmax)
+for Z1 = 0. Jensen’s inequality then gives E[ZT +1]/T ≤
+√︁
+2(B + V Rmax)/T, which completes (26).
+Common Evaluation and Scheduling Protocol
+This section defines the score processing, DPP-controlled
+policy execution, and evaluation procedure commonly ap-
+plied to the nonlinear synthetic diagnostic and the real
+distributed sensing benchmark. The two benchmarks dif-
+fer in the predictor, feature process, and information avail-
+able for computing source-wise raw scores. However, DPP-
+controlled policies transform nonnegative source-wise raw
+priorities into a common normalized controller input and
+determine refresh actions under the same pre-decision in-
+formation structure. Accordingly, this section defines only
+these common processing and evaluation protocols, while the
+predictor, data-generating process, and benchmark-specific
+raw-score instantiations are described separately in the cor-
+responding experimental sections.
+Common Score Processing and DPP Interface
+FSR-PS and its single-component ablations use prediction
+sensitivity, online temporal variability, and pre-decision AoI-
+based staleness as source-wise score components. We de-
+scribe how these components are computed in the nonlinear
+synthetic and real-data benchmarks.
+Prediction-sensitivity component.
+For each experiment,
+let Sk denote the nonnegative static prediction-sensitivity
+quantity computed for source k. The Jacobian-column-
+energy definition used in the nonlinear synthetic diagnos-
+tic and the SHAP-based definition used in the real dis-
+tributed sensing benchmark are specified in their respective
+experiment-specific implementation settings. The source-
+wise sensitivity factor is sum-normalized as
+ˆ︁sk =
+Sk
+∑︁K
+j=1 Sj + ϵ
+.
+(44)
+Here, ϵ is a numerical safeguard and a small constant intro-
+duced to prevent division by zero when all raw priority scores
+
+
+--- Page 10 ---
+are zero. Accordingly, ˆ︁sk represents the prediction sensitiv-
+ity of each source as its relative magnitude with respect to
+the total source sensitivity.
+Staleness component.
+The current staleness of source k is
+represented by its pre-decision AoI Ak,t, and the normalized
+AoI factor is defined as
+ˆ︁ak,t = min{Ak,t, Amax}
+Amax
+(45)
+Here, Amax denotes the AoI normalization scale specified
+for each experiment. The specific normalization function and
+scaling parameters may vary across experiments according
+to the AoI range and the intended score-processing scheme.
+Online temporal-variability component.
+Let the cached
+measurement of source k immediately before slot t be the
+value received at its most recent successful refresh time τ −
+k,t.
+That is, ˜︁xk,t = xk,τ −
+k,t, and the pre-decision AoI is given
+by Ak,t = t −τ −
+k,t according to the AoI update rule in the
+main text. The temporal variability is updated only when a
+new measurement is observed through a successful refresh.
+Upon a successful refresh of source k at slot t, the variability
+observation is computed as follows:
+νk,t =
+⎧
+⎪
+⎪
+⎨
+⎪
+⎪
+⎩
+(xk,t −˜︁xk,t)2
+max{2(1 −ρAk,t), 10−12},
+synthetic,
+(xk,t −˜︁xk,t)2
+max{Ak,t, 1},
+real data.
+(46)
+The synthetic benchmark normalizes the squared change by
+the AR(1) age factor, with ρ denoting the AR(1) coefficient.
+The real-data benchmark normalizes it by the number of
+elapsed slots. Accordingly, substituting ˜︁xk,t = xk,τ −
+k,t and
+Ak,t = t−τ −
+k,t shows that it is identical to the edge-observed
+variability observation.
+The online variability estimate is updated as
+vk,t+1 =
+{︄
+(1 −βv)vk,t + βvνk,t,
+qk,tξk,t = 1,
+vk,t,
+qk,tξk,t = 0
+(47)
+That is, the variability estimate of a source whose refresh
+is unsuccessful is left unchanged, whereas a successfully
+received measurement updates the EWMA estimate and is
+reflected in the priority-score computation from the next slot
+onward. The initial cached input is set to the fresh observa-
+tion, and vk,0 is initialized according to the corresponding
+implementation setting.
+The normalized temporal-variability factor is defined as
+ˆ︁vk,t = min{max{vk,t, 0}, Vmax}
+Vmax
+(48)
+The specific values of the EWMA coefficient βv and the
+normalization scale Vmax are provided in the implementation
+setting of each experiment.
+Scaling of policy scores for the common DPP inter-
+face.
+The DPP-controlled policies described below con-
+struct source-wise raw priority scores in different ways. Let
+uπ
+k,t ≥0 denote the raw priority score assigned by policy π
+to source k at slot t. To prevent differences in policy-specific
+raw-score magnitudes from affecting the relative balance be-
+tween the reward term and the virtual-queue price in the com-
+mon DPP controller, we apply per-slot sum normalization to
+the policies in the reported policy-comparison experiments:
+φπ
+k,t =
+uπ
+k,t
+∑︁K
+j=1 uπ
+j,t + ϵ
+.
+(49)
+Because all source scores within the same slot are divided by
+the same positive quantity, this normalization preserves the
+source-wise ranking and relative priority within each policy.
+Moreover, by placing the normalized priority scores on an
+approximately common scale, it ensures that differences in
+scheduling actions across policies arise from their source-
+wise relative priorities rather than arbitrary differences in
+raw-score magnitudes. Although the reported policy com-
+parisons use per-slot sum normalization, the same controller
+interface can also accommodate fixed reference scaling, in
+which each raw score is divided by a precomputed reference
+value that is held constant throughout the rollout. For the
+FSR-PS theorem-validation experiment, the fixed reference
+scale is constructed once before the rollout from representa-
+tive values of its three score components. This fixed-scaling
+scheme is used in the synthetic diagnostics that validate The-
+orem 1, Theorem 2, and Corollary 1. It preserves a common
+score scale across slots and, where needed, allows the eval-
+uated quantities to be converted back to the corresponding
+raw units.
+The resulting scaled scores, together with the current
+transmission-success probabilities, are provided to the com-
+mon DPP controller. The action of policy π is determined
+as
+qπ
+t ∈arg max
+q∈Qt
+{︄
+V
+K
+∑︂
+k=1
+qkpk,tφπ
+k,t −Ztc⊤
+t q
+}︄
+(50)
+Random, RR, Max-Age, and Max-Age/cost are cardinality-
+based policies that do not use source-wise raw priority scores
+as reward inputs to the common DPP controller; therefore,
+the above score-scaling procedure is not applied to them.
+Scheduling Policies and Baselines
+In this experiment, we compare the proposed Factorized
+Stale-Risk Plug-in Scheduler (FSR-PS) with cardinality-
+based policies, single-factor ablation policies, a Whittle-
+index-based AoI policy, and an online contextual-bandit pol-
+icy. These policies are designed to differ in both the in-
+formation used to assess the value of refreshing each fea-
+ture and the manner in which that information is converted
+into a source-wise score. Except for the cardinality-based
+policies described below, all DPP-controlled policies use
+the same feasible action set, communication costs, virtual-
+queue-based primal–dual budget controller, and per-slot op-
+timization procedure as FSR-PS. Accordingly, the primary
+distinction among the DPP-controlled policies lies in the
+source-wise raw priority score supplied to the controller at
+each slot and in the estimation or learning procedure used to
+construct that score.
+
+
+--- Page 11 ---
+Cardinality-based scheduling baselines.
+The cardinality-
+based baselines select exactly m sources for refresh attempts
+in each slot. These policies do not directly account for the
+long-term average communication-cost constraint and differ
+only in the priority rule used to select sources. Accordingly,
+under each experimental condition, the same value of m is
+applied to all cardinality-based baselines, and the long-term
+average communication cost actually incurred by each policy
+is reported together with its performance.
+Random uniformly selects m distinct sources at random
+from the entire source set in each slot, independently of the
+selections made in previous slots.
+RoundRobin (RR) selects m sources according to a fixed
+cyclic ordering of the source indices. For example, when
+K = 10 and m = 3, the selected sets repeat in the or-
+der {1, 2, 3}, {4, 5, 6}, {7, 8, 9}, and {10, 1, 2}. Thus, like
+Random, RR selects m sources in each slot, but instead of
+selecting them randomly, it ensures that all sources receive
+refresh attempts sequentially.
+Although these cardinality-based policies select the same
+number of sources, the communication costs of their selected
+sources can differ, and hence their realized long-term aver-
+age costs may also differ across policies. They should there-
+fore be interpreted separately from DPP-controlled policies,
+which are explicitly designed to satisfy the average-budget
+constraint.
+DPP-controlled scheduling policies.
+The DPP-controlled
+policies use the same virtual-queue-based budget controller
+and per-slot optimization procedure as FSR-PS, differing
+only in the raw priority score used to construct the refresh
+value of each source. Sens-PS, Var-PS, and Age-PS are ab-
+lation policies that respectively use only one of the three
+FSR-PS components: prediction sensitivity, temporal vari-
+ability, and age-dependent staleness.
+Sens-PS uses only the normalized prediction-sensitivity
+factor ˆ︁sk as its source-wise raw priority score. It therefore
+reflects the relative influence of each source on the predictor
+output, but does not account for online temporal variability
+or current staleness.
+Var-PS uses only the normalized online temporal-
+variability factor ˆ︁vk,t as its source-wise raw priority score. It
+therefore assigns higher priority to sources for which large
+measurement changes have been observed at recent success-
+ful refreshes, but does not use prediction sensitivity or current
+AoI as separate priority factors.
+Age-PS uses only the normalized pre-decision AoI ˆ︁ak,t as
+its source-wise raw priority score. It therefore assigns higher
+priority to sources that have not been successfully refreshed
+for a long time, but does not account for source-wise differ-
+ences in prediction sensitivity or temporal variability.
+Whittle is a DPP-controlled baseline that uses Whittle-
+index-based AoI urgency as its source-wise raw priority
+score. First, the clipped age is defined as
+Hk,t = min{Ak,t, Amax}
+(51)
+The Whittle raw priority is then computed as
+gWhittle
+k,t
+= Hk,t (¯pHk,t + 2 −¯p)
+(52)
+where ¯p denotes the reference channel-success probabil-
+ity used in the Whittle-index calculation. Under the com-
+mon evaluation setting of this paper, the long-term average
+transmission-success probability of each source is ¯p = 0.5;
+hence,
+gWhittle
+k,t
+= Hk,t (0.5Hk,t + 1.5)
+(53)
+Accordingly, the Whittle priority increases quadratically with
+AoI and assigns higher urgency to sources that have not been
+successfully refreshed for a long time. The Whittle score it-
+self does not use predictor-derived sensitivity or online tem-
+poral variability.
+LinUCB is a contextual-bandit baseline that online learns
+source-wise refresh values from the pre-decision context. For
+the nonlinear analytic-oracle diagnostic, it uses a context con-
+sisting of normalized sensitivity, age-dependent staleness,
+online variability, and their interactions:
+zNL
+k,t = [1, ˆ︁sk, ˆ︁ak,t, ˆ︁vk,t, ˆ︁skˆ︁vk,t, ˆ︁vk,tˆ︁ak,t, ˆ︁skˆ︁vk,tˆ︁ak,t]⊤.
+(54)
+For the real distributed sensing benchmark, the context in-
+cludes the source identity and the current cache state:
+zreal
+k,t =
+[︁
+1, e⊤
+k , ˆ︁sk, ˆ︁ak,t, ˆ︁vk,t, ˜︁xk,t
+]︁⊤.
+(55)
+Here, the first scalar 1 is an intercept, and ek denotes the
+one-hot identity vector of source k. Finally, ˜︁xk,t is the most
+recently successfully received cached measurement of source
+k available to the scheduler immediately before the decision
+at slot t, represented on the same normalized scale as the pre-
+dictor input. The optimistic update value produced by Lin-
+UCB is clipped at 0 and used as a nonnegative raw priority
+score. After each successful reception, LinUCB updates its
+ridge regression model using the source’s pre-decision con-
+text and the change in predictor output obtained by replacing
+only that source’s cached value with its received value. Failed
+or unselected requests provide no update, and the learning
+reward uses neither unreceived feature values nor prediction
+targets. In the nonlinear synthetic diagnostic, the reward is
+the squared Euclidean norm of the change in the learned pre-
+dictor’s output. In CHL, the reward is d/(0.01+d), where d is
+the absolute change in the soft-sensor output. The exploration
+coefficient was selected separately for each environment. We
+used 3.0 in the synthetic diagnostic and selected 0.5 from
+{0.25, 0.5, 1.0} for CHL. The ridge coefficient was fixed at
+1 in both environments.
+FSR-PS is the proposed policy that constructs source-wise
+raw stale-risk scores by combining predictor-derived predic-
+tion sensitivity, an online temporal-variability estimate, and
+current staleness. FSR-PS constructs refresh priorities us-
+ing the learned predictor and pre-decision information. In
+the main synthetic experiments, it also uses the ground-truth
+AR(1) coefficient ρ. The specific methods for estimating and
+combining prediction sensitivity, temporal variability, and
+staleness are defined separately in the implementation set-
+ting of each experiment.
+Common Retrospective Priority-Alignment Metrics
+Captured Error Reduction (CER).
+CER evaluates how
+well the source-wise raw priority ranking formed by policy
+
+
+--- Page 12 ---
+π at the pre-decision state of slot t identifies prediction-
+relevant refresh opportunities. Here, σπ
+t (1), . . . , σπ
+t (K) de-
+note the source ordering in descending order of the nonnega-
+tive raw priority scores formed by policy π immediately be-
+fore they are passed to the common controller. Accordingly,
+CER evaluates score-level priority quality rather than the
+final scheduling action, which additionally reflects channel
+reliability, communication cost, virtual-queue price, and the
+feasible action set. For the ranking-based priority-alignment
+metrics in this section, we use the common cutoff κalign = 3.
+For each policy π, slot t, and source k, we define the
+experiment-specific reference relevance as follows:
+rπ
+k,t =
+{︄
+gRef
+k,t ,
+for the nonlinear synthetic experiment,
+hπ
+k,t,
+for the real distributed sensing benchmark.
+(56)
+For CER in the nonlinear synthetic experiment, we generate
+a common trajectory by requesting two sources per slot in
+round-robin order and updating the cache after successful
+receptions. At each slot, all policies rank the sources using
+the same pre-decision cache values and feature ages. We
+compute the analytic reference stale-risk scores gRef
+k,t on that
+same state. Discrepancy, communication cost, and AoI dis-
+persion are computed on each policy’s own rollout. For the
+real distributed sensing benchmark, hπ
+k,t denotes the positive
+retrospective marginal gap reduction.
+The top-κalign set of the policy ranking and the corre-
+sponding reference-optimal set are respectively defined as
+Pπ
+t = {σπ
+t (j)}κalign
+j=1
+,
+Oπ
+t = Topκalign (rπ
+t )
+(57)
+CER is a gain-weighted capture ratio that normalizes the
+reference relevance captured by the policy top set by that
+captured by the ideal top set:
+CERπ
+t =
+∑︁
+k∈Pπ
+t rπ
+k,t
+∑︁
+k∈Oπ
+t rπ
+k,t + ϵ.
+(58)
+The reported value is computed as the slot-wise average over
+the evaluation horizon T:
+CERπ = 1
+T
+T
+∑︂
+t=1
+CERπ
+t .
+(59)
+A CER value closer to 1 indicates that the policy’s raw prior-
+ity ranking effectively captures sources with high reference
+relevance at the corresponding pre-decision state.
+Random and RR do not generate intrinsic source-wise pri-
+ority scores. Therefore, for the ranking-based diagnostics of
+these cardinality-based policies, we use the realized refresh-
+request indicator qπ
+k,t as a binary diagnostic priority value.
+That is, requested sources are ranked ahead of non-requested
+sources, and ties within the same binary value are resolved us-
+ing a deterministic tie-breaking rule fixed commonly across
+all policies. In contrast, for score-based policies, σπ,t is con-
+structed from the raw priority scores passed by the policy to
+the common controller.
+Stale-Input Prediction Discrepancy
+For policy π, let xt denote the fully fresh input at slot t, and
+let ˜︁xπ,+
+t
+denote the post-refresh cached input that reflects the
+current-slot refresh outcome. Letting feval denote the evalua-
+tion predictor for each experiment, the reporting discrepancy
+at slot t is
+δπ
+t =⃦⃦
+feval(xt) −feval
+(︁˜︁xπ,+
+t
+)︁⃦⃦ρdisc
+2
+(60)
+In the synthetic experiment, (feval, ρdisc) = (f ⋆, 2), whereas
+in the real-data experiment, (feval, ρdisc) = (f, 1). Accord-
+ingly, the nonlinear synthetic environment uses the squared
+L2 discrepancy between vector-valued outputs, whereas the
+scalar-output real-data experiment reduces to
+δπ
+t =⃓⃓f(xt) −f
+(︁˜︁xπ,+
+t
+)︁⃓⃓
+(61)
+The normalized stale-input prediction discrepancy re-
+ported over the evaluation horizon T is defined as
+Dπ =
+T
+∑︂
+t=1⃦⃦
+feval(xt) −feval
+(︁˜︁xπ,+
+t
+)︁⃦⃦ρdisc
+2
+T
+∑︂
+t=1
+∥feval(xt)∥ρdisc
+2
+(62)
+This quantity normalizes the cumulative prediction discrep-
+ancy induced by cached inputs by the cumulative magnitude
+of the fully fresh prediction outputs. In tables and figures,
+we report 100Dπ as the percentage (%) of the normalized
+stale-input prediction discrepancy.
+Additional Synthetic Diagnostics
+This section presents three additional synthetic experiments
+that complement the theoretical analysis. The Controlled
+Stale-Risk Perturbation Validation examines whether con-
+trolled score errors produce the reward-gap behavior pre-
+dicted by Theorem 2 and how they affect refresh decisions.
+The Linear Random-Walk Stale-Risk Validation verifies that,
+in the linear special case of Theorem 1, the analytic resid-
+ual stale risk equals the conditional mean of the realized
+stale-input discrepancy. The Nonlinear Plug-in Guarantee
+and Budget-Control Validation examines whether the empir-
+ical counterparts of the bounds in Theorem 2 and Corollary 1
+remain satisfied in a nonlinear closed-loop environment and
+evaluates the performance–queue trade-off and budget adap-
+tation of FSR-PS. We first describe the simulation and evalu-
+ation settings used in the relevant synthetic experiments. The
+environment, score construction, and evaluation specific to
+each experiment are then presented in the corresponding sub-
+sections.
+Synthetic Experimental Setup
+This subsection describes the simulation and evaluation
+components used in one or more of the synthetic experi-
+ments. We first specify the common rollout protocol and
+the use of shared exogenous realizations across policies. We
+then introduce the additional reference policies used only in
+the synthetic evaluations. Finally, we define the trajectory-
+conditioned reward diagnostics and action-level agreement
+metrics used in the controlled perturbation experiments. The
+predictor, feature dynamics, channel model, and stale-risk
+score specific to each environment are defined separately in
+the corresponding experimental subsection.
+
+
+--- Page 13 ---
+Synthetic simulation protocol.
+The synthetic experiments
+in this section follow the same basic simulation and evalu-
+ation protocol. Each source k is assigned a time-invariant
+heterogeneous communication cost according to
+ck ∼Unif(0.3, 1.6),
+(63)
+and the sampled cost remains fixed throughout the entire
+horizon of the corresponding environment. Unless explic-
+itly varied in a separate parameter-sensitivity experiment,
+the prescribed average budget and the primal–dual control
+parameter are set to
+η = 3,
+V = 100,
+(64)
+respectively.
+The transmission-success probability is configured differ-
+ently depending on the objective of each experiment. In the
+Controlled Stale-Risk Perturbation Validation, it is fixed for
+all sources and slots as
+pk,t = 0.5
+(65)
+to isolate the effect of score perturbations. The linear
+random-walk and nonlinear experiments use the time-
+varying transmission-success probabilities defined in their
+respective environments.
+Under the same experimental setting, the source costs,
+feature-process realizations, channel-reliability traces, and
+Bernoulli transmission-success randomness are shared
+across all policies being compared. Therefore, performance
+differences among the policies arise not from differences in
+the exogenous environment, but from their refresh decisions
+and the resulting cache, AoI, virtual-queue, and priority-
+score trajectories. To reduce dependence on a particular ran-
+dom realization, each setting is repeated over 10 distinct
+rollout seeds, and all synthetic results are reported as the
+mean of the seed-level metrics.
+Synthetic benchmark policies.
+In addition to the policies
+defined in the common evaluation protocol, the synthetic
+experiments include Max-Age, Max-Age/cost, and Oracle-
+PS as additional comparison policies.
+Max-Age is an AoI-based cardinality policy that priori-
+tizes sources that have remained stale for the longest time. At
+slot t, it sorts the current AoIs Ak,t in descending order and
+selects the m sources with the largest AoIs as refresh-attempt
+targets.
+Max-Age/cost extends Max-Age by accounting for het-
+erogeneous communication costs. It assigns source k the
+priority Ak,t/ck and selects the m sources with the largest
+priorities, thereby favoring sources with large AoIs and rel-
+atively low communication costs. Although Max-Age and
+Max-Age/cost select the same number of sources per slot,
+their realized average communication costs may differ be-
+cause they can select sources with different costs.
+Oracle-PS computes analytic stale-risk scores using the
+ground-truth predictor and source dynamics available in the
+synthetic environments. It is not intended for practical im-
+plementation, but serves as an analytic reference for evalu-
+ating how closely FSR-PS and the other non-oracle policies
+approximate the ideal source-priority structure. Its analytic
+score is defined separately for each applicable synthetic en-
+vironment.
+Trajectory-conditioned evaluation for controlled pertur-
+bations.
+In the Controlled Stale-Risk Perturbation Valida-
+tion and the controlled perturbation experiment in the non-
+linear environment, the ideal score gk,t and the perturbed
+plug-in score ˆ︁gk,t defined for each environment are evalu-
+ated using the same trajectory-conditioned procedure. The
+specific construction of each score and the corresponding
+perturbation mechanism are defined separately in the respec-
+tive experiments.
+The evaluation is performed along the pre-decision trajec-
+tory actually induced by the plug-in policy. Specifically, the
+cache, AoI, channel state, communication cost, and virtual-
+queue state generated by the policy are held fixed, and the fea-
+siblecounterfactualrefreshactionsateachslotarethenevalu-
+ated. Accordingly, no separate cache, AoI, or queue trajectory
+is generated to compute the priced trajectory-conditioned
+benchmark.
+Along the policy-induced trajectory, the empirical uniform
+plug-in reward error is computed as
+ˆ︁∆T = 1
+T
+T
+∑︂
+t=1
+sup
+q∈Qt⃓⃓⃓⃓⃓
+K
+∑︂
+k=1
+qkpk,t (gk,t −ˆ︁gk,t)⃓⃓⃓⃓⃓
+(66)
+This quantity is not the score difference associated with the
+specific action actually executed. Rather, it is the time average
+of the maximum reward error that can arise over the entire
+feasible action set at each slot.
+For an arbitrary trajectory-conditioned action rule α, the
+empirical queue-price term is defined as
+ˆ︁ΓT (α) =
+1
+V T
+T
+∑︂
+t=1
+Zt
+(︁
+c⊤qα
+t −η
+)︁
+(67)
+Here, qα
+t denotes the counterfactual refresh action selected
+by action rule α at the policy-induced pre-decision state.
+The
+empirical
+gap
+between
+the
+priced
+trajectory-
+conditioned benchmark and the plug-in policy’s average ideal
+stale-risk reduction reward is defined as
+ˆ︁dT = ˆ︁r⋆
+T,tc −ˆ︁rideal
+T,alg
+(68)
+Action-level agreement under controlled perturbation.
+To examine whether plug-in score perturbations affect not
+only thereward-level gapbut also theactual refreshdecisions,
+we compare the action sets selected by the plug-in primal–
+dual policy and the priced trajectory-conditioned benchmark.
+For the same synthetic state, channel realization, and price,
+let Salg
+t
+and Stc
+t denote the refresh-request sets selected by the
+two policies at slot t, respectively. The agreement between
+the two action sets is measured using the Jaccard similarity
+and the exact action-match indicator as follows:
+Jt =⃓⃓⃓
+Salg
+t
+∩Stc
+t⃓⃓⃓⃓⃓⃓
+Salg
+t
+∪Stc
+t⃓⃓⃓
+,
+Mt = 1
+{︂
+Salg
+t
+= Stc
+t
+}︂
+(69)
+When both refresh-request sets are empty, we define Jt = 1.
+Here, Jt represents the proportion of features commonly
+selected by the two policies, and Mt takes the value of 1 only
+when the two refresh-request sets are exactly identical. Both
+metrics are reported as slot-wise averages over the entire
+evaluation period.
+
+
+--- Page 14 ---
+10−3
+10−2
+10−1
+0.5
+Noise scale σ
+10
+−4
+10
+−3
+10
+−2̂
+ΔT
+Empirical plug-in error
+Figure 3: Empirical plug-in error under controlled score per-
+turbations.
+Controlled Stale-Risk Perturbation Validation
+In this diagnostic, the source-specific sensitivity and vari-
+ability coefficients are independently generated according to
+sk ∼N(0, 0.152),
+vk ∼Unif(0.01, 0.09),
+(70)
+and the ideal stale-risk score is constructed using the current
+AoI as
+gk,t = s2
+kvkAk,t.
+(71)
+For each source and slot, zk,t ∼N(0, 1) is independently
+generated, and the perturbation scale is varied over
+σ ∈{0, 10−3, 2×10−3, 5×10−3, 10−2, 2×10−2,
+3×10−2, 5×10−2, 10−1, 2×10−1, 5×10−1}
+(72)
+For each σ, the perturbed plug-in score is constructed as
+ˆ︁g(σ)
+k,t = clip (gk,t + σzk,t, 0, Gmax) .
+(73)
+Using this construction, we evaluate the empirical uniform
+plug-in reward error and the priced trajectory-conditioned
+reward gap (68) as functions of the perturbation scale, and
+verify whether the reward-gap bound in Theorem 2 is satis-
+fied over finite-horizon trajectories.
+Controlled score perturbation and reward-gap valida-
+tion.
+Fig. 3 shows how the empirical uniform plug-in re-
+ward error ˆ︁∆T varies with the perturbation scale σ. We set
+Gmax = 100 on the fixed reference scale, and all unperturbed
+scores at σ = 0 fell below this threshold, yielding ˆ︁∆T = 0.
+As σ increased, ˆ︁∆T also increased. This demonstrates that
+the injected source-wise score perturbations propagate into
+reward differences over the feasible action set at each slot.
+Here, ˆ︁∆T is not the average score difference observed for
+the executed actions, but a uniform reward-error quantity
+computed over the feasible refresh actions at each slot along
+the policy-induced pre-decision trajectory. Therefore, it di-
+rectly corresponds to the plug-in error term appearing in the
+reward-gap bound of Theorem 2.
+Fig. 4 shows ˆ︁dT and its corresponding empirical upper
+bound under different levels of score perturbation. As the
+perturbation scale increases, ˆ︁dT also increases overall, but
+remains below Bdrift/V + 2ˆ︁∆T in all experimental settings.
+0
+10−3
+10−2
+10−1
+0.5
+Noise scale σ
+10
+−5
+10
+−3
+10
+−1
+10
+1̂
+dT
+Priced trajectory-conditioned gap
+B/V+2̂ΔT
+Figure 4: Empirical priced trajectory-conditioned reward gap
+and its corresponding theoretical upper bound.
+Here, Bdrift = srefB, where B is defined in Eq. (20) of
+the main text and sref is the fixed reference scale used to
+convert the bound to raw reward units. In the synthetic di-
+agnostic figures, the legend uses B/V as shorthand for the
+raw-scale term Bdrift/V . The term Bdrift/V arises from
+primal–dual budget control, while 2ˆ︁∆T accounts for the re-
+ward error due to score perturbation. This result is consistent,
+over finite-horizon closed-loop trajectories, with the decom-
+position structure in Theorem 2, in which the plug-in score
+error enters the reward-gap bound as a separate reward-error
+term.
+Action-level agreement.
+Table 4 reports the average Jac-
+card similarity and exact action-match rate between the plug-
+in policy and the priced benchmark. When σ = 0, the two
+policies use identical scores, resulting in very high values
+for both action-agreement metrics. As the perturbation scale
+increases, however, both metrics gradually decrease. The fact
+that the exact action-match rate decreases more rapidly than
+the Jaccard similarity indicates that, even when the entire
+selected feature sets no longer coincide, the two policies may
+continue to share some of the most important features.
+These action-level results show that Theorem 2 does not
+guarantee exact action agreement between the two policies;
+rather, it controls the resulting reward gap. When candidate
+actions have similar objective values, even a small score per-
+turbation can change the selected action, but the associated
+reward-level error is quantified by ˆ︁∆T . Overall, controlled
+score perturbations increase the uniform plug-in reward error
+and reduce action agreement, while the resulting empirical
+reward gap remains within the upper bound of Theorem 2.
+Linear Random-Walk Stale-Risk Validation
+The preceding subsection used controlled plug-in perturba-
+tions to examine how score-estimation error is converted into
+a plug-in reward-error term and ultimately incorporated into
+the reward-gap bound. In this subsection, we consider the
+linear random-walk special case presented in Theorem 1:
+f(x) = w⊤x,
+xk,t+1 = xk,t + σkzk,t,
+(74)
+
+
+--- Page 15 ---
+Metric
+σ = 0
+10−3
+2×10−3 5×10−3
+10−2
+2×10−2 3×10−2 5×10−2
+10−1
+2×10−1 5×10−1
+Average Jaccard similarity
+0.9942 0.9937
+0.9918
+0.9834
+0.9685
+0.9402
+0.9139
+0.8704
+0.7850
+0.6687
+0.4634
+Average exact action-match rate 0.9817 0.9810
+0.9754
+0.9509
+0.9088
+0.8329
+0.7655
+0.6625
+0.4973
+0.3272
+0.1444
+Table 4: Action-level agreement between the plug-in policy and the priced trajectory-conditioned benchmark under controlled
+score perturbations.
+where zk,t is a zero-mean, unit-variance innovation that is
+independent across sources and slots. Using the same pa-
+rameter distributions as in (70), with wk replacing sk, we
+sample the linear weights and innovation variances and keep
+them fixed throughout the rollout. For each source, the time-
+varying success probabilities are generated in complemen-
+tary pairs pk,t and 1 −pk,t and shuffled over time, yielding
+an exact temporal mean of 0.5. In this environment, we ver-
+ify whether the analytic residual stale risk exactly matches
+the conditional expectation of the actual stale-input predic-
+tion discrepancy. The purpose of this diagnostic is not to
+reevaluate the robustness of the plug-in score, but to con-
+firm that, in the special case consisting of a linear predic-
+tor and coordinate-wise independent random-walk dynam-
+ics, the stale-risk quantity serves as the exact conditional
+residual-risk quantity rather than merely as a surrogate or an
+upper bound.
+Exact conditional residual stale risk.
+Specifically, let ek,t
+denote the stale residual of feature k immediately before
+the decision at slot t. In this setting, ek,t is given by the
+accumulation of the random-walk increments since the last
+successful refresh. Therefore, conditioned on the decision-
+time information Ft, the residuals of different coordinates
+have zero conditional cross moments, and the following holds
+for each coordinate:
+E
+[︁
+e2
+k,t | Ft
+]︁
+= vkAk,t,
+(75)
+where vk is the variance of the random-walk increments for
+feature k, and Ak,t denotes the Age of Information (AoI)
+immediately before the decision at slot t.
+Let qk,t ∈{0, 1} denote the scheduling action at slot t, and
+let ξk,t ∈{0, 1} denote the channel success indicator. If the
+refresh is successful, the post-decision residual of the cor-
+responding feature becomes zero. Hence, the post-decision
+residual can be expressed as follows:
+e+
+k,t = (1 −qk,tξk,t) ek,t.
+(76)
+Additionally, the conditional channel-success probability is
+given by E[ξk,t | Ft, qt] = pk,t.
+The per-slot squared stale-input prediction discrepancy of
+the linear predictor is defined as follows:
+ℓt = 1
+2
+(︄K
+∑︂
+k=1
+wke+
+k,t
+)︄2
+.
+(77)
+By coordinate independence and the zero-mean property, the
+cross terms between coordinates vanish under conditional ex-
+pectation. Moreover, the probability that feature k is either
+not refreshed or its refresh attempt fails is 1−qk,tpk,t. There-
+fore, the following conditional-expectation equality holds for
+the per-slot squared stale-input prediction discrepancy:
+E [ℓt | Ft, qt] = 1
+2
+K
+∑︂
+k=1
+(1 −qk,tpk,t) w2
+kvkAk,t.
+(78)
+Importantly, this equality remains valid even when the
+scheduling action is selected by a closed-loop policy that de-
+pends only on the history Ft available up to the current time.
+That is, even for an adaptive policy such as FSR-PS, which
+selects actions based on the current AoI, channel reliability,
+and virtual queue, equation (78) continues to hold as long as
+the policy does not use future random-walk innovations or
+channel outcomes.
+Empirical validation.
+Table 5 compares the empirical
+squared stale-input prediction discrepancy induced by FSR-
+PS with the analytic raw residual stale risk under each pre-
+scribed average budget η. To assess the identity in (78), the
+two rows report the rollout averages of the observed squared
+discrepancy and the analytic residual stale risk, respectively.
+Thus, the two metrics correspond to the realized squared dis-
+crepancy and its conditional expectation, respectively, and
+the difference between them reflects sampling variability
+arising from the finite-horizon rollout rather than structural
+bias in the analytic risk model.
+In Table 5, the two metrics agree very closely across all
+budget levels and decrease together as η increases. Based on
+the reported values, their maximum absolute difference is
+7.2 × 10−3, attained at η = 1, and the difference remains at
+most 1.0 × 10−3 for η ≥3.
+This common decreasing trend arises because, as the aver-
+age budget increases, the scheduler can refresh features with
+larger expected reductions in stale residuals more frequently.
+Consequently, the feature-level AoI and residual variance de-
+crease, and the analytic risk accurately tracks the resulting
+reduction in the realized stale-input prediction discrepancy.
+In particular, this result shows not only that the two metrics
+exhibit similar trends with respect to the budget, but also
+that the absolute risk scale predicted by (78) agrees with the
+realized discrepancy.
+The small remaining difference between the two values is
+attributable to sampling variability in the random-walk in-
+novations and channel-success outcomes realized over the
+finite-horizon rollout. Moreover, although the coordinate
+cross terms arising from the expansion of the realized squared
+discrepancy vanish under conditional expectation, their time
+average over a single finite rollout need not be exactly 0.
+Therefore, this difference should be interpreted not as a
+structural bias that violates the conditional-expectation rela-
+tion in (78), but as a natural Monte Carlo fluctuation arising
+
+
+--- Page 16 ---
+Metric
+η = 1
+η = 2
+η = 3
+η = 4
+η = 5
+η = 6
+η = 7
+η = 8
+η = 9 η = 10
+Empirical squared stale-input prediction discrepancy 0.2770 0.1342 0.0930 0.0678 0.0548 0.0468 0.0398 0.0352 0.0320 0.0298
+Analytic raw residual stale risk
+0.2698 0.1374 0.0922 0.0688 0.0554 0.0464 0.0402 0.0356 0.0322 0.0298
+Table 5: FSR-PS results in the linear random-walk diagnostic: empirical squared discrepancy and analytic residual stale risk.
+when a conditional expectation is compared with a single
+finite-horizon realization.
+Therefore, these results confirm that the analytic resid-
+ual stale-risk score can be constructed exactly in the linear
+random-walk special case. That is, in this setting, the stale-
+risk term does not serve merely as a heuristic proxy for
+controlling the realized squared stale-input prediction dis-
+crepancy; rather, it acts as an exact residual-risk quantity
+that corresponds precisely to its conditional mean.
+Nonlinear Plug-in Guarantee and Budget-Control
+Validation
+In this section, we first define the nonlinear prediction envi-
+ronment and explain how the analytic Oracle-PS score and
+the learned FSR-PS score are constructed in this setting.
+We then conduct two experiments. In the first experiment,
+we perturb the analytic Oracle score according to (73) over
+the noise scales specified in (72), following the same proce-
+dure as in the Controlled Stale-Risk Perturbation Validation.
+We then examine whether the empirical counterparts of the
+bounds in Theorem 2 and Corollary 1 remain satisfied as
+the noise scale varies. In the second experiment, we vary
+V and η using the learned FSR-PS score and evaluate the
+performance–queue trade-off and average-budget adaptation
+in terms of prediction discrepancy, communication cost, and
+the virtual queue.
+Nonlinear
+prediction
+environment.
+Let
+xt
+=
+[x1,t, . . . , xK,t]⊤
+denote
+the
+fresh
+feature
+vector
+in
+slot t. The ground-truth predictor f ⋆: RK →RK is defined
+as
+f ⋆(x) = U
+⎡
+⎢⎣
+θ1(a)ϕ(x1)
+...
+θK(a)ϕ(xK)
+⎤
+⎥⎦,
+ϕ(x) = x + λ tanh(κx)
+1 + λ
+.
+(79)
+Here, the fixed orthogonal matrix U, satisfying U ⊤U = I,
+mixes the transformed feature components into a vector-
+valued output. Because the derivative of the nonlinear trans-
+formation ϕ varies with the feature value, the local prediction
+sensitivity of source k depends on both the feature-specific
+weight and the current feature value, as given by⃓⃓⃓⃓
+∂f ⋆(x)
+∂xk⃓⃓⃓⃓
+2
+2
+= θ2
+k(a)
+[︁
+ϕ′(xk)
+]︁2.
+(80)
+Therefore, even for the same source, its influence on the
+prediction output may vary depending on the current state.
+Moreover, by the orthogonality of U, the squared predic-
+tion discrepancy between the fresh input x and the cached
+input ˜︁x decomposes exactly as
+∥f ⋆(x) −f ⋆(˜︁x)∥2
+2 =
+K
+∑︂
+k=1
+θ2
+k(a) [ϕ(xk) −ϕ(˜︁xk)]2 .
+(81)
+Accordingly, the contribution of each source’s staleness
+to the overall prediction discrepancy can be computed on a
+source-wise basis. In the experiments, the nonlinear trans-
+formation parameters are fixed at λ = 0.65 and κ = 1.25.
+Controlled heterogeneity.
+Feature-wise heterogeneity in
+prediction sensitivity, temporal variability, and channel reli-
+ability is controlled by a, b, and δ, respectively. First, let hk
+denote a fixed standardized sensitivity template, and define
+the feature-specific prediction weight as
+θk(a) =
+exp(ahk)
+∑︁K
+j=1 exp(ahj)
+.
+(82)
+When a = 0, all features have equal weights, whereas the
+differences among feature-specific weights become larger as
+a increases. However, the actual local prediction sensitivity
+depends not only on θk(a) but also on the state-dependent
+term ϕ′(xk).
+The stationary variance of feature k is defined using a fixed
+standardized variability template rk as
+τ 2
+k(b) = τ 2
+0
+exp(brk)
+1
+K
+∑︁K
+j=1 exp(brj)
+.
+(83)
+Each feature evolves according to an independent stationary
+Gaussian AR process:
+xk,t+1 = ρxk,t+
+√︂
+τ 2
+k(b)(1 −ρ2) ϵk,t+1,
+ϵk,t ∼N(0, 1).
+(84)
+When b = 0, all features have the same stationary variance,
+whereas the differences in temporal variability across fea-
+tures become larger as b increases. The normalization above
+ensures that
+1
+K
+K
+∑︂
+k=1
+τ 2
+k(b) = τ 2
+0
+(85)
+is maintained. Thus, b changes only the distribution of vari-
+ability across features without altering the overall average
+variability. In the experiments, the AR correlation coeffi-
+cient and the baseline stationary standard deviation are fixed
+as
+ρ = exp(−0.02),
+τ0 = 0.75.
+(86)
+Finally, the transmission-success probability of source k
+in slot t is defined as
+pk,t = 1
+2 + δ
+2zk,t,
+zk,t ∈{−1, +1}.
+(87)
+
+
+--- Page 17 ---
+For each source, the two channel states are configured to oc-
+cur equally often over the evaluation horizon, thereby main-
+taining a long-term average success probability of 0.5. Thus,
+δ controls only the difference between the favorable and un-
+favorable states without changing the average channel relia-
+bility.
+Oracle-PS score.
+Oracle-PS is assumed to have knowledge
+of the ground-truth predictor and the AR process parame-
+ters. Based on the source-wise exact decomposition derived
+above, the exact conditional contribution of each source to
+the prediction discrepancy can be computed in this nonlinear
+environment, instead of using the generic factorized upper
+bound in Theorem 1. Given the current cached value ˜︁xk,t
+and the pre-decision AoI Ak,t, the current feature of source
+k follows
+Xk,t | ˜︁xk,t, Ak,t ∼N
+(︁
+ρAk,t˜︁xk,t, τ 2
+k(b)
+[︁
+1 −ρ2Ak,t]︁)︁
+.
+(88)
+Accordingly, the analytic stale-risk score of source k is de-
+fined as
+gOracle
+k,t
+= θ2
+k(a)E
+[︂
+(ϕ(Xk,t) −ϕ(˜︁xk,t))2⃓⃓⃓˜︁xk,t, Ak,t
+]︂
+.
+(89)
+This quantity represents the exact conditional expected con-
+tribution of source k’s staleness to the prediction discrep-
+ancy, given the current pre-decision cache and AoI. The con-
+ditional expectation above is evaluated numerically using
+Gauss–Hermite quadrature.
+Following the Common Score Processing and DPP In-
+terface, the source-wise raw priority score of Oracle-PS is
+defined as
+uOracle-PS
+k,t
+= gOracle
+k,t
+.
+(90)
+When Oracle-PS is used as a comparison policy, these scores
+are sum-normalized within each slot and provided to the
+common DPP controller. Thus, Oracle-PS uses the source-
+wise relative priorities derived from the analytic stale risk,
+while the current transmission-success probability pk,t and
+the communication price are incorporated separately by the
+common DPP controller.
+FSR-PS score instantiation.
+In the nonlinear synthetic ex-
+periment, we use the age factor ˆ︁ak,t = 2(1 −ρAk,t) and the
+EWMA estimate vk,t from (46)–(47) with βv = 0.04. The
+raw priority score is
+uFSR-PS
+k,t
+= Sk vk,t ˆ︁ak,t.
+(91)
+Here, Sk is the average over the training inputs of the squared
+Euclidean norm of the learned predictor’s kth Jacobian col-
+umn. In the policy-comparison and budget-control experi-
+ments, this raw score is provided to the DPP controller after
+applying the common per-slot sum normalization. For the
+synthetic evaluation of the theoretical bounds using FSR-
+PS estimates, we divide the raw priority scores by the fixed
+reference scale sref and cap the resulting scores at 106.
+To evaluate FSR-PS when ρ is unknown, we estimated
+a separate coefficient ˆ︁ρk for each feature by regressing its
+value at time t + 1 on its value at time t using only the
+training inputs. The mean absolute estimation error across
+the 30 features was 0.00173. We then replaced ρ with ˆ︁ρk in
+10−3
+10−2
+10−1
+0.5
+Noise scale σ
+10
+−4
+10
+−3̂
+ΔT
+Empirical plug-in error
+Figure 5: Empirical plug-in error under controlled score per-
+turbations in the nonlinear environment.
+0
+10−3
+10−2
+10−1
+0.5
+Noise scale σ
+10
+−5
+10
+−4
+10
+−3
+10
+−2
+10
+−1
+10
+0̂
+dT
+Priced trajectory-conditioned gap
+B/V+2̂ΔT
+Figure 6: Empirical priced trajectory-conditioned reward gap
+and its Theorem 2 upper bound under controlled score per-
+turbations in the nonlinear environment.
+both the age factor and the online variability update, using
+the same learned predictor, feature traces, and channel real-
+izations in both runs. At (a, b, δ) = (1.5, 1.5, 0.8), the mean
+prediction discrepancy over 10 paired runs was 7.4376% with
+the ground-truth coefficient and 7.4472% with the estimated
+coefficients. The corresponding mean communication costs
+were 2.9987 and 2.9991, respectively.
+Controlled plug-in error in the nonlinear environment.
+Fig. 5 and Fig. 6 show the empirical reward-error quantities
+obtained by applying controlled perturbations to the fixed-
+scaled analytic stale-risk score in the nonlinear environment.
+Unlike the preceding score-level diagnostic, this experiment
+directly constructs the Oracle stale-risk score from the non-
+linear prediction function and stochastic feature process. We
+therefore examine whether the theoretical decomposition be-
+tween the plug-in error and the resulting reward degradation
+continues to hold in the nonlinear closed-loop environment.
+As the perturbation scale σ increases, the empirical uni-
+form plug-in reward error ˆ︁∆T increases monotonically. Ac-
+cordingly, the empirical upper bound Bdrift/V + 2ˆ︁∆T also
+increases. The empirical priced trajectory-conditioned re-
+ward gap ˆ︁dT likewise increases with the perturbation magni-
+
+
+--- Page 18 ---
+0
+10−3
+10−2
+10−1
+0.5
+Noise scale σ
+10
+−5
+10
+−4
+10
+−3
+10
+−2
+10
+−1
+Prediction loss −1
+2U ⋆
+Prediction loss −1
+2U ⋆
+1
+2(B/V+2̂ΔT)
+Figure 7: Empirical excess prediction loss and the corre-
+sponding Corollary 1 upper bound under controlled score
+perturbations.
+tude, but remains below the corresponding upper bound for
+every value of σ. This result is consistent with the decomposi-
+tion in Theorem 2, in which the effect of score-approximation
+error is captured by the additive term 2ˆ︁∆T .
+Fig. 7 shows the empirical counterpart of Corollary 1 un-
+der the same setting. Specifically, it compares the excess
+prediction loss relative to
+1
+2U ⋆
+T with the correction term
+1
+2(Bdrift/V + 2ˆ︁∆T ). As the perturbation scale increases,
+both quantities increase; however, the empirical excess pre-
+diction loss remains below the corresponding correction term
+throughout the entire experimental range. This result demon-
+strates that the effect of plug-in score error is consistently
+reflected in the prediction-degradation bound, even in the
+nonlinear closed-loop environment.
+Validation with the FSR-PS score estimates.
+We fixed
+V = 100 and evaluated the FSR-PS scores ˆ︁gk,t without
+adding artificial perturbations. In Figs. 8–10, we vary sen-
+sitivity heterogeneity a at fixed b = 1.5 in panel (a) and
+variability heterogeneity b at fixed a = 1.5 in panel (b).
+On each FSR-PS trajectory, we computed the ideal scores
+gk,t using a sensitivity bound for the learned predictor and
+the conditional mean squared gap between fresh and cached
+feature values under the AR(1) model. The Gaussian AR(1)
+model does not impose a fixed upper limit on the ideal score
+gk,t. We therefore check whether the reward gap and predic-
+tion loss stay within their respective bounds on the simulated
+FSR-PS trajectories.
+Fig. 8 shows that the empirical plug-in reward error ˆ︁∆T
+increased with sensitivity heterogeneity a. As sensitivity be-
+came more concentrated across features, the ideal scores
+grew more on average than the FSR-PS estimates, widening
+the absolute score discrepancies. The reward error generally
+decreased with variability heterogeneity b. Increasing b con-
+centrated the same total variance in fewer features. FSR-PS
+refreshed these high-variance features more frequently, while
+the remaining features varied less on average. The resulting
+decrease in the mean squared gap between fresh and cached
+values helps explain the smaller absolute reward error.
+0
+0.5
+1
+1.5
+2
+(a) Sensitivity heterogeneity a
+0.05
+0.1
+0.2
+0.3
+0
+0.5
+1
+1.5
+2
+(b) Variability heterogeneity b
+0.05
+0.1
+0.2
+0.3̂
+ΔT
+Empirical plug-in error
+Figure 8: Empirical plug-in error of the FSR-PS score esti-
+mates under varying sensitivity and variability heterogeneity.
+For each recorded FSR-PS trajectory, we computed ˆ︁r⋆
+T,tc
+by maximizing the queue-price-adjusted mean ideal reward
+subject to the per-slot and horizon-average budget con-
+straints. Fig. 9 shows that the mean priced reward gap re-
+mained well below its empirical upper bound across both
+sweeps, indicating that the bound was loose for the eval-
+uated FSR-PS estimator. At V = 100, the drift term was
+small across settings, so the upper bound largely followed
+the empirical reward error ˆ︁∆T in Fig. 8, increasing with a
+and generally decreasing with b. Reducing the plug-in reward
+error is therefore important for obtaining a tighter bound in
+this setting.
+Fig. 10 shows that the mean prediction loss remained be-
+low the residual-risk benchmark at every tested setting, even
+before the correction term from Corollary 1 was added. As
+sensitivity heterogeneity a increased, the empirical reward
+error in Fig. 8 increased and the margin between the bench-
+mark and the observed loss widened. As variability hetero-
+geneity b increased, the reward error generally decreased and
+the margin generally narrowed. These changes in the margin
+primarily reflected variation in the residual-risk benchmark,
+while the observed mean prediction loss changed compara-
+tively little.
+Effect of V on the reward-gap bound.
+With a = b = 1.5
+and the score scale held fixed, we evaluated FSR-PS at 11
+values of V ranging from 0.001 to 1000. Fig. 11 shows
+that the drift term decreased with V , while the plug-in error
+term 2ˆ︁∆T remained relatively stable. The drift term was
+
+
+--- Page 19 ---
+0
+0.5
+1
+1.5
+2
+(a) Sensitivity heterogeneity a
+10
+−2
+10
+−1
+0
+0.5
+1
+1.5
+2
+(b) Variability heterogeneity b
+10
+−2
+10
+−1̂
+d ⋆
+T
+Priced gap to ̂r ⋆
+T,tc
+B/V+2̂ΔT
+Figure 9: Empirical reward gap between the optimal priced
+trajectory-conditioned benchmark and FSR-PS, together with
+the corresponding upper bound from Theorem 2.
+larger at V = 0.001 and 0.01, and the plug-in error term
+was larger at every tested V ≥0.1. At large V , the drift
+term contributed little to the empirical bound, so tightening
+the bound depended mainly on reducing the plug-in reward
+error.
+DPP control and budget sensitivity.
+According to Theo-
+rem 2, the finite-horizon expected average budget violation
+is upper-bounded as
+[︄
+1
+T
+T
+∑︂
+t=1
+E[c⊤
+t qt] −η
+]︄
++
+≤E[ZT +1]
+T
+.
+(92)
+Therefore, for fixed V , if E[ZT +1]/T converges to 0 as T in-
+creases, the expected average budget violation also vanishes,
+and the long-term average-budget constraint is satisfied. Ac-
+cordingly, in this experiment, we vary V and η separately and
+report both the empirical average cost and ZT +1/T to verify
+whether the average-budget constraint is satisfied under each
+setting.
+Table 6 shows the effect of V under the fixed average-
+budget constraint η = 3. For small V , the virtual-queue price
+has a relatively stronger influence than the stale-risk reward,
+causing the policy to operate conservatively and underutilize
+the available average budget. As V increases, the controller
+places greater weight on stale-risk reduction, and the empir-
+ical average communication cost approaches the prescribed
+budget. The prediction discrepancy decreases substantially
+up to approximately V = 100, beyond which further im-
+0
+0.5
+1
+1.5
+2
+(a) Sensitivity heterogeneity a
+-0.2
+0.0
+0.2
+0
+0.5
+1
+1.5
+2
+(b) Variability heterogeneity b
+-0.2
+0.0
+0.2
+Prediction loss −1
+2U ⋆
+Prediction loss −1
+2U ⋆
+1
+2(B/V+2̂ΔT)
+Figure 10: Empirical excess prediction loss and the corre-
+sponding Corollary 1 upper bound using FSR-PS score esti-
+mates.
+V
+Disc.(%)↓
+Cost
+Queue
+ZT +1/T
+10−3
+21.0703
+2.4597 2.8790
+0.0000
+10−2
+21.0703
+2.4597 2.8790
+0.0000
+10−1
+21.0703
+2.4597 2.8790
+0.0000
+1
+20.6664
+2.4649 2.8790
+0.0000
+10
+8.8966
+2.7620 2.8655
+0.0006
+30
+6.1084
+2.9208 2.7575
+0.0005
+50
+5.7162
+2.9680 2.5355
+0.0004
+100
+5.4880
+2.9948 2.7538
+0.0004
+300
+5.5248
+3.0002 5.9798
+0.0014
+500
+5.5589
+3.0003 9.4462
+0.0020
+1000
+5.6174
+3.0004 18.3811
+0.0040
+Table 6: Sensitivity of FSR-PS to the DPP control parameter
+V under a fixed average budget.
+provement is limited and only minor fluctuations are ob-
+served. In contrast, the average queue remains relatively low
+for small and moderate values of V , but increases rapidly
+when V becomes large. The fact that ZT +1/T remains small
+across all settings indicates that the long-term average-budget
+constraint is empirically satisfied. These results are consis-
+tent with the theoretical role of V in controlling the trade-off
+between prediction performance and virtual-queue backlog.
+Table 7 shows the effect of the average budget η for fixed
+V = 100. As η increases, more communication resources be-
+come available, resulting in a substantial reduction in predic-
+tion discrepancy. Across the evaluated range, the empirical
+
+
+--- Page 20 ---
+10
+−3
+10
+−2
+10
+−1
+10
+0
+10
+1
+10
+2
+10
+3
+V
+10
+−5
+10
+−3
+10
+−1
+10
+1
+B/V
+2̂ΔT
+Figure 11: Comparison of the plug-in error term and the drift
+term as V increases.
+η
+Disc.(%)↓
+Cost
+Queue
+ZT +1/T
+0.5
+21.4028
+0.4998 18.7991
+0.0036
+1.0
+12.3294
+1.0003 9.5179
+0.0021
+1.5
+8.6581
+1.5000 5.4407
+0.0010
+2.0
+6.9501
+1.9998 4.0238
+0.0006
+2.5
+6.0568
+2.4996 3.1978
+0.0005
+3.0
+5.4880
+2.9948 2.7538
+0.0004
+3.5
+5.1708
+3.4759 2.5271
+0.0005
+4.0
+5.0130
+3.9344 2.3698
+0.0006
+Table 7: Sensitivity of FSR-PS to the average budget con-
+straint η with fixed DPP control parameter V .
+average communication cost generally tracks the prescribed
+budget closely, while the average virtual queue decreases as
+the budget constraint is relaxed. Moreover, the terminal nor-
+malized backlog ZT +1/T remains close to zero, confirming
+that the long-term average-budget constraint is empirically
+satisfied. Therefore, even in a nonlinear closed-loop environ-
+ment, FSR-PS adjusts communication usage according to the
+prescribed average budget and uses V to control the balance
+between stale-input reduction and queue backlog.
+Additional Diagnostics on the Real Distributed
+Sensing Benchmark
+This section presents real-data-specific implementation de-
+tails and additional analysis results that complement the Real
+Distributed Sensing Benchmark in the main text. First, we
+describe in detail the CHL dataset, the fixed soft sensor,
+source-wise communication costs, and the score instantia-
+tion for each comparison policy. We then report priority-
+alignment and decision-level recovery results for all policies
+based on policy-conditioned retrospective marginal reduc-
+tions, and analyze how effectively the score-level priorities
+of FSR-PS translate into actual constrained scheduling deci-
+sions.
+CHL Dataset and Soft-Sensor Configuration
+We use the Chlorophyll (CHL) dataset as the primary evalu-
+ation dataset. This dataset consists of water-quality measure-
+ments collected from the Conchas reservoir, located in the
+Miño–Sil river basin district of northwestern Galicia. The
+dataset includes measurements related to pH, electrical con-
+ductivity, water temperature, and Chlorophyll, and features
+are constructed for each variable using statistics such as the
+mean, standard deviation, median, minimum, and maximum.
+Sensors were installed approximately 1m below the water sur-
+face and collected data at 15-minute intervals; missing values
+were imputed through linear interpolation, and all input fea-
+tures were normalized to the range [0, 1]. We use the K = 29
+and T = 40000 settings in the main text, with the current
+Chlorophyll value as the contemporaneous prediction target.
+The soft sensor is implemented as a PyTorch-based deep
+ensemble that averages the predictions of 10 independently
+trained DNNs and remains fixed during online scheduling.
+After preprocessing, we trained the soft sensor on the train-
+ing set and used samples from that set to calibrate the SHAP
+importance values. We then evaluated the scheduler on a
+disjoint test set, keeping both the predictor and the SHAP
+importance values fixed.
+Communication and Channel Setting
+Source-wise
+communication
+cost
+assignment.
+Each
+source k ∈{1, . . . , K} is assigned a time-invariant, hetero-
+geneous communication cost ck > 0. Before the evaluation,
+the source-wise costs are independently sampled once from
+the uniform range [0.46, 0.71] and then fixed throughout all
+experimental runs. The same sampled cost realization is used
+for every policy to ensure that performance differences are
+attributable to scheduling decisions rather than differences
+in communication-cost assignments.
+Channel reliability and shared transmission traces.
+The
+instantaneous channel reliability of each source–slot pair is
+generated using a temporal-Beta channel model. Specifically,
+let ¯p denote the long-term average reliability and κch denote
+the Beta concentration parameter; then,
+pk,t ∼Beta (¯pκch, (1 −¯p)κch) ,
+(93)
+where ¯p = 0.5 and κch = 2.0 are set in all experiments.
+Accordingly, pk,t varies across sources and slots while satis-
+fying E[pk,t] = ¯p. At each slot, the instantaneous reliability
+vector pt = (p1,t, . . . , pK,t) is observed before the source-
+selection action, and policies that do not use instantaneous
+CSI simply ignore it. The transmission outcome is generated
+using ωk,t ∼Uniform(0, 1), which is independent of pk,t
+and of all other source–slot pairs, as
+ξk,t = 1{ωk,t < pk,t}.
+(94)
+Accordingly, the actual successful-refresh indicator for the
+refresh action qπ
+k,t requested by policy π is qπ
+k,tξk,t. Under the
+same experimental setting, all policies use identical {pk,t}
+and {ξk,t} traces. Therefore, performance differences across
+policies arise not from differences in exogenous channel re-
+alizations, but from differences in source-selection decisions
+
+
+--- Page 21 ---
+made under the same instantaneous channel conditions. How-
+ever, because the selected actions differ, the realized suc-
+cessful refreshes, cached inputs, AoI values, and subsequent
+priority-score trajectories are formed differently across poli-
+cies.
+Real-benchmark policy instantiation.
+For the Real Dis-
+tributed Sensing Benchmark, we precompute the time-
+invariant nonnegative quantity Sk used in the prediction-
+sensitivity component of the common evaluation protocol us-
+ing SHAP-based feature importance obtained from the fixed
+soft sensor. Specifically, let ζSHAP
+k,n
+denote the SHAP attribu-
+tion of feature k in the ensemble-mean prediction of the soft
+sensor for sample n in the calibration sample set ISHAP. We
+compute the mean absolute SHAP importance as
+ISHAP
+k
+=
+1
+|ISHAP|
+∑︂
+n∈ISHAP⃓⃓
+ζSHAP
+k,n⃓⃓
+.
+(95)
+In this benchmark, we set Sk = ISHAP
+k
+, and compute the
+normalized static prediction-sensitivity factor ˆ︁sk by applying
+the common sum normalization in Eq. (44).
+The online update of the temporal-variability estimate
+and the pre-decision AoI normalization follow the com-
+mon evaluation protocol, with βv = 0.7, Vmax = 1.0, and
+Amax = T = 40000.
+FSR-PS uses the raw priority score obtained by combining
+the normalized static prediction sensitivity, normalized pre-
+decision AoI, and normalized online temporal variability:
+uFSR-PS
+k,t
+= (ˆ︁sk + ϵf)α (ˆ︁ak,t + ϵf)β (ˆ︁vk,t + ϵf)γ
+(96)
+We selected the FSR-PS score exponents based on prediction
+MAE across budgets and cost–budget deviation. Here, we set
+α = 1.2,
+β = 0.9,
+γ = 0.2,
+ϵf = 10−6.
+(97)
+Age-PS, Sens-PS, and Var-PS use the AoI-only, sensitivity-
+only, and variability-only single-component ablations, re-
+spectively, defined in the common evaluation protocol. The
+control parameter for all policies using the common DPP con-
+troller is set to VDPP = 1000. For the fixed-budget policy
+comparison and the policy-conditioned retrospective align-
+ment/recovery results, we use η = 1.18, while Random and
+RR select exactly m = 2 sources at each slot.
+Policy-conditioned retrospective marginal reduction.
+In
+this real-data diagnostic, we evaluate the counterfactual one-
+step successful-refresh benefit of each source with respect
+to the pre-decision cached input at slot t. Let ˜︁xπ,t denote
+the pre-decision cached input of policy π, i.e., the cached
+input before the action and transmission outcome at slot t
+are incorporated. For the scalar-output real-data experiment,
+we define the per-slot stale-input prediction discrepancy for
+a candidate cached input ˜︁x as
+dt(˜︁x) := |f(xt) −f(˜︁x)| .
+(98)
+This quantity is intended to diagnose the source-wise refresh
+benefit at the frozen pre-decision cached state, unlike the
+reporting discrepancy, which is computed using the post-
+refresh cached input that reflects the actual action and real-
+ized transmission outcome. For source k, we use the coun-
+terfactual cached input ˜︁xπ
+(k←xk,t),t, which assumes that only
+source k is successfully refreshed with its current observation
+xk,t. Its jth component is defined as
+[︂
+˜︁xπ
+(k←xk,t),t
+]︂
+j =
+{︃xk,t,
+j = k,
+˜︁xπ
+j,t,
+j̸ = k
+(99)
+Accordingly, the retrospective one-step marginal reduction
+of source k is computed as
+∆π
+k,t := dt(˜︁xπ
+t ) −dt
+(︂
+˜︁xπ
+(k←xk,t),t
+)︂
+(100)
+Therefore, ∆π
+k,t > 0 indicates that a successful refresh of
+source k could have reduced the stale-input prediction dis-
+crepancy at that slot. Because each policy forms a differ-
+ent closed-loop cached-state trajectory, ∆π
+k,t is a policy-
+conditioned counterfactual diagnostic conditioned on the
+pre-decision cached state formed by policy π. All ∆π
+k,t val-
+ues are computed offline using the fully fresh feature vector
+xt after the closed-loop trajectory has been generated, and
+are not used in online scheduling decisions.
+Positive
+retrospective
+reference
+relevance.
+For
+the
+priority-alignment and recovery diagnostics in the real-
+data experiment, the positive retrospective marginal gain of
+source k at slot t under policy π is defined as the positive
+part of the retrospective marginal reduction:
+hπ
+k,t :=
+[︁
+∆π
+k,t
+]︁
++ .
+(101)
+Accordingly, hπ
+k,t is used as the reference relevance for the
+real distributed sensing benchmark in Eq. (56) of the com-
+mon priority-alignment metrics. That is, positive reference
+relevance is assigned only to sources whose counterfactual
+successful refresh can reduce the pre-decision discrepancy.
+Policy-conditioned ranking diagnostics.
+We next define
+the policy-conditioned retrospective ranking diagnostics.
+Let σπ
+t (1), . . . , σπ
+t (K) denote the raw priority-score or-
+dering of policy π defined for the common CER, and let
+ρπ
+t (1), . . . , ρπ
+t (K) denote the reference ordering of the pos-
+itive retrospective marginal gains hπ
+k,t in descending order:
+ρπ
+t (1), . . . , ρπ
+t (K) = argsort↓
+k
+(︁
+hπ
+k,t
+)︁
+.
+(102)
+Ties are resolved using a deterministic tie-breaking rule fixed
+commonly across all policies. For score-based policies, the
+top-κalign priority set uses Pπ
+t defined in the common met-
+rics. Meanwhile, the actual selection set for Random and RR
+is defined as
+Sπ
+t :=
+{︁
+k : qπ
+k,t = 1
+}︁
+(103)
+Accordingly, we define the comparison set indicating how
+well the actual priority or selection captures the retrospective
+top-κalign sources as
+Aπ
+t :=
+{︃Pπ
+t ,
+for score-based policies,
+Sπ
+t ,
+for Random and RR
+(104)
+Agree is computed as the proportion of the retrospective
+reference-optimal top-κalign set captured by this comparison
+set:
+Agreeπ
+t = |Aπ
+t ∩Oπ
+t |
+κalign
+.
+(105)
+
+
+--- Page 22 ---
+For mAP computation, we treat the retrospective reference-
+optimal top-κalign set Oπ
+t as the relevant source set. For
+the jth source in the policy-induced ordering, we define the
+relevance indicator as
+rπ
+j,t := 1 {σπ
+t (j) ∈Oπ
+t } ,
+j = 1, . . . , κalign.
+(106)
+Thus, a source is counted as relevant if it belongs to the
+retrospective top-κalign reference set, regardless of whether
+its exact rank position matches the reference ordering. The
+average precision at slot t is then computed over the top-
+κalign policy ranking as
+APπ
+t =
+1
+κalign
+κalign
+∑︂
+j=1
+rπ
+j,t
+(︄
+1
+j
+j
+∑︂
+ℓ=1
+rπ
+ℓ,t
+)︄
+.
+(107)
+In addition, NDCG jointly accounts for the magnitude of
+the positive retrospective marginal gains and their ranking
+positions, and is defined as follows:
+DCGπ
+t @κalign =
+κalign
+∑︂
+j=1
+hπ
+σπ
+t (j),t
+log2(j + 1),
+IDCGπ
+t @κalign =
+κalign
+∑︂
+j=1
+hπ
+ρπ
+t (j),t
+log2(j + 1),
+NDCGπ
+t @κalign =
+DCGπ
+t @κalign
+IDCGπ
+t @κalign + ϵ.
+(108)
+The final reported values are computed by taking the slot-
+wise average over the evaluation horizon.
+Decision-level recovery diagnostics.
+Alignment metrics
+evaluate how well the priority ordering or actual selec-
+tion set captures retrospective reference sources. In contrast,
+Scheduled Recovery and Successful Recovery are policy-
+level metrics that diagnose the recovery quality of the cost-
+constrained scheduling action itself. Here, qπ
+k,t ∈{0, 1} in-
+dicates whether policy π requests a refresh from source k
+at slot t, and the communication cost of the corresponding
+scheduling action is defined as
+Cπ
+t =
+K
+∑︂
+k=1
+qπ
+k,tck.
+(109)
+Let Zπ
+t denote the set of binary scheduling actions whose
+communication cost does not exceed that of the action se-
+lected by policy π:
+Zπ
+t :=
+{︄
+z ∈{0, 1}K :
+K
+∑︂
+k=1
+zkck ≤Cπ
+t
+}︄
+.
+(110)
+First, Scheduled Recovery evaluates how well the source
+set scheduled by a policy captures positive retrospective
+marginal gains before the current-slot transmission outcomes
+are realized. Specifically, it is defined by normalizing the gain
+captured by the source set actually selected by the policy by
+the oracle gain achievable under the same communication-
+cost limit:
+Schedπ
+t =
+∑︁K
+k=1 qπ
+k,thπ
+k,t
+max
+z∈Zπ
+t
+K
+∑︂
+k=1
+zkhπ
+k,t + ϵ
+.
+(111)
+Policy
+Agree↑mAP↑NDCG↑CER↑Sched.↑Succ.↑
+Random 0.0695 0.0466
+0.0637
+0.0815 0.0793 0.0773
+RR
+0.0840 0.0612
+0.0706
+0.0881 0.0832 0.0828
+Sens-PS 0.0882 0.0870
+0.1944
+0.1609 0.2563 0.2799
+Var-PS
+0.2317 0.1878
+0.3505
+0.3480 0.3181 0.3728
+Age-PS
+0.1430 0.0949
+0.0749
+0.0934 0.1153 0.1913
+Whittle
+0.1392 0.0913
+0.0780
+0.0969 0.1078 0.1728
+LinUCB 0.2391 0.2305
+0.5008
+0.4618 0.6952 0.7491
+FSR-PS
+0.3384 0.3148
+0.7353
+0.7184 0.7927 0.9140
+Table 8: Policy-conditioned retrospective alignment and re-
+covery on the real distributed sensing benchmark at η = 1.18,
+¯p = 0.5, and κalign = 3.
+In contrast, Successful Recovery evaluates how effectively
+the same scheduling decision recovers positive retrospective
+marginal gains when source–slot-specific channel conditions
+are taken into account. Let pk,t denote the channel success
+probability of source k at slot t. Successful Recovery is de-
+fined as
+Succπ
+t =
+∑︁K
+k=1 qπ
+k,tpk,thπ
+k,t
+max
+z∈Zπ
+t
+K
+∑︂
+k=1
+zkpk,thπ
+k,t + ϵ
+.
+(112)
+The final reported values of both metrics are computed by
+taking the slot-wise average over the evaluation horizon. That
+is, for score-based DPP policies, Scheduled Recovery mea-
+sures the recovery quality of the final scheduling decision,
+which reflects not only the raw priority scores but also the
+virtual-queue price, source-wise communication costs, and
+feasible-set constraints. Successful Recovery represents the
+channel-aware recovery quality that additionally accounts for
+source–slot-specific channel conditions. Whereas CER eval-
+uates how well the top-κalign sources in the priority ordering
+capture the reference relevance, these two recovery metrics
+evaluate how effectively such priorities or selections trans-
+late into recovery through actual cost-constrained refresh
+decisions and wireless channels.
+Policy-Conditioned Alignment and Recovery
+Results
+While the main text reports the key alignment and recovery
+metrics, here we present the full policy-conditioned retro-
+spective alignment and recovery results for all comparison
+policies. All metrics are computed on the cache and AoI tra-
+jectories induced by each policy itself. Accordingly, these
+results should be interpreted not as a trajectory-independent
+score comparison that evaluates all policies on an identical
+trajectory, but as policy-conditioned diagnostics conditioned
+on the closed-loop states actually experienced by each policy.
+FSR-PS achieves the highest values among all comparison
+policies not only in Agree and mAP, but also in NDCG
+and CER in Table 8. The high Agree and mAP values indi-
+cate that the priority ordering of FSR-PS is closely aligned
+with the retrospective top-κalign sources. Moreover, the high
+NDCG indicates that sources with large positive retrospec-
+tive marginal gains are placed near the top of the ordering,
+
+
+--- Page 23 ---
+while the high CER shows that the top-κalign sources capture
+the largest proportion of the positive marginal gains. There-
+fore, the plug-in score of FSR-PS not only overlaps with the
+reference top-κalign sources, but also effectively prioritizes
+sources with large retrospective marginal gains.
+FSR-PS also achieves the highest Scheduled Recovery and
+Successful Recovery. This indicates that its score-level pri-
+ority continues to capture large positive marginal gains even
+after source-wise communication costs and the DPP con-
+straint are incorporated into the actual scheduling decision.
+Moreover, its highest Successful Recovery, which addition-
+ally accounts for the instantaneous channel reliability of the
+selected source–slot pairs, shows that FSR-PS is closest to
+the channel-aware oracle.
+LinUCB records the second-highest values in all align-
+ment and recovery metrics. This indicates that online con-
+textual reward learning can identify, to a considerable extent,
+sources with large marginal gains in the closed-loop states
+induced by each policy. However, the persistent gap from
+FSR-PS across all metrics suggests that learning one-step
+update values alone is insufficient to form priority orderings
+and constrained recovery decisions as consistently as FSR-
+PS, which structurally combines prediction relevance, time-
+varying staleness, and observed variability. Across seven runs
+on a single CPU thread, mean online time was 0.973 ms/slot
+for FSR-PS and 1.182 ms/slot for LinUCB. FSR-PS’s fac-
+torized score needs no online reward learning and can thus
+be preferable with sparse successful-reception feedback or
+limited compute.
+Var-PS records higher Agree, mAP, NDCG, and CER than
+Age-PS and Whittle. This shows that temporal variability
+provides useful information for identifying some sources
+with large positive marginal gains. However, its Scheduled
+Recovery and Successful Recovery are substantially lower
+than those of FSR-PS and LinUCB. This indicates that vari-
+ability alone is insufficient to consistently select high-gain
+sources and translate such priorities into efficient constrained
+scheduling decisions that also account for channel condi-
+tions.
+Sens-PS achieves higher NDCG and CER than Age-PS
+and Whittle. This suggests that static sensitivity is useful
+for capturing some high-gain sources. In contrast, its low
+Agree and mAP indicate that static relevance alone cannot
+sufficiently reflect refresh urgency that evolves over time.
+Although Age-PS and Whittle exhibit some differences in
+the detailed metrics, they show similarly low overall align-
+ment and recovery results. This suggests that age-based ur-
+gency is useful for maintaining input freshness, but is limited
+in directly identifying sources whose refreshes can substan-
+tially reduce the downstream prediction discrepancy. The
+low metric values of Random and RR likewise confirm that
+source selection without prediction-aware priority is only
+weakly aligned with retrospective marginal gains.
+Overall, FSR-PS not only most effectively prioritizes
+sources with large retrospective marginal gains at the score
+level, but also maintains this prioritization consistently in
+cost-constrained scheduling decisions and channel-aware re-
+covery. This supports that the plug-in score of FSR-PS, which
+combines prediction sensitivity, time-varying staleness, and
+10
+−2
+10
+−1
+10
+0
+10
+1
+10
+2
+10
+3
+V
+6
+8
+10
+12
+Discrepancy (%)
+Discrepancy
+Empirical cost
+η=1.18
+1.15
+1.16
+1.17
+1.18
+Average Transmission Cost
+Figure 12: Normalized stale-input prediction discrepancy
+and average transmission cost versus V on the real distributed
+sensing benchmark.
+observed variability, more reliably identifies and exploits re-
+fresh opportunities that reduce downstream prediction dis-
+crepancy than simple freshness-based or single-component
+heuristics.
+Sensitivity to the Primal–Dual Parameter V
+We examine how the primal–dual parameter V affects pre-
+diction discrepancy and communication cost on the CHL
+benchmark. We fix η = 1.18, ¯p = 0.5, and T = 40,000, and
+evaluate 11 values of V from 0.01 to 1000. The pretrained
+predictor, score parameters, source-wise costs, and feature
+and channel traces are shared across all values of V .
+In Figure 12, the left and right axes show normalized
+stale-input prediction discrepancy and average transmission
+cost, respectively. The dashed horizontal line indicates the
+budget η = 1.18. As V increases from 0.01 to 100, predic-
+tion discrepancy decreases substantially while average com-
+munication cost approaches the budget. For V ≥100, the
+discrepancy reaches a plateau with only minor fluctuations,
+indicating limited additional prediction benefit. The default
+setting V = 1000 lies within this performance plateau. The
+reported costs are finite-horizon empirical averages and ex-
+hibit a small budget excess at large V .
+At a fixed virtual-queue level, a larger V gives greater
+weight to the estimated refresh value, whereas a smaller V
+favors lower communication spending. The observed plateau
+suggests that increasing V beyond approximately 100 pro-
+vides limited additional prediction benefit under this setting.
+In practice, V can be selected according to the application’s
+prediction and communication priorities.
+Evaluation on Additional Real-World Datasets
+To examine whether the performance gains observed on CHL
+extend to other prediction tasks, we evaluate FSR-PS on
+two additional real-world datasets. The LK dataset contains
+water-quality measurements collected from Eagle Mountain
+Lake in Texas between April and October 2019, and is used
+to predict dissolved oxygen from nine input features. The
+UFD dataset contains air-quality measurements collected in
+Seoul during 2020, and is used to predict ultrafine dust from
+
+
+--- Page 24 ---
+1
+2
+3
+4
+Budget-Set Index i
+10
+20
+30
+40
+50
+Discrepancy (%)
+Random
+RR
+Sens-PS
+Var-PS
+Age-PS
+Whittle
+LinUCB
+FSR-PS
+Figure 13: Normalized stale-input prediction discrepancy
+across budget sets on the LK dataset.
+1
+2
+3
+4
+Budget-Set Index i
+30
+40
+50
+60
+70
+Discrepancy (%)
+Random
+RR
+Sens-PS
+Var-PS
+Age-PS
+Whittle
+LinUCB
+FSR-PS
+Figure 14: Normalized stale-input prediction discrepancy
+across budget sets on the UFD dataset.
+twelve input features. Each dataset uses its own pretrained
+predictor, which remains fixed during online scheduling.
+We follow the CHL evaluation protocol with T = 40,000,
+V
+= 1000, and ¯p = 0.5. The four budget sets use
+η ∈{0.60, 1.18, 1.77, 2.37} for controller-based policies and
+m ∈{1, 2, 3, 4} for Random and RR, respectively. Within
+each channel seed, all policies share the same input traces,
+source-wise costs, and channel realizations. The reported
+curves show mean results over five channel seeds.
+Figures 13 and 14 show that FSR-PS achieves the lowest
+mean discrepancy among the evaluated policies at every bud-
+get set in both datasets. On LK, its advantage is clearest under
+the tightest budget and narrows as more communication re-
+sources become available. At i = 4, LinUCB achieves nearly
+the same mean discrepancy as FSR-PS. On UFD, FSR-PS
+maintains its advantage across the evaluated budgets, with
+Sens-PS becoming the closest alternative at i ∈{2, 3, 4}.
+At the representative budget set i = 2, FSR-PS outperforms
+LinUCB and Age-PS on every evaluated channel seed in both
+datasets, while keeping mean communication costs close to
+the prescribed budget.
