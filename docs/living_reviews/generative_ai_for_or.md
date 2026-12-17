@@ -1,10 +1,21 @@
 # Living Review: Generative AI for OR
 
-**Last Updated:** 2026-12-16
+**Last Updated:** 2026-12-17
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-17 (1 papers)
+
+### [AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models](https://arxiv.org/abs/2612.25630)
+
+**2026-12-15** | Monash University, Gurobi Optimization, OPTIMA | M=6 P=8 I=7 **MUST-READ** *discuss*
+
+*Method:* Agentic LLM loop that inspects MPS models and solver logs, proposes transformation rules, formalizes each rule's soundness in Lean, implements rules in a deterministic C++23 reformulator emitting MiniZinc, then solves with CP-SAT/Gurobi and checks solutions in exact rational arithmetic | *LLM role:* heuristic_generator
+
+> Dekker et al. present an agentic LLM loop that recovers global constraints, symmetries, and presolve reductions from MPS-format MIP models, formalizing each transformation rule in Lean and emitting deterministic C++ MiniZinc reformulations. On 212 open MIPLIB 2017 problems, the method closes 24 and improves best-known lower bounds on 81, with exact rational checking of reconstructed solutions. The key insight is that LLM-discovered transformation rules can be distilled into sound, reusable deterministic components, removing LLM inference from deployment and enabling formal verification of each generated structure. This matters for LLM-driven optimization and integer programming strengthening: it demonstrates that structural recovery into high-level CP constraints can produce stronger linearizations and solver behavior, and the exact checking surfaces tolerance pitfalls in floating-point benchmarks.
+
 
 #### 2026-12-16 (1 papers)
 

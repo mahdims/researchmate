@@ -1,10 +1,45 @@
 # Living Review: OR for Generative AI
 
-**Last Updated:** 2026-12-16
+**Last Updated:** 2026-12-17
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-17 (4 papers)
+
+### [Dynamic Model Placement for Edge LLM Inference: Benefits and Operating Limits](https://arxiv.org/abs/2612.19725)
+
+**2026-12-12** | Arizona State University | M=7 P=7 I=6 *discuss*
+
+*Method:* Rolling-horizon MILP (Gurobi) jointly optimizing integer model-instance placement, request routing, cloud offloading, and energy/battery dispatch, with block-budget safeguard and additive performance guarantee | *LLM role:* none
+
+> Cheng and Nguyen formulate a mixed-integer program for dynamic placement of LLM instances across capacity-constrained edge GPUs, jointly optimizing placement, request routing, cloud offloading, and energy. H100-calibrated, trace-driven experiments on Synthetic, Azure, WildChat, BurstGPT, ServeGen, and Chutes show median daily cost savings over static placement from 14.78% to 79.82% under current-period demand, with savings shrinking as fleets grow. The key insight is the analytical pooling result: dynamic placement helps only when aggregate peak GPU demand is below the sum of per-model peaks; otherwise static placement suffices, providing a diagnostic for resource allocation. The paper is relevant to OR-based LLM serving optimization, but its value depends on accurate current-period demand and low loading overhead, with delayed observations making simpler autoscaling preferable.
+
+### [Delay-Aware Online Distillation Scheduling for Continual Adaptation of Edge LLMs](https://arxiv.org/abs/2612.19665)
+
+**2026-12-12** | University of Hong Kong, University of British Columbia | M=6 P=7 I=6 *discuss*
+
+*Method:* HALO: online scheduler combining causal marginal-utility estimation (delay/staleness estimator, learned fresh-gain predictor F_psi, retention-degradation predictor H_omega), hysteretic burst activation (IDLE/BURST with two thresholds), and virtual budget queue Q_t with hard affordability check | *LLM role:* none
+
+> Yuan et al. formulate cloud-edge LLM adaptation as an online on-policy distillation scheduling problem, deciding when to request delayed cloud supervision and how many consecutive distillation steps to perform. They prove a finite, delay-dependent optimal burst horizon in closed form and derive a critical per-burst budget separating budget-limited and utility-limited regimes; experiments on GSM8K/MMLU with a 1.5B edge model and cloud teacher show HALO outperforms fixed-rate and delay-agnostic baselines by up to ~5 points while using 86.5% of the budget, though no variance or run counts are reported. The key transferable idea is coupling a virtual budget queue with a delay-staleness effectiveness coefficient to convert long-horizon budget constraints into online scheduling decisions. This matters for research on resource allocation and queueing for LLM serving systems, but the evaluation is too limited to change our methods.
+
+### [Joint KV Cache Scheduling and Resource Allocation for Collaborative LLM Inference in Wireless Edge Networks](https://arxiv.org/abs/2612.16402)
+
+**2026-12-10** | Zhejiang University, Singapore University of Technology and Design, Beijing Institute of Technology, Northwest A&F University | M=6 P=7 I=6 
+
+*Method:* QoS-aware greedy alternating optimization (QGAO): priority-sorted greedy client admission with convex subproblem resource allocation (bisection for computing rate, alternating power/bandwidth updates) | *LLM role:* none
+
+> Li et al. formulate joint KV-cache sharing and resource allocation in wireless edge networks as a QoS-aware mixed-integer problem, and propose a greedy alternating optimization algorithm (QGAO) that admits clients by estimated net utility and optimizes power, bandwidth, and computing rate via convex subproblems. On OpenBookQA with up to 20 clients, QGAO improves joint utility by up to 11.76% over heuristic baselines and matches exhaustive enumeration with up to 113x lower runtime, though no variance/significance tests are reported. The key transferable idea is the service-age fairness term: weighting clients by consecutive rounds without assistance converts long-term fairness into a per-round selection score, which could be adapted to scheduler design for LLM serving or resource allocation. Overall, this is useful but incremental for LLM inference resource allocation; it does not advance LLM evolutionary search or multi-agent optimization.
+
+### [Constrained Online Feature Refreshing for Distributed Inference with Stale Inputs](https://arxiv.org/abs/2612.18345)
+
+**2026-12-11** | Sejong University, AIRI | M=6 P=6 I=6 
+
+*Method:* Lagrangian primal-dual (virtual-queue) scheduler maximizing V*r_hat(q) - Z_t*c^T q over feasible refresh sets, with factorized plug-in stale-risk score g_hat = sensitivity x variability x age factor | *LLM role:* none
+
+> The paper formulates online feature refreshing for distributed inference as a long-term average-budget constrained scheduling problem and proposes a Lagrangian primal-dual scheduler using plug-in stale-risk scores combining predictor sensitivity, variability, and age. On CHL water-quality data it reports 5.61% normalized stale-input discrepancy vs 8.39% for LinUCB at matched budgets, and synthetic results nearly match an analytic oracle. The key transferable idea is the priced trajectory-conditioned benchmark and theorem decomposing the reward gap into a primal-dual term and a uniform plug-in reward-error term; this gives a rigorous way to evaluate constrained online schedulers under imperfect reward estimates. It matters for AI inference resource allocation, though it does not address LLM serving or evolutionary search directly.
+
 
 #### 2026-12-16 (4 papers)
 

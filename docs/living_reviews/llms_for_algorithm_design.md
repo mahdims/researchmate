@@ -1,10 +1,29 @@
 # Living Review: LLMs for Algorithm Design
 
-**Last Updated:** 2026-12-16
+**Last Updated:** 2026-12-17
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-17 (2 papers)
+
+### [Marlin: Adaptive Sampling for Systems Optimization](https://arxiv.org/abs/2612.20049)
+
+**2026-12-12** | University of Wisconsin-Madison, Microsoft Gray Systems Lab, ETH Zurich | M=8 P=7 I=8 **MUST-READ** *changes-thinking* *discuss*
+
+*Method:* Hierarchical Bayesian performance model (Stan/NUTS) separating program, machine, workload, lineage, and pairwise interaction effects, combined with a cost-aware Expected Value of Sample Information (EVSI) acquisition policy that ranks resample vs. fork actions per unit cost | *LLM role:* heuristic_generator
+
+> Freischuetz et al. present Marlin, a search strategy for LLM-driven code evolution that models program, machine, workload, and run-to-run variability in a hierarchical Bayesian framework and uses cost-normalized EVSI to decide between resampling existing programs and forking new ones. On high-variability systems it achieves 1.9–5.8x larger speedups than distributed MAP-Elites/greedy baselines and matches on low-variability systems, with results verified by reruns on 100 VMs and 61 additional systems. The key transferable idea is treating measurement reliability as a decision-theoretic sampling problem: separate genuine program effects from environment/noise and allocate budget to measurements that reduce uncertainty about final selection. This matters for LLM evolutionary search because noisy evaluations are a central barrier to sample efficiency and robustness, and the method is framework-agnostic.
+
+### [PhysCoder: Monocular Video-to-Simulation via Agentic Algorithm Discovery](https://arxiv.org/abs/2612.16566)
+
+**2026-12-10** | University of Oxford, University of Bristol, University of Valencia, Valencian Foundation for Excellence in Research | M=7 P=5 I=6 
+
+*Method:* Coding agent iteratively edits a reconstruction algorithm represented as a DAG of numerical methods (CMA-ES registration/tracking, Adam differentiable-renderer joint refinement, GP pose extrapolation, CoACD collision geometry, free-fall scale estimation, CMA-ES single-shooting dynamics), guided by per-object/per-frame numerical feedback and a node-output memory | *LLM role:* evolutionary_search
+
+> PhysCoder iteratively refines a monocular video-to-simulation reconstruction algorithm by having a coding agent edit a DAG of numerical methods, using per-object/per-frame numerical feedback and node-level memory. On 100 synthetic videos, it reduces position error by 42% vs the hand-designed initial pipeline and about 2.6x vs a scene-parameter agent; ablations show memory/feedback improve search speed and token cost. The key transferable idea is algorithm-level editing with fine-grained intermediate diagnostics and cached node outputs, which could inform LLM evolutionary search beyond inverse graphics. The results are numerically reported and the approach is valid, but limited to synthetic rigid-body scenes and inherited front-end errors.
+
 
 #### 2026-12-16 (2 papers)
 
