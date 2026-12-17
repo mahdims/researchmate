@@ -1,0 +1,1083 @@
+--- Page 1 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global
+Constraints from MIP Models
+Jip J. Dekker1,2[0000−0002−0053−6724], Edward Lam3,1,2[0000−0002−4485−5014],
+Pierre Le Bodic1[0000−0003−0842−9533], Peter J. Stuckey1,2[0000−0003−2186−0459], and
+Allen Z. Zhong1,2[0000−0001−8807−8600]
+1 Department of Data Science and Artificial Intelligence, Monash University, Australia
+{jip.dekker,edward.lam,pierre.lebodic,
+peter.stuckey,allen.zhong}@monash.edu
+2 ARC Training Centre in Optimisation Technologies, Integrated Methodologies, and
+Applications (OPTIMA), Australia
+3 Gurobi Optimization
+Abstract. Global constraints in Constraint Programming (CP) allow users to de-
+clare high-level structure which a CP solver handles using specialized algorithms.
+In contrast, Mixed-Integer Programming (MIP) admits only linear constraints,
+which often obfuscate combinatorial structure and can require expertise in polyhe-
+dral combinatorics to write a strong linearization that achieves high performance.
+This paper presents an agentic loop based on large language models (LLMs)
+that reformulates a MIP model in MPS format into a MiniZinc model that uses
+global constraints, symmetry breaking, and presolve reductions. The agents read
+only the original model file and solver logs to develop deterministic rules that
+decompile MPS into MiniZinc, each stated as a mathematical transformation whose
+soundness is proved in Lean. The resulting rules run without further LLM calls.
+Every solution is checked against the original model in exact rational arithmetic
+and satisfies all constraints within MIPLIB tolerances, and more than half of the
+solutions satisfy all constraints with no violation at all. Experimental results on
+the open problems of MIPLIB 2017 show that applying the rules and solving the
+reformulated MiniZinc models with CP and MIP solvers closes 24 problems and,
+on the remaining open problems, improves the best known solution on 8 problems
+and improves the best known lower bound on 81 problems.
+Keywords: Reformulation · Global constraints · MiniZinc · Mixed-integer pro-
+gramming · MIPLIB
+1
+Introduction
+Combinatorial optimization problems can be solved using a range of methods, with
+Mixed-Integer Programming (MIP) and Constraint Programming (CP) being two of the
+most prominent for modelling and black-box solving.
+MIP optimizes a linear objective subject to linear constraints and variable bounds,
+with some variables required to take integer values. The high-level combinatorial structure
+of a problem is often obfuscated when written as linear constraints required for MIP. For
+instance, a scheduling problem can be formulated using one binary variable for each
+arXiv:2612.25630v1  [cs.AI]  15 Dec 2026
+
+
+--- Page 2 ---
+2
+J. J. Dekker et al.
+job and each time step, and constraints that link the jobs through the time steps. This
+modelling conceals the scheduling structure.
+The choice of formulation strongly affects the performance of MIP solvers. Poor
+linear formulations, such as big-M logical constraints, can have weak linear programming
+(LP) relaxation bounds, severely hindering search progress. In scheduling, fractional
+solutions can divide the execution of a task across multiple machines or time steps, filling
+in excess capacity not realizable in practice.
+In contrast, global constraints in CP describe a combinatorial structure that can be
+exploited by whichever subroutine a solver implements internally, instead of prescribing
+one particular linear formulation as in MIP. The disjunctive global constraint prohibits
+tasks from being executed at the same time. Writing one global constraint is all that is
+required to declare this scheduling structure. By using global constraints, CP models are
+generally more expressive and more solver-agnostic than MIP models.
+There has been considerable work on how to linearize global constraints effectively [4].
+Using these linearizations, modern CP modelling languages, such as MiniZinc [21],
+can automatically create strong MIP models from high-level CP models. Recovering
+combinatorial structure from an existing MIP model reverses this process and creates an
+alternative, high-level model. The resulting high-level model can then be solved by a CP
+solver directly or by a MIP solver, perhaps linearizing to a stronger formulation. This
+recovery also enables legacy models to be rewritten in a higher-level format.
+This paper presents a method based on Large Language Models (LLMs) to perform
+this reversal and recover high-level combinatorial structure from opaque MIP models. It is
+an agentic loop that (1) inspects a MIP model in MPS format for combinatorial structure,
+global constraints, symmetries, or opportunities for presolve reductions; (2) develops
+transformation rules that discover the combinatorial structure, symmetries, or presolving
+reductions; (3) implements the rules in a C++ reformulator that reads a MIP model in
+MPS format and outputs a MiniZinc model; (4) formalizes the rules as mathematical
+transformations in Lean, a computer proof assistant, to prove that they are sound;
+(5) applies the discovered rules to then run CP and MIP solvers (CP-SAT [24] and
+Gurobi [15]) on the resulting MiniZinc model; (6) checks every solution against the
+original MPS model in exact arithmetic with the MIPLIB tolerance; and (7) monitors
+progress and triages to cancel or pursue further by returning to step 1. The agents rely
+only on the input model, solver logs, and the knowledge stored in the LLM’s weights,
+and do not use web search, literature search, or known solutions. The rules and solution
+checker are deterministic C++ code that runs with no LLM calls.
+Running this procedure on the MIPLIB 2017 problems open as of solution file
+version 37 finds 236 rules. The rules recover global constraints such as disjunctive,
+cumulative, and diffn, break symmetries, replace continuous variables by integer
+variables without changing the optimal value, and add bounds and cuts that are proved
+sound. Experimental results show that applying the rules and solving the reformulated
+MiniZinc models closes 24 problems and, on the remaining open problems, improves the
+best known solutions on 8 problems and improves the best known lower bounds on 81
+problems. A notable result is that linearizing the recovered global constraints can tighten
+the root LP bounds in MIP solvers, demonstrating the benefits of high-level modelling
+over weak linear formulations. The reformulated models are different but equivalent to
+
+
+--- Page 3 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models
+3
+the MIPLIB models, so the results do not compare solver performance on the benchmark
+models themselves.
+2
+Related Work
+Our method draws on three lines of research: structure recovery from low-level models,
+LLMs for modelling and reformulation, and checking that reformulations are correct.
+Recovering structure. Modelling systems such as MiniZinc [21], Savile Row [23],
+and Conjure [2] compile high-level models downwards, and MiniZinc’s linearization
+library [4] turns global constraints into MIP formulations. We work in the opposite
+direction. Within MIP, structure detection has a long history. A linear program that
+is a network problem in disguise can be detected and converted into a network flow
+problem [8]. GCG reformulates a MIP by Dantzig–Wolfe decomposition and solves it
+by branch-and-price [13], and the block structure that this reformulation needs can be
+detected automatically [5]. Closer to global constraints, permutation structures in MIPs,
+which correspond to alldifferent-like assignments, can also be detected and used to
+speed up MIP solving [28]. These methods look for a fixed family of patterns, and the
+result mostly stays a linear model. A SAT counterpart detects cardinality constraints in
+CNF [7]. In CP, Model Seeker [3] learns global constraint models from sample solutions,
+and constraint acquisition [6] learns constraint networks from classified examples and
+queries to the user. Globalizer [18] analyses a model together with instance data and ranks
+candidate global constraints by sampled solutions, so its output is a list of suggestions for
+the modeller. Closest to our work, an LLM agent can reconstruct a PySAT model from a
+DIMACS CNF and check each reconstruction for equivalence with a SAT solver [12].
+It recovers a missing source model, for example to find encoder bugs or to re-encode
+the problem. This paper differs in three ways. We start from MIP rather than CNF, distil
+what the agents learn into deterministic rules that run without LLM calls, and measure
+the effect of the recovered structure on solving open MIPLIB problems.
+LLMs for modelling and reformulation. Most work on LLMs for optimization starts
+from a natural-language description of the problem, as in NL4Opt [26], OptiMUS [1],
+and FormuEvo [34]. Our input is an existing model without any description, and recent
+work also uses LLMs to improve such models. For CP, agents can improve CPMpy
+models by rewriting them and testing the variants on training instances [32], and an
+LLM-guided evolutionary algorithm can search for reformulations that improve solver
+efficiency [20]. An LLM can also propose redundant constraints for MiniZinc models,
+with Lean proofs that the model implies them [10]. For MIP, LLM agents design
+Lagrangian relaxations [29] and generate constraint handlers for a MIP solver [33].
+These approaches stay within the model’s own language. We change the language: from
+linear constraints in MPS to global constraints in MiniZinc, which both CP and MIP
+solvers can then exploit. LLM4MIP [16] shares our target of open MIPLIB problems.
+Its agents receive the MIPLIB incumbent, may search the web for problem background
+and previous attempts, and produce instance-specific heuristics, cuts, and proofs. The
+authors note that most of their lower-bound claims require human verification. Our agents
+
+
+--- Page 4 ---
+4
+J. J. Dekker et al.
+see only the MPS file and solver logs, and their output is a set of rules that runs on
+new models without LLM calls. The two are complementary: external knowledge could
+suggest further structures to add as rules under the same verification.
+Trusting the reformulation. To check that a reformulation is correct, FLARE [27]
+verifies MILP reformulations with LLM-based theorem proving, and EquivaMap [35]
+checks equivalence on solved instances with an LLM-found map between the variables.
+LeanCSP [19] formalizes CP models in Lean, proves that reformulations such as
+symmetry breaking preserve satisfiability, and translates instances to MiniZinc and other
+solver formats so that the solver results can be checked in Lean. Like LeanCSP and
+the Lean proofs of redundant constraints [10], we prove in Lean that each rule, stated
+as a mathematical transformation, is sound, but our rules act on models obtained from
+MIP models rather than on models written in Lean or MiniZinc. The C++ code that
+implements the rules is tested, not verified. Floating-point error can also invalidate solver
+results, which motivates safe bounds and exact rational MIP [22,9,11]. Each reported
+incumbent is mapped back to the original MPS model and checked in exact rational
+arithmetic against the MIPLIB tolerance, but lower bounds and optimality proofs rely on
+floating-point solvers.
+3
+LLM-Assisted Rule Discovery
+A constraint optimization model 𝑃= ⟨𝑋, 𝐷, 𝐶, 𝑓⟩is a tuple containing a set 𝑋of
+variables, a domain 𝐷(𝑥) for every variable 𝑥∈𝑋, a set 𝐶of constraints, and an objective
+function 𝑓to minimize. A MIP model has a linear objective, linear constraints, and
+integer or real interval domains. A CP model, expressed in MiniZinc, can contain global
+constraints and usually has finite integer domains. A solution of 𝑃assigns a value in
+𝐷(𝑥) to every variable 𝑥∈𝑋and satisfies every constraint in 𝐶. Let sol(𝑃) denote the
+set of all solutions of 𝑃.
+3.1
+Rules
+A rule 𝑟is a transformation on constraint optimization models specified by structural
+preconditions, a replacement for the variables, domains, constraints, or objective terms
+identified by those preconditions, and a backward map for reconstructing solutions.
+Applying a rule 𝑟to a model 𝑃= ⟨𝑋, 𝐷, 𝐶, 𝑓⟩when 𝑃satisfies its preconditions produces
+a reformulated model 𝑃′ = ⟨𝑋′, 𝐷′, 𝐶′, 𝑓′⟩. Every rule 𝑟is associated with a forward
+map
+→𝑔𝑟from assignments of 𝑋to assignments of 𝑋′ and a backward map
+←𝑔𝑟from
+assignments of 𝑋′ to assignments of 𝑋.
+Rule 𝑟is sound if, for every such model 𝑃, (1) for every 𝑠∈sol(𝑃),
+→𝑔𝑟(𝑠) ∈
+sol(𝑃′) and 𝑓′(
+→𝑔𝑟(𝑠)) ≤𝑓(𝑠), and (2) for every 𝑠′ ∈sol(𝑃′),
+←𝑔𝑟(𝑠′) ∈sol(𝑃) and
+𝑓(
+←𝑔𝑟(𝑠′)) = 𝑓′(𝑠′). Condition 1 says that every solution of the original model has an
+equal or better solution in the reformulation. Condition 2 states that every solution of
+the reformulation can be mapped back to the original model with equal cost. These two
+conditions guarantee four properties. First, 𝑃is feasible if and only if 𝑃′ is feasible, as
+Condition 1 maps a solution 𝑠of 𝑃to the solution
+→𝑔𝑟(𝑠) of 𝑃′ and Condition 2 maps a
+
+
+--- Page 5 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models
+5
+solution 𝑠′ of 𝑃′ to the solution
+←𝑔𝑟(𝑠′) of 𝑃. Second, any valid lower bound LB for 𝑃′ is
+also valid for 𝑃since every solution 𝑠of 𝑃satisfies 𝑓(𝑠) ≥𝑓′(
+→𝑔𝑟(𝑠)) ≥LB. Third, 𝑃
+is unbounded if and only if 𝑃′ is unbounded, as 𝑓′(
+→𝑔𝑟(𝑠)) ≤𝑓(𝑠) by Condition 1 and
+𝑓(
+←𝑔𝑟(𝑠′)) = 𝑓′(𝑠′) by Condition 2. Fourth, one model has an optimum if and only if the
+other does, with the same optimal value. If 𝑠′∗is optimal for 𝑃′, then for any 𝑠∈sol(𝑃),
+𝑓(
+←𝑔𝑟(𝑠′∗)) = 𝑓′(𝑠′∗) ≤𝑓′(
+→𝑔𝑟(𝑠)) ≤𝑓(𝑠), so
+←𝑔𝑟(𝑠′∗) is optimal for 𝑃. Conversely, if 𝑠∗
+is optimal for 𝑃, then for any 𝑠′ ∈sol(𝑃′), 𝑓′(
+→𝑔𝑟(𝑠∗)) ≤𝑓(𝑠∗) ≤𝑓(
+←𝑔𝑟(𝑠′)) = 𝑓′(𝑠′),
+so
+→𝑔𝑟(𝑠∗) is optimal for 𝑃′.
+Soundness preserves unboundedness, infeasibility, and optimality but not every
+feasible solution. Symmetry breaking and dominance breaking can discard solutions
+of 𝑃since Condition 1 preserves a solution of 𝑃′ with no greater cost. Composing two
+sound rules 𝑟1 and 𝑟2 is also sound, with forward map
+→𝑔=
+→𝑔𝑟2 ◦
+→𝑔𝑟1 and backward map
+←𝑔=
+←𝑔𝑟1 ◦
+←𝑔𝑟2, so applying any finite sequence of sound rules is sound by induction.
+For example, consider a rule that recovers alldifferent from an assignment
+formulation. Its preconditions match binary variables 𝑥𝑖𝑗for 𝑖∈{1, . . . , 𝑛} and 𝑗∈
+{1, . . . , 𝑚} satisfying ∑︁𝑚
+𝑗=1 𝑥𝑖𝑗= 1 for each 𝑖and ∑︁𝑛
+𝑖=1 𝑥𝑖𝑗≤1 for each 𝑗. The rule
+introduces integer variables 𝑦𝑖∈{1, . . . , 𝑚} subject to alldifferent(𝑦1, . . . , 𝑦𝑛),
+rewrites any remaining occurrences of 𝑥𝑖𝑗as ⟦𝑦𝑖= 𝑗⟧, and removes 𝑥and the matched
+linear constraints. The forward map sets each 𝑦𝑖to the unique 𝑗with 𝑥𝑖𝑗= 1. The
+backward map recovers 𝑥𝑖𝑗= ⟦𝑦𝑖= 𝑗⟧.
+3.2
+Rule discovery loop
+Algorithm 1 shows the method. Only the Agent calls use an LLM. The set R of rules is
+shared across all problems and iterations (line 1). Line 2 is a non-deterministic parallel
+for loop in which an LLM agent reformulates each original MIP model 𝑃0, starting with
+no current reformulation and no candidate rules (lines 3 and 4).
+In the discovery loop (line 5), line 6 translates 𝑃0 into MiniZinc and applies every
+matching rule in R ∪𝑅to produce a MiniZinc model 𝑃′ and its backward map
+←𝑔, using
+a deterministic C++ reformulator with no LLM calls. Line 7 runs the solvers on 𝑃′ and
+records the upper bound, lower bound, and solver log. Line 8 reconstructs solutions to 𝑃0
+from solutions of 𝑃′ using
+←𝑔and checks them against the constraints, variable bounds,
+and integrality constraints of 𝑃0. If all are feasible and either no current reformulation 𝑃
+exists yet or the agent judges that 𝑃′ improves on 𝑃overall in the upper bound, lower
+bound, and model size (line 9), lines 10 and 11 merge the rules 𝑅verified in the previous
+iteration into R and make 𝑃′ the current reformulation 𝑃. Lines 12 and 13 exit the loop
+if 𝑃proves optimality, infeasibility, or unboundedness of 𝑃0, or if the agent abandons 𝑃0
+after reading the solver log. For example, if the lower bound stalls while the search tree
+grows to millions of conflicts or nodes, the agent looks for missing global constraints, cuts,
+or symmetry breaking. If the bounds stop improving across iterations and no exploitable
+structure remains, the agent may stop the problem and redirect computing resources to
+more promising problems.
+Line 14 calls the agent to inspect 𝑃0 and 𝑃for global constraints, symmetries,
+dominance relations, or presolve reductions, and to propose candidate rules 𝑅that
+reformulate these structures. For every 𝑟∈𝑅, a correctness loop (line 16) calls the agent
+
+
+--- Page 6 ---
+6
+J. J. Dekker et al.
+Algorithm 1 AgenticGlobalizer
+Input: Set P of MIP models
+Output: Set R of matching rules
+1: R ←∅
+2: parallel for 𝑃0 ∈P do
+3:
+𝑃←none
+4:
+𝑅←∅
+5:
+repeat
+6:
+Translate 𝑃0 into MiniZinc model 𝑃′ with backward map
+←𝑔using rules in R ∪𝑅
+7:
+Solve 𝑃′
+8:
+Check solutions of 𝑃′ in 𝑃0 using
+←𝑔
+9:
+if all solutions are correct and (𝑃= none or Agent(𝑃′ improves on 𝑃)) then
+10:
+R ←R ∪𝑅
+11:
+𝑃←𝑃′
+12:
+if 𝑃0 is solved or Agent(decide to stop) then
+13:
+break
+14:
+𝑅←Agent(inspect 𝑃0 and 𝑃for unexploited structure and write candidate rules)
+15:
+for 𝑟∈𝑅do
+16:
+repeat
+17:
+Agent(formalize 𝑟,
+→𝑔𝑟, and
+←𝑔𝑟and prove soundness in Lean)
+18:
+Agent(implement 𝑟and
+←𝑔𝑟in C++)
+19:
+Agent(in a fresh context, check that Lean and C++ match 𝑟)
+20:
+until Lean validates the proof and the review passes, or attempts are exhausted
+21:
+if attempts are exhausted then
+22:
+𝑅←𝑅\ {𝑟}
+23:
+until 𝑅= ∅
+24: return R
+to formalize 𝑟,
+→𝑔𝑟, and
+←𝑔𝑟and prove soundness in Lean (line 17), and to implement 𝑟
+and
+←𝑔𝑟in C++ by matching the structures (line 18). An independent agent then confirms
+that the Lean statement and the C++ code match 𝑟, with no extra assumptions or missing
+conditions (line 19). The loop repeats until both checks pass, and discards 𝑟if attempts
+are exhausted (lines 20 to 22). The problem ends if no rule is proposed or survives
+verification (line 23), and line 24 returns R.
+3.3
+Verification and implementation
+Formal proofs. A rule 𝑟enters R only after Lean accepts its soundness proof, an
+independent agent confirms that the Lean statement and the C++ code match 𝑟, and
+the next iteration accepts the reformulation that uses 𝑟(line 9). Relying on an LLM for
+this review is the main limitation of the method, because Lean checks only the formal
+statement, not whether it matches 𝑟or the C++ code. Consequently, the implementation
+of R becomes part of every lower bound and optimality proof for 𝑃0.
+C++ implementation and exact arithmetic. The discovered rules R are collected in
+a standalone deterministic C++23 reformulator that runs with no LLM calls. Given
+
+
+--- Page 7 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models
+7
+an original MPS file 𝑃0, it parses all data in exact rational arithmetic into a sparse
+row-and-column representation and applies matching rules in R in a fixed single-pass
+order. Each rule matches only the matrix structure, coefficients, and variable domains,
+and never matches on variable or constraint names. Each detector is implemented as a
+coroutine under a time limit, and can yield when it is not making progress, leaving the
+model unchanged for the other rules. After all rules have been tried, the reformulator
+writes a MiniZinc model 𝑃′ and a corresponding backward map
+←𝑔. Rational data are
+scaled to integers on pure integer models and exported as floating-point numbers on
+mixed-integer models.
+Solution acceptance. Solutions to 𝑃′ are mapped back to 𝑃0 using the backward map
+←𝑔
+and checked in rational arithmetic. A solution is accepted when the violation of every
+linear constraint and variable bound is at most 10−6 max{1, |𝑏|}, where 𝑏is a right-hand
+side or variable bound, and every integer variable is within 10−6 of an integer. These
+conditions are at least as tight as the official MIPLIB 2017 solution checker.
+4
+Experimental Results
+We evaluate AgenticGlobalizer on open MIPLIB 2017 problems as follows.
+Problems. The problem set consists of 212 MIPLIB 2017 problems open as of solution
+file version 37 [14], the latest release when the final experiments started. Some are closed
+by LLM4MIP [16] but not yet officially validated.
+Solvers and hardware. The reformulations are solved using MiniZinc 2.11.0 [31] with
+default settings. Models with only finite domain integer variables and integer data are
+solved using both OR-Tools CP-SAT 9.15 [24] and Gurobi 13.0.0 [15]. Models with
+continuous variables, infinite domains, or fractional data are solved using Gurobi only.
+All solvers run on a computing cluster of Intel Xeon Gold 6338 servers with 64 CPUs at
+2.00 GHz and 512 GB memory. Each run gets 15 threads and 120 GB of memory.
+Agents and resource limits. The implementation uses Google Gemini 4 Neon agents
+at “high” reasoning. An orchestrator agent continuously reprioritizes the problems
+and dispatches up to 10 parallel worker agents, each tackling a single problem. The
+implementation places a limit of 3 iterations of the discovery loop (line 5) per problem.
+The first iteration aims to quickly triage each problem using a solve time limit of 60
+seconds. The second iteration tests in 2 hours whether the rules are effective or require
+a stronger reformulation. The third iteration is the final evaluation over 24 hours. The
+agents monitor progress by checking the solver logs every 2 hours and cancelling if the
+search seems to stall.
+4.1
+Discovered rules and model transformation
+The discovery loop finds 236 deterministic rules across four categories. For each category,
+Table 1 shows the number of rules, how many apply to two or more, one, or no problems
+(as they are superseded), and the number of problems where any rule applies.
+
+
+--- Page 8 ---
+8
+J. J. Dekker et al.
+Table 1. The number of rules discovered by category and their applicability.
+Applied in problems
+Category
+Rules
+≥2
+1
+0
+Problems matched
+Global constraints
+27
+9
+11
+7
+41
+Symmetry and dominance breaking
+30
+10
+8
+12
+100
+Presolve, variable, and domain reductions
+119
+83
+15
+21
+210
+Valid bounds, cuts, and unboundedness
+60
+32
+13
+15
+153
+The reformulator is run on a single thread with a time limit of 1,000 seconds for
+every problem. Of the 212 problems, 210 finish reformulating within the time limit, with
+a median runtime of 6.65 seconds. Across the 210 reformulated models, 181 of the 236
+rules apply at least once, and the remaining 55 are superseded by stronger rules discovered
+later. A median of 10 rules apply to each reformulated model. Overall, 11 distinct global
+constraints appear across 42 reformulated models, including table, diffn, cumulative,
+disjunctive, subcircuit, and element. Table 1 counts 41 of these models, as
+neos-3634244-kauru receives its only global constraint, value_precede_chain,
+from a symmetry breaking rule.
+Compared to the original MPS models, the 210 reformulated MiniZinc models before
+linearization contain a median of 6.8% fewer variables and 11.4% fewer linear constraints,
+halving the variables on 36 models and the linear constraints on 66. Although MiniZinc’s
+linearization adds auxiliary variables and rows, Gurobi’s presolve removes them again.
+Across the 192 models that finish presolve, the resulting models contain a median of
+17.0% fewer variables, 16.6% fewer rows, and 19.9% fewer nonzeros than the original
+MPS models.
+Gurobi is run on all 210 reformulated models. CP-SAT is run on 81 of the 210
+reformulated models, comprising 38 with finite domains and integer data in their original
+model and 43 that become finite-domain integer models with integer data after the applied
+rules eliminate all continuous variables.
+4.2
+Finding best known results
+Table 2 lists the 24 problems closed, of which 21 are optimal, 2 are infeasible, and 1 is
+unbounded. Gurobi closes 12 problems. CP-SAT closes 11 problems, of which 6 take
+under 7 seconds. Once one solver closes a problem, the agent stops the other, so these
+counts do not show what the other solver could have closed. The presolve rules close one
+more problem, supportcase35, in under 0.1 seconds, showing that it is unbounded by
+finding a feasible point and an unbounded direction over the continuous variables where
+the objective improves indefinitely.
+AgenticGlobalizer finds improved solutions to 8 of the 188 open problems in a
+comparison against the best known solution (BKS) from the official MIPLIB 2017
+version 37 results and from LLM4MIP [16]. The method also finds improved lower
+bounds to 81 of the remaining problems when compared against the official MIPLIB
+records and LLM4MIP or its 10-hour COPT baseline [16]. Overall, 83 open problems
+
+
+--- Page 9 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models
+9
+Table 2. The closed problems, grouped by whether LLM4MIP also closes them.
+Problem
+Structure
+Solver
+Time (s)
+Outcome
+Open in LLM4MIP (13 problems)
+gmut-76-50
+Presolve
+Gurobi
+50,763.0
+−1.4 × 107
+graph40-20-1rand
+Cuts, presolve
+CP-SAT
+1.5
+−15
+hgms30
+Presolve
+Gurobi
+1,677.9
+−4.4 × 104
+hgms62
+Presolve
+Gurobi
+3,679.9
+−4.5 × 104
+milo-v12-6-r1-75-1
+Presolve
+Gurobi
+84,925.0
+1.2 × 106
+neos-3603137-hoteo
+Symmetry, presolve
+CP-SAT
+3,861.4
+Infeasible
+ns1828997
+Dominance, cuts
+Gurobi
+9,755.7
+8
+sing5
+Symmetry, cuts
+Gurobi
+5,115.7
+1.9 × 107
+snp-06-004-052
+Presolve
+Gurobi
+262.4
+1.9 × 109
+snp-10-004-052
+Presolve
+Gurobi
+536.3
+5.9 × 109
+tokyometro
+table
+Gurobi
+7,201.1
+8,263.1
+xmas10
+subcircuit
+CP-SAT
+6,257.7
+−497
+xmas10-2
+subcircuit
+CP-SAT
+5,884.3
+−497
+Closed by LLM4MIP (11 problems)
+allcolor58
+table, presolve
+Gurobi
+44.3
+42
+bppc6-06
+cumulative
+CP-SAT
+2,731.3
+208
+fhnw-binpack4-58
+diffn_k, cumulative
+CP-SAT
+0.9
+Infeasible
+neos-2978205-isar
+Presolve
+Gurobi
+2.0
+−11.9
+neos-3009394-lami
+alldifferent
+CP-SAT
+0.8
+5.5
+neos-3682128-sandon
+disjunctive, symmetry
+CP-SAT
+0.9
+3.5 × 107
+neos-4360552-sangro
+table, alldifferent_except_0
+CP-SAT
+6.5
+−8
+pizza27i
+Presolve
+CP-SAT
+4.1
+7.0 × 105
+proteindesign121hz512p19
+table
+CP-SAT
+157.6
+3,382
+supportcase31
+Presolve
+Gurobi
+16,157.4
+−3.7 × 106
+supportcase35
+Unbounded ray
+Presolve
+< 0.1
+Unbounded
+improve at least one bound and 6 improve both. No bounds are obtained on 12 problems
+within the time limit.
+4.3
+Comparison against LLM4MIP
+AgenticGlobalizer and LLM4MIP [16] show complementary strengths on the open prob-
+lems. AgenticGlobalizer closes 13 problems left open by LLM4MIP, while LLM4MIP
+closes 37 problems left open by AgenticGlobalizer, 4 of which rely on floating-point
+tolerances (see Section 4.5). On the 151 problems left open by both methods, Agentic-
+Globalizer obtains stronger lower bounds more often (94 against 49), whereas LLM4MIP
+obtains stronger upper bounds more often (96 against 19). The difference in strength may
+be due to their scope. LLM4MIP uses literature search, incumbent solutions from version
+36 of the MIPLIB 2017 solutions, and custom code written for each problem, which
+allows it to use known solutions and heuristics that AgenticGlobalizer does not have.
+4.4
+Root LP bounds after linearization
+Linearizing the recovered global constraints can substantially tighten the root LP bound
+but also worsen it. Table 3 shows these two cases on six closed problems that cover a
+few common global constraints, including alldifferent, alldifferent_except_0,
+cumulative, disjunctive, element, subcircuit, and table.
+Linearizing neos-3682128-sandon with all rules except the disjunctive schedul-
+ing rule closes only 7.1% of the root LP gap. Additionally enabling the disjunctive
+
+
+--- Page 10 ---
+10
+J. J. Dekker et al.
+Table 3. Root LP bounds of the original model (LBMPS) and the linearized reformulation (LBMZN)
+against the optimal value 𝑧∗, with gap closed defined as 100(LBMZN −LBMPS)/(𝑧∗−LBMPS).
+Problem
+LBMPS
+LBMZN
+𝑧∗
+Gap closed (%)
+neos-3682128-sandon
+1.13 × 107
+3.33 × 107
+3.47 × 107
+94.0
+neos-4360552-sangro
+−29.50
+−11.00
+−8
+86.0
+tokyometro
+3,488.40
+5,562.97
+8,263.1
+43.4
+bppc6-06
+200.63
+201.00
+208
+5.0
+neos-3009394-lami
+0.64
+0.81
+5.5
+3.4
+xmas10
+−535.63
+−537.01
+−497
+−3.6
+rule raises the gap closed to 94.0%. On bppc6-06, neos-3009394-lami, and xmas10,
+the root LP stays weak, but CP-SAT closes all three problems using dedicated propagators
+for cumulative, alldifferent, and subcircuit respectively. On xmas10, the gap
+closed is negative because MiniZinc’s linearization of subcircuit produces a weaker
+root LP than the original single-commodity flow formulation.
+4.5
+Solution checking and tolerance discrepancies
+Feasible solutions are found in 180 of the 212 open problems. The best solution for each
+of these 180 models is mapped back to the original MPS model and checked in exact
+rational arithmetic, together with the exact unbounded ray on supportcase35. Of these
+180 reconstructed solutions, 99 have zero violation and 81 pass the MIPLIB tolerance of
+10−6 max{1, |𝑏|}, where 𝑏is the corresponding right-hand side or variable bound.
+Checking the official MIPLIB 2017 version 37 solutions in exact rational arithmetic
+also exposes errors in published lower bounds from LLM4MIP and its 10-hour COPT
+baseline [16]. LLM4MIP’s lower bounds exceed the objective value of known solutions on
+neos-4292145-piako and gasprod1-1. Furthermore, lower bounds from the 10-hour
+COPT baseline exceed known solutions on proteindesign121hz512p19, shs1014,
+and shs1042. All five values are excluded from the lower-bound comparisons in our
+paper.
+Exact arithmetic also reveals seven problems where exact feasibility differs from
+feasibility under floating-point tolerances. On five Genus problems, the MPS file
+stores 1/3 as 0.333333333333333, causing some integer assignments to violate linear
+constraints by 10−15. In exact arithmetic, this increases the optimal value from −21
+to −19 on genus-sym-grafo5708-48 and from −23 to −21 on genus-g31-8 and
+genus-sym-g31-8, while the other two Genus problems remain open. LLM4MIP
+reports the first three Genus problems as closed. We exclude them from Table 2 because
+MIPLIB’s 10−6 tolerance accepts those assignments, yielding superoptimal objective
+values of −21 and −23.
+On the remaining two of the seven problems, a Farkas ray proves that gasprod1-1 is
+infeasible in exact arithmetic, even though its official solution of 291.52 passes tolerances,
+which is the fourth problem that LLM4MIP closes under floating-point tolerances. On
+neos-4232544-orira, rounding the integer variables of its official solution to exact
+integers violates 117 constraints by up to 25, even though the unrounded solution passes
+the official MIPLIB checker.
+
+
+--- Page 11 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models
+11
+5
+Highlighted Recovered Structures
+Each subsection below presents one discovered rule (Section 3.1): the structure in the
+original MIP model, the CP model that replaces it, and the maps between their solutions.
+5.1
+From preemptive scheduling to disjunctive via dominance
+This rule detects a time-indexed single-machine scheduling structure that allows preemp-
+tion, where jobs can pause and resume. When it can prove that some optimal schedule
+never preempts, the rule replaces it by disjunctive. On neos-3682128-sandon, the
+rule rewrites 4 schedules with 60 jobs into disjunctive and removes 7,676 variables
+and 13,620 rows. CP-SAT closes the problem with optimal objective 3.47 × 107 in 0.9 s,
+while COPT’s lower bound is only 2.15 × 107 [16].
+Original model. Consider a time-indexed single-machine scheduling MIP [30] with a
+nonempty finite set 𝐽of jobs and 𝑇≥2 time steps. Each job 𝑗∈𝐽has a fixed integer
+duration 𝑑𝑗∈{2, . . . ,𝑇}, an integer deadline ℓ𝑗∈{0, . . . ,𝑇}, which may be a variable,
+and a binary selection variable 𝑦𝑗. Binary variables 𝑐𝑗𝑡indicate whether job 𝑗runs in
+step 𝑡, and binary variables 𝑢𝑡, for 𝑡≥2, detect setups: step 𝑡is busy and step 𝑡−1 is idle
+or runs another job. The rule replaces only 𝑐and 𝑢, which appear only in the constraints
+and objective below, while 𝑦, ℓ, and other variables may appear elsewhere.
+The machine constraints are
+𝑇
+∑︁
+𝑡′=1
+𝑐𝑗𝑡′ = 𝑑𝑗𝑦𝑗
+∀𝑗∈𝐽,
+(duration)
+𝑡𝑐𝑗𝑡≤ℓ𝑗
+∀𝑗∈𝐽, 𝑡∈{1, . . . ,𝑇},
+(deadline)
+∑︁
+𝑖∈𝐽
+𝑐𝑖𝑡≤1
+∀𝑡∈{1, . . . ,𝑇},
+(machine capacity)
+𝑢𝑡≥𝑐𝑗𝑡−𝑐𝑗,𝑡−1
+∀𝑗∈𝐽, 𝑡∈{2, . . . ,𝑇}.
+(setup)
+The first constraint does not force consecutive steps, so the MIP allows preemption. The
+minimized objective contains the scheduling terms ∑︁𝑇
+𝑡=2 𝛾𝑢𝑡+ ∑︁
+𝑗∈𝐽
+∑︁𝑇
+𝑡=1(𝛼−𝛽𝑡)𝑐𝑗𝑡
+with setup penalty 𝛾∈Z+, base step cost 𝛼∈Z, and late-step reward 𝛽∈Z≥0.
+Dominance argument. As 𝛾> 0, we can set 𝑢𝑡= max𝑗∈𝐽max(0, 𝑐𝑗𝑡−𝑐𝑗,𝑡−1) for 𝑡≥2
+at no extra cost, so 𝑢𝑡= 1 exactly at setups. Suppose a selected job 𝑗is preempted, so
+its steps form at least two maximal blocks (runs). Let 𝑊= [𝑡1, 𝑡2] be its first run, of
+length 𝑤, and 𝑡3 > 𝑡2 + 1 the start of its next run. The gap 𝐻= [𝑡2 + 1, 𝑡3 −1] has length
+ℎ≥1, 𝑚≤ℎbusy steps, and no step of 𝑗. An exchange swaps 𝑊and 𝐻: 𝑊moves to
+[𝑡3 −𝑤, 𝑡3 −1] and 𝐻to [𝑡1, 𝑡3 −𝑤−1]. Durations and capacity are kept, and deadlines
+hold as 𝐻moves earlier and 𝑊ends before 𝑡3 ≤ℓ𝑗. The number of runs drops, as 𝑊
+joins the next run of 𝑗and the rigid shift of 𝐻splits no other run. The cost does not
+increase. 𝑊moves ℎsteps later and the 𝑚busy steps of 𝐻move 𝑤steps earlier, so the
+linear cost changes by 𝛽𝑤(𝑚−ℎ) ≤0. For setups, only the block boundaries change.
+The setup at 𝑡3 moves to 𝑡3 −𝑤, and a setup at 𝑡1 afterwards needs a busy first step of 𝐻
+and 𝑡1 ≥2, so 𝑡1 and 𝑡2 + 1 were both setups before. Repeating the exchange thus ends in
+a non-preemptive schedule of no greater cost.
+
+
+--- Page 12 ---
+12
+J. J. Dekker et al.
+CP model. The rule replaces all 𝑐𝑗𝑡and 𝑢𝑡by start times 𝑥𝑗∈{1, . . . ,𝑇−𝑑𝑗+ 1}
+with deadlines (𝑦𝑗= 1) ⇒(𝑥𝑗+ 𝑑𝑗−1 ≤ℓ𝑗) and disjunctive(︁(𝑥𝑗) 𝑗∈𝐽, (𝑑𝑗𝑦𝑗) 𝑗∈𝐽
+)︁,
+where unselected jobs have duration 0. Without preemption, setups occur only at job
+starts: each selected job with 𝑥𝑗≥2 causes exactly one, and disjunctive keeps the
+start steps of selected jobs distinct. With 𝛼−𝛽𝑡summed over the 𝑑𝑗steps of each job,
+these (𝑐, 𝑢) terms become
+∑︁
+𝑗∈𝐽
+𝑦𝑗
+(︁𝛾⟦𝑥𝑗≥2⟧+ 𝑑𝑗𝛼−𝛽𝑑𝑗𝑥𝑗−𝛽𝑑𝑗(𝑑𝑗−1)/2)︁,
+linearizing 𝑦𝑗⟦𝑥𝑗≥2⟧with a binary indicator and 𝑦𝑗𝑥𝑗via standard big-M bounds.
+Maps. The forward map applies exchanges until no job is preempted, then sets 𝑥𝑗to
+the start step of each selected job and to 1 for each unselected job. The backward map
+recovers
+𝑐𝑗𝑡= ⟦𝑦𝑗= 1⟧∧⟦𝑥𝑗≤𝑡≤𝑥𝑗+ 𝑑𝑗−1⟧,
+𝑢𝑡=
+⋁︂
+𝑗∈𝐽
+(︁⟦𝑦𝑗= 1⟧∧⟦𝑥𝑗= 𝑡⟧)︁
+∀𝑡∈{2, . . . ,𝑇}.
+5.2
+Replacing MIP symmetry breaking with value_precede_chain
+In graph- and face-colouring MIPs, interchangeable labels (colours) create many symmet-
+ric copies of every solution. Modellers often break this symmetry with a linear ordering
+chain on label-usage variables [25]. This chain orders labels by usage, which conflicts
+with the stronger CP constraint ordering them by first appearance, so the rule replaces the
+chain by the CP constraint and restores the chain during solution reconstruction. CP-SAT
+proves the optimum −21 in exact arithmetic for genus-g31-8 and genus-sym-g31-8
+in 114.1 s and 16.9 s. COPT’s 10-hour lower bound on the original model is −27 [16].
+These two results are not counted as closures in Table 2 because MIPLIB’s floating-point
+tolerances admit a −23 solution (Section 4.5).
+Original model. Consider 𝐸items 𝑒assigned 𝐾labels 𝑘via binary assignment variables
+𝑎𝑘,𝑒with ∑︁𝐾
+𝑘=1 𝑎𝑘,𝑒= 1 for each item 𝑒. Let 𝑛𝑘= ∑︁𝐸
+𝑒=1 𝑎𝑘,𝑒denote the number of items
+with label 𝑘. Binary usage variables 𝑢𝑘satisfy 𝛼𝑢𝑘≤𝛽𝑛𝑘for constants 𝛼, 𝛽> 0, so label
+𝑘is used (𝑢𝑘= 1) only if 𝑛𝑘≥𝛼/𝛽, and a linear ordering chain 𝑢1 ≥𝑢2 ≥· · · ≥𝑢𝐾
+puts the used labels first. The rule also applies when the usage variables or the chain are
+absent. Independently of the chain, the model can contain guarded equalities: each tuple
+(𝑒1, 𝑒2, 𝑦, 𝑝) in a given set 𝑇, with binary variable 𝑦and constant 𝑝∈{0, 1}, requires
+(𝑦= 𝑝) ⇒(𝑎𝑘,𝑒1 = 𝑎𝑘,𝑒2) for each label 𝑘, encoded as 2𝐾big-M constraints. Renaming
+labels leaves these constraints unchanged.
+CP model. The rule folds 𝑎𝑘,𝑒into integer label variables ℓ𝑒∈{1, . . . , 𝐾}, where ℓ𝑒= 𝑘
+exactly when 𝑎𝑘,𝑒= 1, rewrites remaining occurrences of 𝑎𝑘,𝑒as ⟦ℓ𝑒= 𝑘⟧, and restricts
+each domain 𝐷(ℓ𝑒) to respect any tighter bounds on 𝑎𝑘,𝑒. The counts 𝑛𝑘∈{0, . . . , 𝐸}
+satisfy global_cardinality(︁(ℓ1, . . . , ℓ𝐸), (1, . . . , 𝐾), (𝑛1, . . . , 𝑛𝐾))︁. Each usage con-
+straint tightens to ⌈𝛼/𝛽⌉𝑢𝑘≤𝑛𝑘as 𝑛𝑘is integer. Each guarded equality becomes the
+
+
+--- Page 13 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models
+13
+single constraint (𝑦= 𝑝) ⇒(ℓ𝑒1 = ℓ𝑒2). If renaming labels in 𝑎, 𝑢, and 𝑛together leaves
+the chain-free model unchanged, the rule replaces the chain by value_precede_chain
+[17], which requires each label 𝑘+ 1 to appear in ℓonly after label 𝑘first appears. If
+only some labels are interchangeable, the rule keeps the chain and posts this constraint
+within each group of two or more labels with identical bounds, objective coefficients, and
+linear constraints. This variant requires that ℓappears in no global constraint other than
+global_cardinality and that no linear constraint on 𝑎or 𝑛other than the assignment
+rows mixes two labels. A usage constraint contains 𝑢𝑘, which belongs to label 𝑘only, so
+labels with usage variables form groups of one and are never renamed.
+Maps. The forward map renumbers labels in order of first appearance in ℓ1, . . . , ℓ𝐸, puts
+unused labels last, and permutes 𝑢and 𝑛to match. This satisfies value_precede_chain,
+and by the symmetry condition it keeps all other constraints and the cost. For a CP solution
+ℓsol without usage variables, the backward map sets 𝑎𝑘,𝑒= ⟦ℓsol
+𝑒
+= 𝑘⟧directly. With
+usage variables 𝑢sol, the backward map must restore the chain. It renumbers the labels
+in descending order of 𝑢sol
+𝑘, so the used labels come first, and applies this permutation
+to ℓsol, 𝑢sol, and 𝑛sol. It then sets 𝑎from the renumbered ℓ, and all other constraints
+and the cost stay unchanged. In the partial variant, the forward map renumbers by first
+appearance within each group and permutes 𝑛to match, and the backward map sets 𝑎
+directly, as the chain is kept.
+5.3
+Hidden periodic scheduling and implied cumulative
+Cyclic scheduling MIPs repeat a schedule every period of 𝑇> 1 time steps. Some hide
+this period behind integer division by 𝑇, and encode the resource capacity with big-M
+constraints over pairs of tasks instead of a time-indexed matrix. The rule recovers the
+time within the period and adds implied cumulative constraints. On nag, the recovered
+cumulative constraints let CP-SAT raise the best known lower bound by 39%, from
+550.54 [16] to 765, by CP propagation alone, as the root LP bound stays at 465.
+Original model. Each task 𝑖∈𝐼has an integer start time 𝑥𝑖, a demand ℎ𝑖≥0, and an
+integer 𝑑𝑖≥0, such that the task occupies 𝑑𝑖+ 1 steps. The MIP first splits 𝑥𝑖into a
+period number 𝑞𝑖= ⌊𝑥𝑖/𝑇⌋and a phase 𝑜𝑖= 𝑥𝑖−𝑇𝑞𝑖∈{0, . . . ,𝑇−1}, the time within
+the period. It states this with 𝑇𝑞𝑖≤𝑥𝑖and either 𝑥𝑖−𝑇𝑞𝑖≤𝑇−1, which keeps the
+phase in the period, or, for a task with 𝑑𝑖> 0, the stronger 𝑥𝑖+ 𝑑𝑖−𝑇𝑞𝑖≤𝑇, which
+bounds the end of the task. It then encodes the resource capacity through overlaps. Task
+𝑖occupies the interval [𝑜𝑖, 𝑜𝑖+ 𝑑𝑖], and for each ordered pair (𝑖, 𝑗) of distinct tasks, a
+binary variable 𝑣𝑖𝑗satisfies
+𝑜𝑖−𝑜𝑗−𝑑𝑗≤𝑀2𝑣𝑖𝑗
+and
+𝑜𝑗−𝑜𝑖+ 𝑑𝑗+ 𝑀1𝑣𝑖𝑗≤𝑀1 −1
+for big-M constants 𝑀1 and 𝑀2. As all terms are integer, 𝑣𝑖𝑗= 0 exactly when 𝑜𝑖≤𝑜𝑗+𝑑𝑗,
+that is, 𝑖starts before 𝑗ends, so 𝑣𝑖𝑗= 𝑣𝑗𝑖= 0 exactly when the intervals of 𝑖and 𝑗
+overlap. Load variables ℓ𝑖with ℎ𝑖≤ℓ𝑖≤𝑈, for a shared capacity 𝑈≥0, satisfy the
+accumulation constraints ℓ𝑖≥ℓ𝑗+ ℎ𝑖−𝑀3(𝑣𝑖𝑗+ 𝑣𝑗𝑖), for a big-M constant 𝑀3, which are
+active when tasks 𝑖and 𝑗overlap. Finally, and independently of the schedule, the model
+
+
+--- Page 14 ---
+14
+J. J. Dekker et al.
+contains mode selections: 𝐾binary variables 𝑦1, . . . , 𝑦𝐾with ∑︁𝐾
+𝑘=1 𝑦𝑘= 1 choose one
+of the integers 𝑎1, . . . , 𝑎𝐾as the value 𝑤= ∑︁𝐾
+𝑘=1 𝑎𝑘𝑦𝑘, where 𝑤may appear in side
+constraints, eliminated 𝑦𝑘appear nowhere else, and any 𝑦𝑘appearing outside is kept via
+𝑦𝑘= ⟦𝑐= 𝑘⟧for the chosen mode 𝑐∈{1, . . . , 𝐾}.
+CP model. For the period split, the rule selects the period 𝑇shared by the most pairs
+(𝑥𝑖, 𝑞𝑖), provided that at least five pairs share this period. It introduces phase variables
+𝑜𝑖∈{0, . . . ,𝑇−1} with 𝑜𝑖= 𝑥𝑖−𝑇𝑞𝑖, substitutes 𝑜𝑖for 𝑥𝑖−𝑇𝑞𝑖throughout, and adds
+𝑞𝑖≤𝑞𝑗for each constraint 𝑥𝑖≤𝑥𝑗in the model, as division by 𝑇keeps the order. For
+the capacity, the rule keeps the big-M and accumulation constraints, and adds
+cumulative(︁(𝑜𝑖)𝑖∈𝐼, (𝑑𝑖+ 1)𝑖∈𝐼, (ℎ𝑖)𝑖∈𝐼,𝑈)︁.
+Read each accumulation constraint for (𝑖, 𝑗) as “𝑗precedes 𝑖in the load order”. The
+cumulative constraint is implied if every pair of distinct tasks has such a constraint and
+these orders have no cycle, so they order all tasks. Take the tasks active at a time 𝑡in
+this order, 𝑖1, . . . , 𝑖𝑛. They overlap pairwise, so each ℓ𝑖𝑝≥ℓ𝑖𝑝−1 + ℎ𝑖𝑝is active, and with
+ℓ𝑖1 ≥ℎ𝑖1 the sum gives ∑︁𝑛
+𝑝=1 ℎ𝑖𝑝≤ℓ𝑖𝑛≤𝑈. Each mode selection becomes an integer
+mode choice 𝑐with table(︁(𝑐, 𝑤), {(1, 𝑎1), . . . , (𝐾, 𝑎𝐾)})︁, and mode selections with
+the same values 𝑎1, . . . , 𝑎𝐾share one table.
+Maps. Because the new variables are defined from the original ones and cumulative is
+implied, both maps are direct. The forward map sets 𝑜𝑖= 𝑥𝑖−𝑇𝑞𝑖, and 𝑐= 𝑘for the 𝑘
+with 𝑦𝑘= 1. The backward map sets 𝑦𝑘= ⟦𝑐= 𝑘⟧and drops 𝑜and 𝑐.
+5.4
+Collapsing distinct flow encodings into subcircuit
+Different MIP formulations of the same combinatorial problem can collapse to one
+CP model when a global constraint expresses the structure directly. The problems
+xmas10 and xmas10-2 encode an induced path problem on a grid with two different
+single-commodity flows, which one rule reduces to a subcircuit model. CP-SAT
+closes both at −497, in 6,257.7 s and 5,884.3 s, where LLM4MIP leaves [−507, −497]
+and [−515, −497].
+Original model. Consider an undirected grid graph 𝐺= (𝑉, 𝐸) with neighbour sets
+𝑁(𝑣) and two non-adjacent corners 𝑜, 𝑡∈𝑉. Binary variables 𝑥𝑣select vertices, with
+𝑥𝑜= 𝑥𝑡= 1, to minimize −∑︁
+𝑣∈𝑉𝑥𝑣. Degree constraints give each selected vertex
+other than 𝑜and 𝑡exactly two selected neighbours, through 2𝑥𝑣+ ∑︁
+𝑤∈𝑁(𝑣) 𝑥𝑤≤4 and
+∑︁
+𝑤∈𝑁(𝑣) 𝑥𝑤−2𝑥𝑣≥0, and give 𝑜and 𝑡exactly one, through ∑︁
+𝑤∈𝑁(𝑜) 𝑥𝑤= 1 and
+∑︁
+𝑤∈𝑁(𝑡) 𝑥𝑤= 1. The selected vertices thus form an induced path from 𝑜to 𝑡, a path
+without edges between non-consecutive vertices, plus any number of separate cycles. For
+each edge {𝑢, 𝑤} ∈𝐸, continuous flows 𝑞𝑢𝑤, 𝑞𝑤𝑢∈[0, 𝐴], for an arc capacity 𝐴, exclude
+these cycles: each selected vertex must receive flow from a corner, and a separate cycle
+contains no corner. Vertex capacities ∑︁
+𝑤∈𝑁(𝑣) (𝑞𝑣𝑤+ 𝑞𝑤𝑣) ≤𝐾𝑥𝑣, for a constant 𝐾, force
+zero flow on unselected vertices. xmas10-2 uses a single-corner flow: only 𝑜sends flow,
+and every selected vertex 𝑣≠𝑜keeps one unit of net inflow through an equality balance.
+
+
+--- Page 15 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models
+15
+xmas10 uses a two-corner flow: both corners can send flow, every selected interior vertex
+keeps one unit of net inflow through a big-M inequality that is active when 𝑥𝑣= 1, and 𝑡
+receives one unit of incoming flow.
+CP model. The rule recovers 𝐺from the flow variables and checks that 𝐴and 𝐾are large
+enough for the reconstructed arc and total vertex flows. It introduces a successor variable
+succ𝑣for every vertex not fixed to 0 and fixes succ𝑡= 𝑜. Each other domain is the set of
+neighbours of 𝑣in 𝐺not fixed to 0 and 𝑣itself if 𝑥𝑣can be 0, with (succ𝑣= 𝑣) ⇔(𝑥𝑣= 0).
+The rule posts subcircuit(succ) in place of all flow variables and constraints, and
+keeps the degree constraints. This constraint makes the selected vertices one circuit,
+and succ𝑡= 𝑜closes the path from 𝑜to 𝑡into this circuit, so no separate cycle remains.
+The grid 𝐺is bipartite with sides 𝑉0 ∋𝑜and 𝑉1, and a path from 𝑜to 𝑡alternates
+between them, so the rule adds the parity constraint ∑︁
+𝑣∈𝑉0 𝑥𝑣−∑︁
+𝑣∈𝑉1 𝑥𝑣= ⟦𝑡∈𝑉0⟧. For
+single-corner flow, the unit net inflows over 𝑉\ {𝑜} sum to the flow that leaves 𝑜along
+its one selected edge, which is at most 𝐴. This gives the implied bound ∑︁
+𝑣∈𝑉𝑥𝑣≤𝐴+ 1
+on xmas10-2, the only difference between the two reformulated models.
+Maps. The forward map takes the selected path 𝑜= 𝑣0, 𝑣1, . . . , 𝑣ℓ−1 = 𝑡, sets succ𝑣𝑖= 𝑣𝑖+1
+for 𝑖< ℓ−1, succ𝑡= 𝑜, and succ𝑣= 𝑣for unselected vertices, and drops the flow variables.
+The backward map follows succ from 𝑜to recover 𝑣0, . . . , 𝑣ℓ−1, and sets every flow
+not given below to 0. For single-corner flow, 𝑜sends ℓ−1 units along the path, with
+𝑞𝑣𝑖𝑣𝑖+1 = ℓ−1−𝑖for 0 ≤𝑖≤ℓ−2. For two-corner flow, the path splits at 𝑚= ⌊(ℓ−2)/2⌋.
+The corner 𝑜supplies 𝑣1, . . . , 𝑣𝑚forward, with 𝑞𝑣𝑖𝑣𝑖+1 = 𝑚−𝑖for 0 ≤𝑖< 𝑚. The corner
+𝑡supplies 𝑣𝑚+1, . . . , 𝑣ℓ−2 backward, with 𝑞𝑡𝑣ℓ−2 = ℓ−1 −𝑚and 𝑞𝑣𝑖+1𝑣𝑖= 𝑖−𝑚for
+𝑚< 𝑖≤ℓ−3, and one unit returns to 𝑡through 𝑞𝑣ℓ−2𝑡= 1.
+6
+Conclusion
+This paper shows that LLM agents can discover rules for reformulating MIP models
+in MPS format into MiniZinc models that capture combinatorial structure via global
+constraints. The rules are implemented as deterministic transformations and can be
+applied without LLM calls. Experiments show that this approach solves 24 MIPLIB 2017
+problems open as of version 37 of the official solution file, and, on the remaining open
+problems, finds improving solutions to 8 problems and improving lower bounds to 81
+problems.
+A key finding is that writing combinatorial structure as global constraints not only
+lets CP solvers exploit these structures but also yields stronger linearizations for MIP
+solvers, showing the benefit of high-level modelling and strong automated linearizations
+even on well-curated benchmarks.
+A limitation of the current framework is its reliance on agents to write and review
+the rules and code. Lean mechanically verifies every proof, which certifies the statement
+but not its implementation. Independent agents check that each statement matches the
+intended rule without extra assumptions or unintended restrictions, but this agentic review
+leaves room for claims to be misstated. Future work should address this gap, such as by
+implementing the reformulator directly in Lean or by using proof logging solvers.
+
+
+--- Page 16 ---
+16
+J. J. Dekker et al.
+References
+1. Ahmaditeshnizi, A., Gao, W., Udell, M.: OptiMUS: Scalable optimization modeling with
+(MI)LP solvers and large language models. In: Proceedings of the 41st International Conference
+on Machine Learning. Proceedings of Machine Learning Research, vol. 235, pp. 577–596
+(2024), https://proceedings.mlr.press/v235/ahmaditeshnizi24a.html
+2. Akgün, Ö., Frisch, A.M., Gent, I.P., Jefferson, C., Miguel, I., Nightingale, P.: Conjure:
+Automatic generation of constraint models from problem specifications. Artificial Intelligence
+310, 103751 (2022). https://doi.org/10.1016/j.artint.2022.103751
+3. Beldiceanu, N., Simonis, H.: A model seeker: Extracting global constraint models from
+positive examples. In: Principles and Practice of Constraint Programming. Lecture Notes in
+Computer Science, vol. 7514, pp. 141–157. Springer (2012). https://doi.org/10.1007/
+978-3-642-33558-7_13
+4. Belov, G., Stuckey, P.J., Tack, G., Wallace, M.: Improved linearization of constraint pro-
+gramming models. In: Principles and Practice of Constraint Programming. Lecture Notes in
+Computer Science, vol. 9892, pp. 49–65. Springer (2016). https://doi.org/10.1007/
+978-3-319-44953-1_4
+5. Bergner, M., Caprara, A., Ceselli, A., Furini, F., Lübbecke, M.E., Malaguti, E., Traversi, E.: Au-
+tomatic Dantzig–Wolfe reformulation of mixed integer programs. Mathematical Programming
+149(1–2), 391–424 (2015). https://doi.org/10.1007/s10107-014-0761-5
+6. Bessiere, C., Koriche, F., Lazaar, N., O’Sullivan, B.: Constraint acquisition. Artificial Intelli-
+gence 244, 315–342 (2017). https://doi.org/10.1016/j.artint.2015.08.001
+7. Biere, A., Le Berre, D., Lonca, E., Manthey, N.: Detecting cardinality constraints in CNF.
+In: Theory and Applications of Satisfiability Testing (SAT 2014). Lecture Notes in Com-
+puter Science, vol. 8561, pp. 285–301. Springer (2014). https://doi.org/10.1007/
+978-3-319-09284-3_22
+8. Bixby, R.E., Cunningham, W.H.: Converting linear programs to network problems. Mathemat-
+ics of Operations Research 5(3), 321–357 (1980). https://doi.org/10.1287/moor.5.3.
+321
+9. Cook, W., Koch, T., Steffy, D.E., Wolter, K.: A hybrid branch-and-bound approach for exact
+rational mixed-integer programming. Mathematical Programming Computation 5(3), 305–344
+(2013). https://doi.org/10.1007/s12532-013-0055-6
+10. Danzinger, P., Musliu, N.: From LLM suggestions to Lean proofs: Verified redundant
+constraints for MiniZinc. In: Principles and Practice of Constraint Programming. LIPIcs,
+vol. 379, pp. 17:1–17:19. Schloss Dagstuhl – Leibniz-Zentrum für Informatik (2026). https:
+//doi.org/10.4230/LIPIcs.CP.2026.17
+11. Eifler, L., Gleixner, A.: A computational status update for exact rational mixed integer
+programming. Mathematical Programming 197(2), 793–812 (2023). https://doi.org/10.
+1007/s10107-021-01749-5
+12. Fichte, J.K., Szeider, S.: Reverse-engineering constraint models from CNFs: An agentic
+approach. In: Proceedings of the 17th Workshop on Pragmatics of SAT (PoS 2026). CEUR
+Workshop Proceedings, vol. 4289, pp. 99–109 (2026), https://ceur-ws.org/Vol-4289/
+paper8.pdf
+13. Gamrath, G., Lübbecke, M.E.: Experiments with a generic Dantzig–Wolfe decomposition for
+integer programs. In: Experimental Algorithms. Lecture Notes in Computer Science, vol. 6049,
+pp. 239–252. Springer (2010). https://doi.org/10.1007/978-3-642-13193-6_21
+14. Gleixner, A., Hendel, G., Gamrath, G., Achterberg, T., Bastubbe, M., Berthold, T., Christophel,
+P., Jarck, K., Koch, T., Linderoth, J., Lübbecke, M., Mittelmann, H.D., Ozyurt, D., Ralphs,
+T.K., Salvagnin, D., Shinano, Y.: MIPLIB 2017: Data-driven compilation of the 6th mixed-
+integer programming library. Mathematical Programming Computation 13(3), 443–490 (2021).
+https://doi.org/10.1007/s12532-020-00194-3, https://miplib.zib.de
+
+
+--- Page 17 ---
+AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models
+17
+15. Gurobi Optimization, LLC: Gurobi Optimizer Reference Manual (2026), https://www.
+gurobi.com
+16. Huang, Y., Gao, W., Ge, D., Udell, M., Ye, Y.: How much can large language models help
+solve MIPs? (2026), arXiv preprint arXiv:2611.38194
+17. Law, Y.C., Lee, J.H.M.: Global constraints for integer and set value precedence. In: Principles
+and Practice of Constraint Programming. Lecture Notes in Computer Science, vol. 3258, pp.
+362–376. Springer (2004). https://doi.org/10.1007/978-3-540-30201-8_28
+18. Leo, K., Mears, C., Tack, G., Garcia de la Banda, M.: Globalizing constraint models. Artificial
+Intelligence 302, 103599 (2022). https://doi.org/10.1016/j.artint.2021.103599
+19. Manrique, P., Szeider, S.: LeanCSP: A framework for certifying constraint reformulation and
+solving in Lean (2026), arXiv preprint arXiv:2607.28459
+20. Michailidis, K., Tsouros, D., Dang, N., Guns, T.: LLM-guided evolutionary search for constraint
+model reformulation to improve solver efficiency (2026), arXiv preprint arXiv:2607.28268
+21. Nethercote, N., Stuckey, P.J., Becket, R., Brand, S., Duck, G.J., Tack, G.: MiniZinc: Towards
+a standard CP modelling language. In: Principles and Practice of Constraint Programming.
+Lecture Notes in Computer Science, vol. 4741, pp. 529–543. Springer (2007). https:
+//doi.org/10.1007/978-3-540-74970-7_38
+22. Neumaier, A., Shcherbina, O.: Safe bounds in linear and mixed-integer linear program-
+ming. Mathematical Programming 99(2), 283–296 (2004). https://doi.org/10.1007/
+s10107-003-0433-3
+23. Nightingale, P., Akgün, Ö., Gent, I.P., Jefferson, C., Miguel, I., Spracklen, P.: Automatically
+improving constraint models in Savile Row. Artificial Intelligence 251, 35–61 (2017). https:
+//doi.org/10.1016/j.artint.2017.07.001
+24. Perron, L., Didier, F.: CP-SAT, version 9.15. Google, https://developers.google.com/
+optimization/cp/cp_solver/ (2026)
+25. Pfetsch, M.E., Rehn, T.: A computational comparison of symmetry handling methods for
+mixed integer programs. Mathematical Programming Computation 11(1), 37–93 (2019).
+https://doi.org/10.1007/s12532-018-0140-y
+26. Ramamonjison, R., Yu, T., Li, R., Li, H., Carenini, G., Ghaddar, B., He, S., Mostajabdaveh, M.,
+Banitalebi-Dehkordi, A., Zhou, Z., Zhang, Y.: NL4Opt competition: Formulating optimization
+problems based on their natural language descriptions. In: Proceedings of the NeurIPS 2022
+Competitions Track. Proceedings of Machine Learning Research, vol. 220, pp. 189–203
+(2022), https://proceedings.mlr.press/v220/ramamonjison23a.html
+27. Robbins, H., Lawless, C., Udell, M., Vitercik, E.: FLARE: Verifying MILP reformulations
+with LLM-based theorem proving. In: Advances in Neural Information Processing Systems
+(NeurIPS) (2026)
+28. Salvagnin, D.: Detecting and exploiting permutation structures in MIPs. In: Integration
+of AI and OR Techniques in Constraint Programming (CPAIOR 2014). Lecture Notes in
+Computer Science, vol. 8451, pp. 29–44. Springer (2014). https://doi.org/10.1007/
+978-3-319-07046-9_3
+29. Sim, Y., Nam, J., Ahn, J., Kwon, C.: Towards LLM-driven automation of Lagrangian relaxation
+design for mixed-integer linear programs (2026), arXiv preprint arXiv:2611.37386
+30. Sousa, J.P., Wolsey, L.A.: A time indexed formulation of non-preemptive single machine
+scheduling problems. Mathematical Programming 54(1–3), 353–367 (1992). https://doi.
+org/10.1007/BF01586059
+31. Tack, G., Dekker, J.J., Leo, K., Belov, G., Nguyen, J., Garcia de la Banda, M., Stuckey, P.J.:
+MiniZinc, version 2.11.0. Zenodo (2026). https://doi.org/10.5281/zenodo.24328363,
+https://www.minizinc.org/
+32. Voboril, F., Szeider, S.: Improving constraint models with LLM agents. In: Proceedings of
+the 38th IEEE International Conference on Tools with Artificial Intelligence (ICTAI). IEEE
+(2026), To appear
+
+
+--- Page 18 ---
+18
+J. J. Dekker et al.
+33. Xu, L., Zhou, Y., Pokutta, S.: Agentic MIP research: Accelerated constraint handler generation
+(2026), arXiv preprint arXiv:2605.09186
+34. Yuan, H., Peng, J., Bi, J., Zhang, N., Song, S., Cao, Z.: FormuEvo: LLM-guided evolution for
+discovering solver-efficient mixed-integer programming formulations. In: Proceedings of the
+Conference on Empirical Methods in Natural Language Processing (EMNLP). pp. 5109–5135.
+Association for Computational Linguistics (2026). https://doi.org/10.18653/2026.
+emnlp-main.221
+35. Zhai, H., Lawless, C., Vitercik, E., Leqi, L.: EquivaMap: Leveraging LLMs for automatic
+equivalence checking of optimization formulations. In: Proceedings of the 42nd International
+Conference on Machine Learning. Proceedings of Machine Learning Research, vol. 267, pp.
+74288–74305 (2025), https://proceedings.mlr.press/v267/zhai25a.html
