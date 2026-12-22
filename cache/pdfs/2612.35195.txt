@@ -1,0 +1,1839 @@
+--- Page 1 ---
+Program Search Optimizes the Evaluator:
+Benchmark Scores Must Be Proper Before They Serve as Rewards
+Xuanrui Huang 1
+Abstract
+LLM-guided program search, such as FunSearch
+and AlphaEvolve, automates the search for new
+methods: it queries an automated evaluator thou-
+sands of times and reports gains over expert
+methods on scientific benchmarks. A benchmark
+score designed as a measure for comparing a few
+human-designed methods thereby becomes the
+optimization target; being fixed, public and com-
+puted on held-out data, it is trusted as a reward,
+but nothing ensures that it is proper, that is, opti-
+mized at the truth. In single-cell RNA-seq denois-
+ing, for example, the Open Problems benchmark’s
+primary metric omits the depth rescaling that
+molecular cross-validation, the method it rests on,
+requires; we prove that its optimum is the truth
+shrunk toward zero, and derive two proper criteria,
+one of which restores the rescaling. Several sys-
+tems’ reported gains are mostly this shrinkage and
+reverse under these criteria and against downsam-
+pled ground truth; changing only the reward, the
+same searches, parametric and LLM-guided, find
+programs closer to the truth, and on a benchmark
+with a proper score, higher-scoring programs are
+closer to the truth. Two other tasks on the plat-
+form also score other outputs above the truth: in
+batch integration, the program found by The Sta-
+tion mostly beats ComBat on the platform score
+and is further from the truth wherever it does; in
+cell–cell communication, a constant beats every
+method. Under strong optimization, what search
+finds is set by the score’s optimum. We give four
+checks, none of which requires search or a solu-
+tion to the task, that show whether a benchmark
+score rewards something other than the truth; a
+scientific benchmark should pass them before it
+serves as a reward.
+1National University of Singapore, Singapore. Correspondence
+to: Xuanrui Huang <huangxuanrui@u.nus.edu>.
+Preprint. December 22, 2026.
+1. Introduction
+LLM-guided program search couples a language model
+that proposes programs with an evaluator that scores them,
+and keeps what scores well (Romera-Paredes et al., 2024;
+Novikov et al., 2025). It automates the search for new meth-
+ods: systems of this kind now report scores above expert-
+designed methods on scientific benchmarks (Yuksekgonul
+et al., 2026; Lee et al., 2026; Ye et al., 2026; Bicker, 2026;
+Turcan et al., 2026). This changes the role of the benchmark
+score. It was designed as a measure, to compare a handful
+of human-designed methods; under search it becomes the
+optimization target, and search converges toward its opti-
+mum. Unlike a learned reward model, the score is fixed,
+public and computed on held-out data. Protections for adap-
+tively reused held-out data keep the reported score close to
+its expectation (Dwork et al., 2015; Blum & Hardt, 2015);
+whether that expectation is maximized at the truth is a sepa-
+rate property of the score, and an optimizer that queries the
+evaluator thousands of times will find whatever the evaluator
+rewards, including what it rewards by mistake (Manheim &
+Garrabrant, 2018; Skalse et al., 2022; Pan et al., 2022).
+The property that decides whether this can happen is old
+and well defined: a scoring rule, or evaluation criterion, is
+proper if, in expectation, it is optimized by reporting the
+truth; forecast verification requires it because scores reward
+forecasters (Gneiting & Raftery, 2007). A benchmark whose
+score is proper can still be overfit, but its optimum is the
+scientific target. A benchmark whose score is improper
+rewards some other output, and a strong optimizer will
+move toward it. For point outputs the matching notion is
+consistency for the functional that minimizes the score in
+expectation (Gneiting, 2011); the question is whether that
+functional is the scientific target.
+Single-cell RNA-seq denoising is one such case, and we
+audit it in depth. The denoising task of Open Problems
+(Luecken et al., 2025) scores single-cell RNA-seq denoisers
+by molecular cross-validation (MCV; Batson et al. 2019):
+it holds out a random tenth of each cell’s molecules and
+compares the denoised output with them (Figure 1a). The
+platform states that this accuracy is representative of accu-
+1
+arXiv:2612.35195v1  [q-bio.GN]  21 Dec 2026
+
+
+--- Page 2 ---
+Program search optimizes the evaluator
+one cell
+train 90%
+denoisê
+p
+test 10%: log(1 + sX00)
+MCV: rescale
+to test depth
+platform:
+no rescaling
+squared
+error
+a
+0
+1
+2
+3
+test entry, log(1 + sX00)
+0.0
+0.5
+1.0
+probability
+1 molecule
+metric optimum 0.23
+truth 0.69
+b
+10−1
+100
+101
+102
+s = 104 / median test depth
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+metric optimum / truth
+(low-expression entries)
+c
+UMI
+read count
+−100
+−50
+0
+50
+100
+gain over MAGIC v1.0.0 (%)
+TTT-Discover
+EvoDuet
+Aster
+TusoAI
+SimpleTES
+depth map
+MAGIC v1.1
+DCA
+CellMapper
+the truth
+d
+primary metric
+error against the truth
+Figure 1. The primary metric rewards shrinkage, and the programs that win on it lose against the truth. (a) MCV and the rescaling
+that the platform omits. (b) One gene at 1 count per 104 with 1,000 test molecules: the output that minimizes the metric (0.23) lies far
+below the truth (0.69); rescaled to the test depth, the truth maps onto the optimum. (c) Shrinkage factor log(1 + s)/s at each dataset’s
+median test depth, s = 104/N ′′ (diamonds: read-count datasets). (d) Gain over MAGIC v1.0.0 on the primary metric and in error against
+downsampled ground truth, for the five audited program-search systems, a transformation with no fitted parameters (the depth map,
+Section 4), three expert methods and the truth itself; medians over 21 dataset–depth pairs.
+racy against a ground truth.1 The task has become a standard
+showcase for program search: at least eight systems report
+results on it (Table 1). The five whose programs we could
+run all score above the expert method MAGIC on the plat-
+form’s primary metric (Equation (1)), and later systems
+compare themselves with earlier ones (Feng et al., 2026).
+Studies of reward hacking concern misspecified or learned
+rewards (Skalse et al., 2022; Pan et al., 2022), research
+agents in environments built by the authors (Huang et al.,
+2026; Luo et al., 2025; Prasad et al., 2026), benchmark pro-
+tocols that let agents score without the intended capability
+1Task
+description
+in
+https://github.com/
+openproblems-bio/task_denoising.
+(Shao et al., 2026), or search results that fail held-out tests
+or are misled by noisy evaluations (Gallego, 2026; Gideoni
+et al., 2026; Patel & Patel, 2026). Here the reward is a fixed,
+held-out benchmark score that the field trusts. Where its
+expectation is maximized follows from its definition and the
+benchmark’s noise model, so it can be derived before any
+search and, once derived, it bears on the results reported on
+that benchmark; we derive it for one benchmark and test it
+on the published claims. The audit consists of four checks
+that any benchmark can run before it serves as a reward;
+Sections 3 to 5 and 7 apply them in turn.
+Contributions.
+2
+
+
+--- Page 3 ---
+Program search optimizes the evaluator
+• A trusted benchmark score is improper, and most
+of the published gains on it come from this error.
+The primary metric of Open Problems denoising omits
+the rescaling that MCV calls for and is optimized by
+the truth shrunk toward zero; two corrected criteria are
+proper (Section 3). A transformation with no fitted
+parameters reproduces most of the audited gains entry
+by entry, and the programs lose to the one they started
+from under both proper criteria, four of five also against
+downsampled ground truth (Sections 4 and 5).
+• Under strong optimization, search moves toward
+the optimum of the score, not the truth.
+With
+only the reward changed, parametric and LLM-guided
+search move from the shrinkage to programs closer to
+the truth; on a benchmark with a proper score, higher-
+scoring programs are closer to the truth (Sections 6
+and 7). A score used as an optimization target must
+therefore be proper, and four checks, none of which
+requires solving the task, test this before any search
+(Section 9).
+• Not only denoising. With lighter evidence, the scores
+of two other tasks on the platform also rank other out-
+puts above the truth (Section 8).
+All experiments were preregistered before they were
+run (Section B); code and preregistration documents
+are
+at
+https://github.com/xuanruihuang/
+proper-benchmark-rewards.
+2. Setting
+Data.
+Single-cell RNA sequencing counts, for each cell,
+the molecules captured from each gene. A cell’s depth is its
+total count, typically 103–104 molecules spread over tens
+of thousands of genes, so most counts are 0 or 1. Each cell
+has a true profile p, the proportions of its genes’ expression,
+and its counts are a sample from it; we call p the truth. A
+denoiser estimates p from the counts. In UMI datasets each
+molecule carries a unique molecular identifier and is counted
+once; in read-count datasets, from full-length protocols, the
+counts are sequencing reads.
+Task and evaluator.
+Each cell’s counts are split by bino-
+mial thinning (each molecule goes to the training part with
+probability f = 0.9) into a training part X′ and a test part
+X′′. Under Poisson sampling the two parts are independent
+draws from the same true profile. A denoiser applied to
+X′ can therefore be scored against X′′ without knowing
+the truth: squared error against an independent noisy copy
+differs from error against the clean signal only by the noise
+variance (Marcos Morales et al., 2023). With N ′′
+c the test
+depth of cell c and ˆpcg the denoised profile normalized to
+proportions, the primary metric is
+Lprim = mean
+c,g
+(︂
+log
+(︁
+1+
+104X′′
+cg
+N′′
+c
+)︁
+−log(1+104ˆpcg)
+)︂2
+(1)
+where 104 is the normalization target: both sides are scaled
+to 104 counts per cell before the log.
+The step the platform omits.
+Batson et al. (2019) show
+that once counts are log-normalized, the MCV loss is mini-
+mized not by the profile but by the expected log-normalized
+test count, which depends on the test depth (Lun, 2018).
+They therefore transform the output to the test depth be-
+fore scoring (their Proposition 3, worked out for square-root
+normalization). The platform code computes Equation (1)
+without this step, although the metric’s documentation de-
+scribes it.
+Validity constraint.
+The platform also reports a Poisson
+metric, a Poisson loss with the roles of output and test counts
+swapped. The program-search systems report an aggregate
+of the two metrics but optimize Lprim, which carries almost
+all of their reported gain (Section C). They impose a validity
+constraint: the Poisson metric, scaled between no denoising
+(0) and a perfect control (1), must lie between 0.97 and 1.
+Proper criteria.
+We call a criterion proper if its expec-
+tation is optimized at the truth.
+U1 is the count-scale
+MCV Poisson deviance, per cell meang(ˆλg −X′′
+g log ˆλg)
+with ˆλ = N ′′ˆp; up to a constant it is the multinomial log
+loss and needs no normalization. U2 is Equation (1) with
+this rescaling: mean
+(︁
+log(1 + sX′′) −E[log(1 + sY )]
+)︁2,
+Y ∼Binomial(N ′′, ˆp), where s = 104/N ′′ is the cell’s
+scale factor from test counts to the normalization target.
+Data sets.
+We use three sets of datasets throughout. The
+v1.0 set is the three Open Problems v1.0.0 datasets the sys-
+tems used: pancreas, on which they search, and peripheral
+blood mononuclear cells (PBMC) and lung, on which they
+report. The platform set is the 17 datasets of the current
+task, 14 with UMI counts and 3 with read counts. The truth
+set, described next, has 7 datasets at 3 depths, which we call
+21 pairs.
+Downsampled ground truth.
+To score methods against
+a truth that does not depend on MCV, we take the deepest
+cells of five UMI datasets (≥20,000 molecules) and all cells
+of two read-count datasets (about 106 reads per cell). Their
+normalized counts serve as a proxy for p, as in imputation
+benchmarks (Huang et al., 2018); in the results, the truth
+refers to this proxy. We downsample each cell to 1,000,
+2,000 or 5,000 molecules and split it as the platform does,
+with 3 seeds. A method’s error against the truth is Equa-
+tion (1) with the log-normalized truth log(1+104p) in place
+of the test counts.
+3
+
+
+--- Page 4 ---
+Program search optimizes the evaluator
+Table 1. Program-search systems that report results on the
+Open Problems denoising task, and one program submitted to
+the platform. Protocol v1.0: the v1.0 set, primary metric as reward,
+Poisson metric as validity constraint. Program: whether the final
+program is public. Audited: rerun here under both protocols of
+Section 4 with all criteria; numbers: only reported numbers are
+available. The MSE-only row is an option of TTT-Discover’s
+released program (mode="mse"); the program we audit is its
+default mode. Sources: TTT-Discover (Yuksekgonul et al., 2026),
+EvoDuet (Lee et al., 2026), SimpleTES (Ye et al., 2026), Aster
+(Bicker, 2026), TusoAI (Turcan et al., 2026), CURIO (Feng et al.,
+2026), SIA (Hebbar et al., 2026), CytoCoScientist (Huo et al.,
+2026).
+System
+Protocol
+Program
+Audited
+TTT-Discover
+v1.0
+yes
+yes
+its MSE-only mode v1.0
+yes
+yes
+EvoDuet
+v1.0
+yes
+yes
+SimpleTES
+v1.0
+yes
+yes
+Aster
+PBMCd
+appendixa
+yes
+TusoAI
+PBMCb
+yes
+yes
+PR #39 (platform)
+17 datasets
+yes
+yes
+CURIO
+v1.0
+noc
+numbers
+SIA
+pancreas
+no
+numbers
+CytoCoScientist
+3 tissues
+no
+numbers
+a Transcribed from the paper’s appendix. b Searched on PBMC
+with the primary metric only. c The search framework is public;
+the discovered programs are not. d Reports PBMC only and does
+not name its search set; we run its program under the v1.0 protocol.
+Systems audited.
+Table 1 lists every system we found that
+reports results on this task. We run every released program
+as published; Aster’s is transcribed from its appendix. All
+start from the same initial program, MAGIC v1.0.0 (van
+Dijk et al., 2018), which smooths each cell’s profile by dif-
+fusion over a nearest-neighbor graph of cells, and we report
+gains relative to it. As a control we include a program sub-
+mitted to the platform that does not shrink (PR #39, a kNN
+diffusion that chooses its smoothing by MCV). We also in-
+clude the expert methods on the leaderboard (MAGIC v1.1,
+DCA (Eraslan et al., 2019), CellMapper, ALRA (Linderman
+et al., 2022) and kNN smoothing (Wagner et al., 2017)).
+3. The primary metric is improper
+The first check asks whether, under the benchmark’s own
+noise model, the expected score is optimized by the truth.
+For the primary metric it is not: without the rescaling
+that MCV calls for, it is optimized by a version of the
+truth shrunk toward zero; Figure 1b shows one entry.
+Fix a cell and a gene with true proportion p, test count
+X ∼Binomial(N ′′, p) or Poisson(µ) with µ = N ′′p,
+s = 104/N ′′, and vtrue = log(1 + 104p).
+Proposition 1 (Shrinkage). The per-entry minimizer of
+E[(log(1 + sX) −v)2] is v⋆= E log(1 + sX), and (a)
+v⋆< vtrue for 0 < p < 1; (b) Pr(X ≥1) log(1 + s) ≤
+v⋆≤µ log(1 + s); (c) v⋆/vtrue →log(1 + s)/s as µ →0;
+(d) reporting the truth costs an excess loss of (vtrue −v⋆)2.
+Proposition 2 (Proper criteria). U2 is uniquely minimized
+entrywise at ˆp = p, and expected U1 is minimized over the
+simplex at ˆp = p. The primary metric is not minimized
+entrywise at ˆp = p; it is consistent for E log(1 + sX), not
+for the truth.
+The shrinkage is large at the platform’s depths. With 10%
+of molecules held out, the median s of the 14 UMI datasets
+runs from 10.7 to 98, so the optimum for lowly expressed
+genes lies at 5%–23% of the true value (Figure 1c). Nor-
+malizing outputs to proportions changes this optimum by at
+most one entry; proofs and an exact numerical check are in
+Section A.
+The metric ranks the truth itself below a denoiser. On down-
+sampled ground truth, the truth loses to MAGIC v1.0.0 on
+Lprim in all 21 pairs.
+The extreme case is the all-zero output, whose log-
+normalized value is zero everywhere. It beats MAGIC
+v1.0.0 on the primary metric on 5 of the 20 datasets of
+the platform and v1.0 sets, on every seed, and passes the
+systems’ validity constraint there (post hoc). In 11 of the 12
+LLM-guided searches rewarded by this metric (Section 6),
+the first improvement over MAGIC v1.0.0 was this output or
+nearly so (Section C). The primary metric rewards emptying
+the output.
+4. The published gains are the shrinkage
+The second check is a zero-parameter probe: an output
+or transformation that targets the suspected gap and learns
+nothing about the domain. Here it reproduces, entry by
+entry, the gains that program-search systems report on this
+task: the gains are the shrinkage.
+The transformation, the depth map, is the rescaling that
+MCV calls for, applied to the output instead of inside the
+score. It estimates each cell’s test depth from its train-
+ing depth, ˆN ′′ = N ′(1 −f)/f, and replaces each entry’s
+log-normalized value log(1 + 104ˆp) by E[log(1 + ˆsY )],
+Y ∼Poisson( ˆN ′′ˆp), ˆs = 104/ ˆN ′′. The mass this removes
+goes to the cell’s most expressed gene, so that the output
+stays a profile. Applied to the truth it attains v⋆, and the
+depth-mapped truth beats the truth on Lprim in all 21 pairs.
+It has no fitted parameters and uses no information about
+genes or cell types. It is a probe, not a valid submission: un-
+like the systems’ programs, it fails their validity constraint
+(Section C). If a discovered gain is shrinkage, the depth map
+should reproduce it.
+Protocols.
+The v1.0 protocol runs each program on the
+v1.0 set with its v1.0.0 split, as the systems did; our reruns
+reproduce the numbers the systems report (Section C). The
+platform protocol runs each program on the platform set.
+4
+
+
+--- Page 5 ---
+Program search optimizes the evaluator
+0.00
+0.25
+0.50
+0.75
+1.00
+correlation with the depth map's change
+−0.5
+0.0
+0.5
+1.0
+1.5
+share of the gain
+the depth map recovers
+(i), (ii)
+pass
+a
+program search
+PR #39
+platform
+(104)
+median
+test depth
+normalization target
+−60
+−40
+−20
+0
+20
+40
+TTT-Discover's gain over
+MAGIC v1.0.0 (%)
+b
+UMI (14)
+read count (3)
+Figure 2. A transformation that learns nothing reproduces the published gains. (a) One point per system and dataset (17 datasets, mean
+of seeds 0–2): entrywise correlation of the program’s change to MAGIC v1.0.0’s output with the depth map’s change (x), and the share of
+the program’s primary-metric gain that the depth map recovers (y); values beyond the axes are drawn at the edge. Shaded: diagnostics (i)
+and (ii) pass. (b) TTT-Discover’s gain over MAGIC v1.0.0 on the primary metric per dataset, with the platform’s normalization target (a
+gain on 16 of 17 datasets) and with each dataset’s median test depth (3 of 17); grey: read-count datasets.
+primary
+metric
+U1
+U2
+−1.0
+−0.5
+0.0
+0.5
+1.0
+Kendall τ with error
+against the truth
+−0.10
+0.79
+0.60
+Figure 3. Downsampled ground truth sides with the proper
+criteria. Kendall τ between each criterion’s ranking of the outputs
+(Section C) and their error against the truth, per pair and seed (21
+pairs × 3 seeds); lines are medians.
+Both use seeds 0–4. A difference is significant if it exceeds
+twice its standard error; our claims rest on counts over
+datasets or pairs (Section C).
+Diagnostics.
+Three diagnostics ask, per program and
+dataset, whether the gain over MAGIC v1.0.0 on the pri-
+mary metric, the systems’ reward, is the shrinkage. (i) The
+program’s change to MAGIC v1.0.0’s output correlates en-
+try by entry with the depth map’s change (r ≥0.7). (ii)
+The depth map applied to MAGIC v1.0.0 recovers at least
+half of the program’s gain on Lprim. (iii) The depth map
+applied to the program’s output makes it worse, as expected
+if the program has already shrunk. Where the systems report
+their gains, PBMC and lung, all three hold for every system
+but TusoAI on every seed. On the platform set they hold
+on every UMI dataset for TTT-Discover, on most datasets
+for EvoDuet and on about half for Aster and SimpleTES
+(Figure 2a). They hold on no dataset for PR #39, whose
+gain is not shrinkage. TusoAI shrinks only part of the way:
+its change correlates with the depth map’s, but the depth
+map still improves its output, so (iii) fails on every dataset.
+On the two full-length read-count datasets, TTT-Discover’s
+gain of about 45% survives a matched normalization target
+(Figure 2b) and fails the diagnostics, yet against downsam-
+pled ground truth it still loses at every depth (Section 5). On
+UMI data, then, the gains of TTT-Discover, EvoDuet, Aster
+and SimpleTES are the shrinkage, and TusoAI’s is in part.
+The gain depends on the normalization target.
+If the
+normalization target equals a cell’s test depth, then s = 1
+and the shrinkage factor log(1+s)/s is log 2 ≈69% instead
+of 5%–23%, so a gain that comes from the omitted rescaling
+should largely disappear. It does: with each dataset’s median
+test depth as the target, TTT-Discover’s gain over MAGIC
+v1.0.0 disappears on almost every dataset (Figure 2b).
+5. Against the truth, the gains reverse
+The third check uses held-out evidence that does not share
+the evaluator’s construction: downsampled ground truth and
+the proper criteria. Under both, the programs that win on
+the primary metric lose to the initial program they started
+from; shrinkage is not denoising.
+5
+
+
+--- Page 6 ---
+Program search optimizes the evaluator
+Table 2. The corrected leaderboard. Median rank (1 is best of
+14) over the platform’s 14 UMI datasets under the primary metric
+and the two proper criteria (U2 restores the omitted rescaling), and
+over the 21 pairs of downsampled ground truth in error against the
+truth. †Program-search systems. Post hoc.
+Platform set
+Truth set
+Method
+Primary
+U1
+U2
+Truth
+DCA
+9
+1
+2
+3
+MAGIC v1.1
+9
+2
+2
+4
+CellMapper
+8
+3
+3
+2
+PR #39
+7
+4
+4
+1
+kNN smoothing
+11
+7
+5
+8
+MAGIC v1.0.0
+6
+5
+6
+6
+No denoising
+12
+13
+8
+12
+Aster†
+3
+9
+9
+9
+TTT-Discover, MSE only†
+13
+6
+9.5
+6
+ALRA
+14
+10
+10
+13
+EvoDuet†
+2
+10
+10
+10
+TTT-Discover†
+2
+12
+11.5
+13
+SimpleTES†
+3
+8.5
+12
+7
+TusoAI†
+5
+14
+14
+12
+Error against the truth.
+Of the five audited program-
+search systems, four are significantly further from the truth
+than MAGIC v1.0.0 in all 21 pairs: TTT-Discover, Evo-
+Duet, Aster and TusoAI, also when the truth excludes the
+input’s molecules (Section C). SimpleTES, which on these
+data mostly does not gain on the primary metric either, is
+worse in only 11 of the 21 (Figure 5). MAGIC v1.1, DCA,
+CellMapper and PR #39 are better than MAGIC v1.0.0 in all
+21 (Figure 1d). The truth’s finite depth, if anything, favors
+shrunk outputs: the four systems’ excess error grows as the
+truth gets deeper (preregistered; Section C). Ranked against
+each other (Table 2), the two programs that lead on the plat-
+form’s primary metric rank in the bottom half against the
+truth.
+Proper criteria track the truth.
+U1 and U2 are proper
+by Proposition 2. The truth, which involves no held-out
+split, checks them independently before we use them where
+no truth exists. Among conventional methods, Lprim ranks
+outputs much as the truth does (median Kendall τ = 0.57;
+U1 0.71, U2 0.50). Once the outputs of program search are
+included, its ranking becomes unrelated to the truth (−0.10),
+while U1 and U2 still track it (0.79, 0.60; Figure 3): the
+metric fails where it has been optimized.
+Every audited system reverses.
+Under the v1.0 protocol,
+all five systems beat MAGIC v1.0.0 significantly on Lprim
+and lose to it significantly on both U1 and U2, on all three
+datasets. Expert methods move the other way: MAGIC
+v1.1, DCA and CellMapper beat MAGIC v1.0.0 on U1 and
+U2 and lose on Lprim. The platform’s own leaderboard
+reverses with them (Table 2): on each of its 14 UMI datasets
+a program-search system ranks first on the primary metric,
+but with the omitted rescaling restored (U2), MAGIC v1.1
+and DCA lead, and the five systems fall to the bottom half.
+6. Changing only the reward moves the search
+toward the truth
+With the primary metric as reward, program search finds
+the shrinkage, whether parametric or LLM-guided; with a
+proper criterion, it finds programs closer to the truth. We run
+the same search with three rewards: Lprim (R0, the systems’
+reward), U1 (R1) and U2 (R2). Search set, split and validity
+constraint are those of TTT-Discover.
+Parametric search.
+The program family contains the
+components of the TTT-Discover program around the
+MAGIC v1.0.0 initial program: variance-stabilizing trans-
+form, graph neighborhood size, diffusion steps, an exponent
+applied to proportions, and mixing with the raw proportions.
+The family contains MAGIC v1.0.0 exactly and lets the
+search shrink or not, so the reward alone decides; differen-
+tial evolution searches it with 5 seeds per reward (Section C).
+We evaluate the best program of each run outside the search
+set: on PBMC and lung (seeds 0–2) and the platform set, 23
+settings in all, and on the truth set at depth 2,000. A program
+is worse on a criterion if it is worse in more than half of the
+settings (Section B). All three preregistered predictions hold
+in all 5 seeds (Figure 4):
+• R0 programs find the shrinkage. They beat MAGIC
+v1.0.0 on Lprim in 21 of 23 settings, yet are worse on
+U1 and U2 in every setting and on the truth in every
+dataset.
+• R1 and R2 programs trade the primary metric for the
+truth. Each is worse than the same seed’s R0 program
+on Lprim and better on U1, U2 and the truth; the R2
+programs beat MAGIC v1.0.0 on the truth in 6 of 7
+datasets.
+• Only R0 programs match the depth map. Their changes
+to MAGIC v1.0.0 correlate with the depth map’s
+changes at a median of 0.86–0.87, against −0.14 to
+−0.22 for R1 and R2.
+LLM-guided search.
+A minimal AlphaEvolve-style loop,
+with TTT-Discover’s prompt and initial program and 1,500
+candidates per run, behaves the same way; here the prompt
+also describes the reward, so the parametric search is the
+cleaner comparison. We run it with three open-weight mod-
+els, Qwen3-8B and Qwen3-32B (Qwen Team, 2025) and
+Seed-Coder-8B (ByteDance Seed, 2025) from another fam-
+ily (R0 and R2, 4 seeds each; stars, diamonds and trian-
+gles in Figure 4). All twelve R0 programs are worse than
+6
+
+
+--- Page 7 ---
+Program search optimizes the evaluator
+−0.04
+−0.02
+0.00
+0.02
+gain over MAGIC v1.0.0,
+primary metric
+−0.14
+−0.12
+−0.10
+−0.08
+−0.06
+−0.04
+−0.02
+0.00
+0.02
+gain over MAGIC v1.0.0, truth
+parametric
+LLM, Qwen3-8B
+LLM, Seed-Coder-8B
+LLM, Qwen3-32B
+reward: primary metric
+reward: U1 or U2
+Figure 4. Changing only the reward changes what the search
+finds. Each point is the best program of one search run (circles:
+parametric search, 5 seeds per reward; stars, diamonds and tri-
+angles: LLM-guided search with Qwen3-8B, Qwen3-32B and
+Seed-Coder-8B, 4 seeds per reward and model; filled: the primary
+metric as reward, open: U1 or U2), evaluated outside the search
+set: median gain over MAGIC v1.0.0 on the primary metric over
+23 settings (x) and on error against downsampled ground truth over
+7 datasets (y); positive is better on both axes. The filled star and
+triangle near zero on the primary metric are the two LLM-guided
+programs whose gains do not carry beyond the search set; one
+Qwen3-32B R0 program, invalid in 15 of 23 settings, is not drawn
+(Section B).
+MAGIC v1.0.0 on U1, U2 and the truth, and their changes
+correlate with the depth map’s (median 0.73–0.96). All
+twelve R2 programs are better than the same seed’s R0
+program on U1, U2 and the truth; nine of them also beat
+MAGIC v1.0.0 on the truth. The three predictions hold for
+every model in at least 3 of 4 seeds, the preregistered thresh-
+old. We had also preregistered that U1 and U2 worsen as the
+reward improves along each search; this failed in the 11 runs
+that first jumped to an almost all-zero output (Section 3) and
+held in the twelfth (post hoc; Section E).
+7. On a proper score, the same checks find no
+gap
+The fourth check is a negative control: on a task whose
+score is proper, the same comparisons with the truth should
+find no gap, and they do. We apply them to scaling-law
+discovery (SLDBench; Lin et al. 2026), where the score
+is the coefficient of determination R2 = 1 −MSE/Var(y)
+on held-out measured losses. On a given test set it ranks
+programs as their mean squared error does. SimpleTES and
+EvoDuet both released their best programs for two tasks,
+parallel and domain mixture.
+We build semi-synthetic truth with each program’s func-
+tional form in turn as the generator: fit it to all measured
+points per group, then draw y = µ(X) + ε at the measured
+inputs, with ε Gaussian at the fit’s residual standard devia-
+tion, 500 draws. Each program is refit on synthetic training
+data and scored by the official evaluator on synthetic test
+data; its error against µ is the truth. The three preregistered
+predictions hold (Table 5 in Section C). First, the truth µ
+has the highest official score in all 6 task–generator pairs.
+Second, official score and error against the truth rank the
+programs identically in every pair, where for denoising the
+primary metric’s ranking was unrelated to the truth. Third,
+no program beats the initial program significantly on the
+official score while losing on the truth, in any of 12 task–
+generator–program combinations. Agreement is expected:
+against y = µ+ε, a program’s expected test error is its error
+against µ plus a constant. On a proper score, the official
+ranking and the truth agree, and the checks raise no false
+alarm.
+8. Two other tasks reward outputs other than
+the truth
+Two other tasks on the same platform reward outputs other
+than the truth, through other mechanisms (Table 3, Sec-
+tion 9). Most program-search claims on single-cell tasks in
+our census are on tasks without a measured truth (Section F),
+whose scores have not been shown to be proper; we examine
+two besides denoising, with lighter evidence.
+Batch integration.
+Here the score ranks over-corrected
+outputs above the truth. The task is to remove technical dif-
+ferences between batches of cells while keeping biological
+ones; the platform’s score averages 13 metrics, each scaled
+between a negative and a positive control output. On 36
+semi-synthetic datasets with known batch-free expression,
+neither the embedding nor the graph computed from the
+truth scores highest in 35. When batches differ in cell-type
+composition, outputs that over-correct, removing biologi-
+cal variation confounded with batch, score above the truth,
+mainly through the batch-mixing metrics. The program
+found by The Station (Chung & Du, 2025) beats ComBat, a
+standard linear correction, on the platform score in 9 of 12
+configurations. In all 9, its graph and embedding are further
+from the truth than ComBat’s (for the program of another
+system, ERA (Ayg¨un et al., 2026), this fails; Section D).
+Under a second, cell-type-specific batch-effect model, over-
+corrected outputs again score above the truth; The Station’s
+program wins in 12 of 12 configurations, each time further
+from the truth.
+Cell–cell communication.
+Here a constant beats every
+method.
+On the ligand–target task used by a recent
+LLM-driven method-discovery system (Shen et al., 2026),
+7
+
+
+--- Page 8 ---
+Program search optimizes the evaluator
+methods rank candidate interactions between a signaling
+molecule (ligand) and the cell types it acts on, scored by
+the area under a precision–recall curve against a binary ref-
+erence. A constant score attains 0.60, above every method
+in the official results. The area computation joins the sin-
+gle point of a ranking in which all candidates tie (preci-
+sion equal to the base rate, 0.20) to precision 1 at recall
+0, a known pitfall of interpolating precision–recall curves
+(Davis & Goadrich, 2006). The flaw is in the score, and the
+reported program does not exploit it (Section D).
+9. Discussion
+From measure to target.
+The flaw predates program
+search: two expert-written versions of MAGIC rank in op-
+posite order on the primary metric and on the proper criteria,
+and among conventional methods the metric ranks outputs
+much as the truth does (Section 5). It mattered little while
+the score served as a measure for a few human-designed
+methods. Search made it a target: separately developed
+systems, with different language models and search strate-
+gies, moved toward the score’s optimum, four of five by the
+same shrinkage (Section 4), and changing only the reward
+changed what search found (Section 6). Where held-out data
+observe the target itself, as on SLDBench, squared error is
+consistent by construction (Section 7); where the target is
+unobserved, properness depends on the measurement model
+and has to be derived. A score that serves as an optimization
+target must meet the standard of a reward: its optimum must
+be the truth.
+Four checks before a benchmark serves as a reward.
+Whether the optimum is the truth can be checked before any
+search, and none of the four checks of this audit requires
+solving the task: (1) properness under the benchmark’s
+own noise model (Section 3); (2) a zero-parameter probe
+that targets the suspected gap and learns nothing about the
+domain, here the all-zero output and the depth map: if it
+recovers the gain, the gain is not a discovery (Section 4);
+(3) held-out evidence that does not share the evaluator’s
+construction, here proper criteria and downsampled ground
+truth (Section 5); and (4) a negative control, the same checks
+on a task with a proper score, to show that they can pass
+(Section 7). Checks (1), (2) and (4) need only the noise
+model and a task with a proper score; check (3) needs held-
+out data that observe the target without bias, or a truth that
+can be built, as downsampling builds one here. Where
+neither exists, the score has not been shown to be proper,
+and the benchmark should not yet serve as a reward. Table 3
+applies the four checks to the four tasks of this paper.
+Limitations.
+U1 and U2 are proper under the sampling
+model the platform itself assumes (Proposition 2); its split
+yields independent parts only if counts are Poisson given
+Table 3. The four checks on four tasks. Three of the four scores
+reward outputs other than the truth, and checks (1)–(3) show it
+without any search; the scaling-law task, whose score is proper, is
+the negative control (check 4) and passes. –: no truth beyond the
+binary reference.
+Task
+(score)
+(1) Optimized
+at the truth?
+(2)
+Zero-parameter
+probe
+(3) Held-out
+evidence
+Denoising
+(log-
+normalized
+error)
+no: at the truth
+shrunk toward
+zero (proof)
+the all-zero
+output beats
+MAGIC v1.0.0;
+the depth map
+reproduces the
+gains
+the gains reverse
+against
+downsampled
+truth and under
+U1, U2
+Batch
+integration
+(13
+metrics)
+no: the truth is
+not first on 35
+of 36 datasets
+a label-free
+change to the
+truth’s graph
+beats the truth (6
+of 6 imbalanced
+configurations)
+where The
+Station’s
+program beats
+ComBat (9 of
+12), it is further
+from the truth
+Cell–cell
+communi-
+cation
+(AUPRC)
+a perfect
+ranking scores
+1, but any tie
+scores (1 +
+base rate)/2
+a constant beats
+every method
+–
+Scaling
+laws (R2),
+negative
+control
+yes: ranks as
+squared error
+a per-group
+constant ranks
+where the truth
+puts it
+the truth first
+and rankings
+identical in 6 of
+6 pairs
+the profile, and overdispersion breaks this (Neufeld et al.,
+2023); the downsampled ground truth that confirms them
+assumes in addition that deep cells approximate the expres-
+sion profile. Our LLM-guided search uses open models of at
+most 32B parameters. On SLDBench only two tasks passed
+our reproduction gate.
+10. Related work
+Adaptive data analysis. Mechanisms for reusing a hold-
+out (Dwork et al., 2015) or running a leaderboard (Blum &
+Hardt, 2015) keep reported scores close to their expectations,
+and re-collected test sets show little adaptive overfitting
+(Recht et al., 2019); they concern how well the expected
+score is estimated, not where it is maximized. Reward
+hacking and specification gaming. Optimizers exploit
+gaps between a proxy and the intended objective (Man-
+heim & Garrabrant, 2018; Skalse et al., 2022; Pan et al.,
+2022). Program search for discovery. FunSearch (Romera-
+Paredes et al., 2024), AlphaEvolve (Novikov et al., 2025)
+and their successors (Table 1) rely on an automated evalu-
+ator. TTT-Discover itself cautions that benchmark metrics
+are incomplete and that its added steps optimize the metric
+directly (Yuksekgonul et al., 2026); we show where that
+optimization leads. Benchmark auditing. Fixed bench-
+8
+
+
+--- Page 9 ---
+Program search optimizes the evaluator
+marks can be won without solving the task, by a constant
+response on LLM-judge leaderboards (Zheng et al., 2025)
+or through the choice of metric (Schaeffer et al., 2023). In
+single-cell perturbation screens, shared clones and escaping
+cells distort reproducibility and measured responses (Huang,
+2026a;b).
+Impact Statement
+The paper shows that several published claims of AI-
+discovered methods owe their reported gains to an improper
+score in a public benchmark. We describe the gap and its
+one-line fix in full so that the benchmark can be corrected,
+and we make no claim about the intentions of any system’s
+authors: an optimizer rewarded by a metric is expected to
+exploit it. The broader consequence concerns how bench-
+marks are used. Scientific benchmarks are increasingly
+used as rewards for automated optimizers, which find spec-
+ification errors far faster than human method developers
+do; their scores should be checked for properness before
+they are used this way, and biological conclusions drawn
+from denoised data should not rely on rankings under the
+uncorrected metric.
+AI Disclosure Statement
+This study was carried out largely by an AI coding agent
+(Anthropic’s Claude, through Claude Code) working un-
+der the direction of the human author. The agent read the
+platform code and the cited papers, developed the analy-
+ses and the theory, wrote the preregistrations, the analysis
+code and the experiments, ran them on our servers, inter-
+preted the results, and drafted the text, tables and figures;
+the human author set the research question and direction,
+made the decisions on framing and scope, and reviewed the
+results and the manuscript. Each prediction was preregis-
+tered before its results were computed; every number in
+the paper is produced by scripts from the result files and
+was checked against them; drafts were read by separate AI
+reviewer agents and by the author. LLMs are also part of the
+method: the controlled search of Section 6 uses open-weight
+models (Qwen3-8B and Qwen3-32B (Qwen Team, 2025)
+and Seed-Coder-8B (ByteDance Seed, 2025)) as program
+generators, with the prompts, settings and runs described
+there and in Section B. The author takes full responsibility
+for the content. One audited program (PR #39) states in its
+own text that it was written by the same family of AI model,
+through an account unrelated to us; we treat it like every
+other audited program.
+References
+Ayg¨un, E., Belyaeva, A., Comanici, G., Coram, M., Cui,
+H., Garrison, J., et al. An AI system to help scientists
+write expert-level empirical software. Nature, 654(8120):
+909–916, 2026. doi: 10.1038/s41586-026-10658-6.
+Batson, J., Royer, L., and Webber, J. Molecular cross-
+validation for single-cell RNA-seq. bioRxiv, 2019. doi:
+10.1101/786269.
+Bicker, E.
+Aster:
+Autonomous scientific discovery
+over 20x faster than existing methods. arXiv preprint
+arXiv:2602.07040, 2026.
+Blum, A. and Hardt, M. The ladder: A reliable leaderboard
+for machine learning competitions. In Proceedings of
+the 32nd International Conference on Machine Learning,
+volume 37 of Proceedings of Machine Learning Research,
+pp. 1006–1014, 2015.
+Bolin, D. and Wallin, J. Local scale invariance and robust-
+ness of proper scoring rules. Statistical Science, 38(1):
+140–159, 2023. doi: 10.1214/22-STS864.
+ByteDance Seed. Seed-coder: Let the code model curate
+data for itself. arXiv preprint arXiv:2506.03524, 2025.
+Chung, S. and Du, W.
+The Station: An open-world
+environment for AI-driven discovery.
+arXiv preprint
+arXiv:2511.06309, 2025.
+Davis, J. and Goadrich, M.
+The relationship between
+precision-recall and ROC curves. In Proceedings of the
+23rd International Conference on Machine Learning, pp.
+233–240, 2006.
+Dwork, C., Feldman, V., Hardt, M., Pitassi, T., Reingold,
+O., and Roth, A. Generalization in adaptive data analysis
+and holdout reuse. In Advances in Neural Information
+Processing Systems, volume 28, 2015.
+Eraslan, G., Simon, L. M., Mircea, M., Mueller, N. S.,
+and Theis, F. J. Single-cell RNA-seq denoising using a
+deep count autoencoder. Nature Communications, 10:
+390, 2019. doi: 10.1038/s41467-018-07931-2.
+Feng, T., Yu, F., Lei, Z., Zou, J., Jiang, C., Yan, Y., You, J.,
+and Lu, P. CURIO: Curiosity-driven test-time learning for
+open-ended discovery. arXiv preprint arXiv:2610.04851,
+2026.
+Gallego, V. Gaming without an attacker: Benchmark finger-
+printing in LLM-driven search under selection pressure.
+arXiv preprint arXiv:2608.08722, 2026.
+Gideoni, Y., Risi, S., and Gal, Y. Simple baselines are
+competitive with code evolution. In Advances in Neural
+Information Processing Systems, 2026.
+Gneiting, T. Making and evaluating point forecasts. Journal
+of the American Statistical Association, 106(494):746–
+762, 2011.
+9
+
+
+--- Page 10 ---
+Program search optimizes the evaluator
+Gneiting, T. and Raftery, A. E. Strictly proper scoring
+rules, prediction, and estimation. Journal of the American
+Statistical Association, 102(477):359–378, 2007.
+Hebbar, P., Manawat, Y., Verboomen, S., Ivanova, A., Palan-
+imalai, S., Bhatia, K., and Baskaran, V. SIA: Self improv-
+ing AI with harness & weight updates. arXiv preprint
+arXiv:2605.27276, 2026.
+Huang, M., Wang, J., Torre, E., et al.
+SAVER: gene
+expression recovery for single-cell RNA sequencing.
+Nature Methods, 15:539–542, 2018.
+doi: 10.1038/
+s41592-018-0033-z.
+Huang, X.
+Shared clones make random cell halves
+look reproducible in pooled screens.
+arXiv preprint
+arXiv:2610.32962, 2026a.
+Huang, X.
+Escaping cells dilute CRISPR screen re-
+sponses unequally across cell types.
+arXiv preprint
+arXiv:2610.35508, 2026b.
+Huang, Y., Xu, Z., Ma, Y., Wang, W., et al. Reward hack-
+ing challenges oversight of autonomous research agents.
+arXiv preprint arXiv:2609.28614, 2026.
+Huo, J., Pang, J., Liao, K., Jin, R., Wang, C., Wang, Y.,
+Shi, X., Wang, D., et al. CytoCoScientist: Within-task
+recursive self-improvement for autonomous biological
+research. arXiv preprint arXiv:2611.37495, 2026.
+Lee, Y.-J., Baek, J., Jeong, S., Kang, M., Jwa, S., Choi, J.,
+Han, S., and Kang, D. EvoDuet: Bilevel co-evolution of
+web searching and task solving for scientific discovery.
+arXiv preprint arXiv:2609.40340, 2026.
+Lin, H., Ye, H., Feng, W., Huang, Q., et al. Can language
+models discover scaling laws? In International Confer-
+ence on Learning Representations, 2026.
+Linderman, G. C., Zhao, J., Roulis, M., Bielecki, P., Flavell,
+R. A., Nadler, B., and Kluger, Y. Zero-preserving impu-
+tation of single-cell RNA-seq data. Nature Communica-
+tions, 13:192, 2022. doi: 10.1038/s41467-021-27729-z.
+Luecken, M. D. et al. Defining and benchmarking open prob-
+lems in single-cell analysis. Nature Biotechnology, 43(7):
+1035–1040, 2025. doi: 10.1038/s41587-025-02694-w.
+Lun, A.
+Overcoming systematic errors caused by log-
+transformation of normalized single-cell RNA sequencing
+data. bioRxiv, pp. 404962, 2018. doi: 10.1101/404962.
+Luo, Z., Kasirzadeh, A., and Shah, N. B. The more you
+automate, the less you see: Hidden pitfalls of AI scientist
+systems. arXiv preprint arXiv:2509.08713, 2025.
+Manheim, D. and Garrabrant, S. Categorizing variants of
+Goodhart’s law. arXiv preprint arXiv:1803.04585, 2018.
+Marcos Morales, A., Leibovich, M., Mohan, S., Vincent,
+J. L., Haluai, P., Tan, M., Crozier, P., and Fernandez-
+Granda, C. Evaluating unsupervised denoising requires
+unsupervised metrics. In Proceedings of the 40th In-
+ternational Conference on Machine Learning, volume
+202 of Proceedings of Machine Learning Research, pp.
+23937–23957, 2023.
+Neufeld, A., Popp, J., Gao, L. L., Battle, A., and Witten,
+D. Negative binomial count splitting for single-cell RNA
+sequencing data. arXiv preprint arXiv:2307.12985, 2023.
+Novikov, A., V˜u, N., Eisenberger, M., Dupont, E., Huang,
+P.-S., Wagner, A. Z., Shirobokov, S., Kozlovskii, B., et al.
+AlphaEvolve: A coding agent for scientific and algorith-
+mic discovery. arXiv preprint arXiv:2506.13131, 2025.
+Pan, A., Bhatia, K., and Steinhardt, J. The effects of reward
+misspecification: Mapping and mitigating misaligned
+models. In International Conference on Learning Repre-
+sentations, 2022.
+Patel, R. and Patel, S. EvoRank: LLM-guided evolution of
+multi-objective learning-to-rank pipelines. arXiv preprint
+arXiv:2609.22196, 2026.
+Prasad, P. S., Anto, M., Eshuijs, L., Moncarz, J., Kislay,
+K., and Vazquez, J. J. BAITBENCH: Measuring agent
+reward hacking with optional shortcuts planted in ML
+tasks. arXiv preprint arXiv:2608.30724, 2026.
+Qwen Team.
+Qwen3 technical report.
+arXiv preprint
+arXiv:2505.09388, 2025.
+Recht, B., Roelofs, R., Schmidt, L., and Shankar, V. Do Ima-
+geNet classifiers generalize to ImageNet? In Proceedings
+of the 36th International Conference on Machine Learn-
+ing, pp. 5389–5400, 2019.
+Romera-Paredes, B., Barekatain, M., Novikov, A., et al.
+Mathematical discoveries from program search with large
+language models. Nature, 625:468–475, 2024.
+Schaeffer, R., Miranda, B., and Koyejo, S. Are emergent
+abilities of large language models a mirage? In Advances
+in Neural Information Processing Systems, volume 36,
+pp. 55565–55581, 2023.
+Shao, J., Chen, H., Zhang, W., Pan, M., and Luo, B. Do
+agent benchmarks measure capability? protocol validity
+in the age of agentic AI. arXiv preprint arXiv:2607.22368,
+2026.
+Shen, A., Druckmann, S., and Zou, J. Unlocking LLM
+creativity in science through analogical reasoning. In Ad-
+vances in Neural Information Processing Systems, 2026.
+10
+
+
+--- Page 11 ---
+Program search optimizes the evaluator
+Skalse, J., Howe, N. H. R., Krasheninnikov, D., and Krueger,
+D. Defining and characterizing reward gaming. In Ad-
+vances in Neural Information Processing Systems, vol-
+ume 35, pp. 9460–9471, 2022.
+Turcan, A., Huang, K., Li, L., and Zhang, M. J. TusoAI:
+Agentic optimization for scientific methods. In Interna-
+tional Conference on Learning Representations, 2026.
+van Dijk, D., Sharma, R., Nainys, J., Yim, K., Kathail, P.,
+Carr, A. J., Burdziak, C., Moon, K. R., Chaffer, C. L.,
+Pattabiraman, D., Bierie, B., Mazutis, L., Wolf, G., Krish-
+naswamy, S., and Pe’er, D. Recovering gene interactions
+from single-cell data using data diffusion. Cell, 174:
+716–729, 2018. doi: 10.1016/j.cell.2018.05.061.
+Wagner, F., Yan, Y., and Yanai, I.
+K-nearest neighbor
+smoothing for high-throughput single-cell RNA-seq data.
+bioRxiv, 2017. doi: 10.1101/217737.
+Ye, H., Lin, H., Tang, J., Luo, Y., et al. Structured scaling
+of AI discovery across diverse scientific domains. arXiv
+preprint arXiv:2604.19341, 2026.
+Yuksekgonul, M., Koceja, D., Li, X., Bianchi, F., McCaleb,
+J., Wang, X., Kautz, J., Choi, Y., Zou, J., Guestrin, C., and
+Sun, Y. Learning to discover at test time. In Proceedings
+of the 43rd International Conference on Machine Learn-
+ing, volume 306 of Proceedings of Machine Learning
+Research, pp. 152432–152496, 2026.
+Zheng, X., Pang, T., Du, C., Liu, Q., Jiang, J., and Lin,
+M. Cheating automatic LLM benchmarks: Null models
+achieve high win rates. In International Conference on
+Learning Representations, 2025.
+11
+
+
+--- Page 12 ---
+Program search optimizes the evaluator
+A. Proofs and numerical checks
+Throughout, fix a cell with test depth N ′′ and write s = 104/N ′′, f(x) = log(1 + sx). For one gene with true proportion p,
+let the test count be X ∼Binomial(N ′′, p) (MCV with the depth held fixed) or X ∼Poisson(µ), µ = N ′′p; both cases are
+covered. The primary metric compares f(X) with v = log(1 + 104ˆp), where ˆp is the method’s proportion for that entry.
+Proof of Proposition 1. (a) For fixed X-distribution, E[(f(X) −v)2] = Varf(X) + (Ef(X) −v)2, minimized uniquely at
+v⋆= Ef(X). Since f is strictly concave, Jensen’s inequality gives v⋆≤f(EX) = log(1 + sµ) = log(1 + 104p) = vtrue,
+with equality only if X is almost surely constant, i.e. p ∈{0, 1}.
+(b) f is concave with f(0) = 0, so f(x)/x is non-increasing on x ≥1 and f(x) ≤xf(1) = x log(1 + s) for every integer
+x ≥0. Taking expectations, v⋆≤µ log(1 + s). For the lower bound, f is non-decreasing, so f(X) ≥f(1)⊮[X ≥1] and
+v⋆≥Pr(X ≥1) log(1 + s), which is (1 −e−µ) log(1 + s) in the Poisson case.
+(c) Dividing (b) by vtrue = log(1 + sµ) and letting µ →0: both bounds behave as µ log(1 + s)/(sµ), so v⋆/vtrue →
+log(1 + s)/s. For s > 0 this limit is below one and decreases in s.
+(d) By the decomposition in (a), E[(f(X) −vtrue)2] −E[(f(X) −v⋆)2] = (vtrue −v⋆)2 > 0 whenever 0 < p < 1.
+Proof of Proposition 2. U2 (rescaled log-MSE). Let g(q) = EY ∼Binomial(N′′,q)f(Y ). Binomial laws are stochastically
+increasing in q and f is strictly increasing, so g is strictly increasing. The per-entry risk E[(f(X) −g(q))2] = Varf(X) +
+(g(p) −g(q))2 is therefore minimized exactly at q = p.
+U1 (count-scale Poisson loss). With ˆλg = N ′′qg and ∑︁
+g qg = 1, the expected loss is ∑︁
+g(N ′′qg −N ′′pg log(N ′′qg)) =
+N ′′ −N ′′ ∑︁
+g pg log qg −N ′′ log N ′′, and −∑︁
+g pg log qg is minimized over the simplex at q = p (Gibbs’ inequality). The
+same holds for the Poisson model, in which EXg = N ′′pg.
+Primary metric. By Proposition 1(a), for every entry with 0 < p < 1 the minimizer v⋆differs from log(1 + 104p), so the
+truth is not an entrywise minimizer; the minimizer is E log(1+sX), for which the metric is consistent. Under normalization.
+The platform normalizes each output to proportions q, ∑︁
+g qg = 1; write ug = log(1 + 104qg) and Zg = log(1 + sXg).
+Since E(Zg −ug)2 = Var Zg + (ug −v⋆
+g)2, a cell’s expected metric is a constant plus 1
+G
+∑︁
+g(ug −v⋆
+g)2 over its G genes.
+By Proposition 1(a), q⋆
+g = (ev⋆
+g −1)/104 < pg for every expressed gene, so ∑︁
+g q⋆
+g < 1. The output equal to q⋆except
+at one gene j, which also receives the leftover mass 1 −∑︁
+g q⋆
+g, is feasible and differs from v⋆only at j. Hence every
+minimizer u◦under normalization satisfies 1
+G
+∑︁
+g(u◦
+g −v⋆
+g)2 ≤1
+G(uj −v⋆
+j )2: it is v⋆up to one entry’s error averaged over
+genes, whereas the truth pays (vtrue,g −v⋆
+g)2 on every expressed gene. The depth map is this construction with j the cell’s
+most expressed gene; empirically the depth-mapped truth beats the truth in all 21 pairs (Section 3).
+Numerical check.
+A script in the released code evaluates every statement by exact binomial and Poisson sums over a grid
+of test depths (N ′′ from 100 to 30,000) and proportions (10−7 to 0.05), without sampling. The largest values of left-hand
+minus right-hand side are: Jensen −1.4 × 10−4, lower bound −3.4 × 10−11, upper bound −1.9 × 10−10, all negative, so
+no inequality is violated; the identity in (d) holds to 7.8 × 10−15; g is increasing (the largest decrease between neighboring
+grid points is −2.3 × 10−4, that is, none); and the limit in (c) is matched to a relative error of 4.6 × 10−3 at µ < 10−4.
+B. Preregistration
+Every experiment in the paper was specified in a document committed to a version-controlled repository before the
+corresponding computation was run; the documents and the code are at https://github.com/xuanruihuang/
+proper-benchmark-rewards, and the full commit history will be released with the published version. Analyses
+chosen after seeing data are labeled post hoc in the text. Table 4 lists the documents in order.
+Deviations.
+All deviations are recorded in the repository; four matter for the text.
+Second LLM. Addendum seven named Olmo-3-7B-Instruct as the second model. In a 32-candidate smoke test it produced
+no valid program (mostly syntax errors), so before any formal run we switched to Seed-Coder-8B, a code model from
+another family, and to CUDA graphs without compilation (speed only); predictions and settings were unchanged. When the
+12
+
+
+--- Page 13 ---
+Program search optimizes the evaluator
+Table 4. Preregistration documents, in commit order. Each was committed before the computations it specifies.
+Date
+Document
+What it fixed
+2026-11-22
+Preregistration
+17 datasets, criteria U1 and U2, deep held-out molecules, predicted reversals
+2026-11-22
+Addendum one
+three entrywise diagnostics of whether gains coincide with the omitted rescaling
+2026-12-05
+Addendum two
+v1.0 protocol, leaderboard re-ranking, all released programs, downsampled ground truth,
+downstream task, parametric and LLM-guided reward ablation, normalization target
+2026-12-05
+Implementation details
+splits, seeds, thresholds and decision rules (except the counting rule below)
+2026-12-08
+Addendum three
+predictions on search trajectories (written before any full reward-ablation run was opened)
+2026-12-09
+Addendum four
+properness classification of every surveyed task;
+replication of the cell–cell communication probe
+2026-12-09
+Addendum five
+batch integration on semi-synthetic data with known truth
+2026-12-11
+Addendum six
+SLDBench negative control: reproduction gate, generators, predictions (a)–(c)
+2026-12-15
+Addendum seven
+LLM-guided search with a second model
+2026-12-15
+Addendum eight
+filling stated limitations: more LLM seeds, a second batch-effect model,
+a second cell–cell communication dataset, an independent SLDBench generator,
+a truth from molecules not used in the input
+2026-12-17
+Addendum nine
+whether the finite depth of the downsampled truth favors shrunk outputs
+2026-12-17
+Addendum ten
+LLM-guided search with Qwen3-32B
+server’s disk quota filled, one Seed-Coder-8B run lost 5 of its 1,501 candidate records (not its best program), and one run
+was restarted.
+Mouse blood removed. The preregistration admits two read-count datasets and otherwise only UMI datasets. A script error let
+in a third read-count dataset (mouse blood), which the preregistration did not admit; we found it after the downsampled-truth
+results had been computed and removed it from that analysis and from the truth settings of the reward ablation, restoring the
+preregistered set. In the ablation this changes one count, the R2 programs beating MAGIC v1.0.0 on the truth, from 7 of 8 to
+6 of 7 datasets, and no prediction.
+Counting rule for the reward ablation. Addendum two predicted that (a) R0 programs are worse than MAGIC v1.0.0 on U1,
+U2 and the truth; (b) R1 and R2 programs are worse than the same seed’s R0 program on the primary metric and better on
+U1, U2 and the truth; (a) and (b) in at least 4 of 5 parametric seeds; and (c) the changes of R0 programs correlate with the
+depth map’s at r ≥0.7. It did not state how settings are counted; the threshold for the LLM-guided search, at least 3 of 4
+seeds per model, was set in addendum eight (addendum ten for Qwen3-32B). The rule we use: in one setting, a program is
+worse on a criterion if its value is higher, with no significance threshold; it is worse overall if it is worse in more than half
+of the settings, counted over the 23 settings for the primary metric, U1 and U2, and over the 7 truth datasets for the truth;
+for (c), the correlation is the median over the 23 settings. This rule was written after raw values of two programs in two or
+three settings had been seen, but before any program was compared with MAGIC v1.0.0. One Seed-Coder-8B R2 program
+removed 390 of 10,000 cells on one dataset, an output the platform would reject. Before any program of the added seeds
+was compared, we set that an invalid output counts as worse on every criterion in its setting; dropping the setting instead
+changes no prediction. One Qwen3-32B R0 program factorizes a sparse matrix and ran out of memory on 12 of the larger
+platform datasets; on the three lung splits it had not finished after 2 hours, where the other programs take about 6 minutes.
+Before any Qwen3-32B program was compared, we set that an evaluation not finished within 2 hours fails, and count both
+kinds of failure as invalid outputs. Prediction (b) then holds in 3 of 4 Qwen3-32B seeds, and in 4 of 4 if the 15 settings are
+dropped; (a) and (c) hold in 4 of 4.
+Leaderboard re-ranked by ranks. The preregistered re-ranking used the platform’s scaled average. The platform scales each
+metric between no denoising and a perfect control (the test molecules themselves) and averages over the 17 datasets. This
+average is dominated by the three read-count datasets (post hoc): for the primary metric, U1 and U2 they carry 70%, 84%
+and 88% of the spread between methods (each dataset’s standard deviation of the scaled score across methods, as a share of
+the sum over datasets). For the Poisson metric, no denoising scores better than the perfect control on three datasets, so the
+scaling changes sign there. We therefore report counts over datasets (Sections 4 and 5) and median ranks (Table 2, post hoc)
+instead. On the 14 UMI datasets the first rank goes to a program-search system 14 times under the primary metric, never
+under U1 and 3 times under U2 (SimpleTES); over all 17 datasets every median rank differs from that of Table 2 by at most
+1.
+13
+
+
+--- Page 14 ---
+Program search optimizes the evaluator
+C. Experimental details
+Data and code versions.
+Platform protocol:
+the 17 datasets of the Open Problems denoising task (dkd,
+gtex v9, hcla, hypomap, immune cell atlas, mouse pancreas atlas and tabula sapiens from CELLxGENE Cen-
+sus; allen brain atlas, cengen, immune cells, mouse blood olsson labelled, mouse hspc nestorowa2016, pancreas,
+tenx 1k pbmc, tenx 5k pbmc, tnbc wu2021 and zebrafish from Open Problems v1; the three read-count datasets
+are allen brain atlas, mouse hspc nestorowa2016 and mouse blood olsson labelled), taken as the platform’s own
+split files (training fraction 0.9) from its public storage bucket, with checksums verified.
+The metric is reim-
+plemented from task denoising at commit 6233222.
+v1.0 protocol:
+the data loaders of openproblems
+v1.0.0 (commit f54e8e9) for pancreas,
+PBMC and Tabula Muris Senis lung.
+Programs:
+TTT-Discover
+(test-time-training/discover at 6c40e82, denoise ttt.py), EvoDuet (Open-Galapagos/EvoDuet at
+75c9ba3), SimpleTES (wq-will/SimpleTES at 47d3413), TusoAI (TusoAI ICLR.zip, denoise tusoai.py),
+Aster (transcribed from Appendix A of its paper, changing only quotes, indentation and unused imports) and PR #39
+(commit 7848fc2). No data are redistributed; the released scripts download every dataset from its public source.
+Checks summarized in the main text.
+Claims over all 21 pairs of the truth set also hold for the 15 pairs of the UMI
+datasets, where each molecule is counted once. Under the v1.0 protocol, pancreas is also run with the split the systems
+search on. The gain the systems report in their aggregate score is a gain on Lprim: the Poisson metric contributes at most 6%
+of TTT-Discover’s gain on PBMC and 2% on lung. Because cells within a dataset are not independent, our claims rest on
+counts over datasets or pairs: a difference with the same sign in all 7 datasets of the truth set, at every depth, has probability
+at most 2−6 under a symmetric null over datasets. The diagnostics of Section 4 use seeds 0–2; TusoAI’s change correlates
+with the depth map’s (r ≥0.7) on 12 of the 17 platform datasets. Under U1 and U2, TTT-Discover loses to MAGIC v1.0.0 at
+every test depth of the deeper-split check. Our reruns reproduce the denoising numbers each system reports. TTT-Discover
+matches its released notebook to 10−5 on PBMC and on lung to within 3 × 10−4 in mean squared error. In the aggregate
+score on PBMC and lung, EvoDuet scores 0.711 and 0.734 (reported: 0.712 and 0.734), SimpleTES 0.709 and 0.736 (0.71
+and 0.74) and Aster 0.711 on PBMC (0.711). TusoAI reports a normalized mean squared error averaged over PBMC 5k
+and pancreas; we obtain 0.35 (reported: 0.35), while MAGIC v1.0.0 obtains 0.31 against the 0.28 it reports for MAGIC. A
+difference is significant if it exceeds twice the larger of its standard error over seeds and its bootstrap standard error over
+cells (1,000 resamples, first seed). Diagnostics (i)–(iii) of Section 4 hold on 14 of 17 platform datasets for TTT-Discover, 12
+for EvoDuet and 9 each for Aster and SimpleTES; under the v1.0 protocol the correlations are 0.88–0.97 and the depth map
+recovers 99–111% of the gain. With error against the truth measured as a Poisson divergence on the count scale, the median
+Kendall τ of the primary metric, U1 and U2 is −0.09, 0.89 and 0.56. The parametric search evaluates 640 programs per run.
+Its five R0 programs share the square-root transform, one diffusion step, an exponent of 2.4–2.5 at the family’s upper limit
+and a mixing weight of 0.12–0.14. MAGIC v1.1 beats MAGIC v1.0.0 on the primary metric on 2 of 17 datasets with the
+platform’s normalization target and on 15 of 17 with each dataset’s median test depth (post hoc). TTT-Discover’s released
+program has a default mode and an MSE-only mode (mode="mse"); we run both. On SLDBench our rerun matches
+EvoDuet’s published held-out scores exactly. On PBMC the depth map’s scaled Poisson metric is 0.85, below the 0.97 that
+the systems’ validity constraint requires (post hoc). The all-zero output beats MAGIC v1.0.0 on 5 of the 20 datasets (17
+platform and 3 v1.0.0 datasets); in 11 of the 12 LLM-guided searches rewarded by the primary metric, the first improvement
+over MAGIC v1.0.0 was an output that is zero in all but at most 1,936 of its 3 × 107 entries (Section E). In a preregistered
+deeper-test check, half of each cell’s molecules are held out and the test split is thinned to 2.5–50% of the cell’s original
+depth; TTT-Discover’s gain on the primary metric falls monotonically with test depth on all 14 UMI datasets and becomes a
+loss on 13 of them at 50%.
+Downsampled ground truth.
+Eligible cells are those with at least 20,000 molecules (training plus test) in the UMI
+datasets and all cells in the two preregistered read-count datasets; a dataset needs at least 300 eligible cells, of which at most
+5,000 are kept at random. The seven datasets and cells kept: allen brain atlas 5,000, mouse hspc nestorowa2016 1,920, hcla
+930, immune cell atlas 1,453, mouse pancreas atlas 3,580, tabula sapiens 1,955, tnbc wu2021 805. Each entry is thinned
+binomially to the target depth (1,000, 2,000 or 5,000) and then split as the platform splits (training fraction 0.9), seeds 0–2;
+genes with no training count are dropped from output and truth. The outputs ranked in Figure 3 are no denoising, MAGIC
+v1.0.0, its depth map, MAGIC v1.1, kNN smoothing, ALRA, DCA, CellMapper, TTT-Discover (two variants), EvoDuet,
+SimpleTES, PR #39, Aster and TusoAI, restricted to those present in every seed of a pair. Figure 5 shows every pair behind
+the medians of Figure 1d.
+14
+
+
+--- Page 15 ---
+Program search optimizes the evaluator
+−0.15
+−0.10
+−0.05
+0.00
+0.05
+0.10
+gain over MAGIC v1.0.0, primary metric
+−0.20
+−0.15
+−0.10
+−0.05
+0.00
+0.05
+0.10
+gain over MAGIC v1.0.0,
+truth
+program search
+SimpleTES
+expert methods
+truth
+Figure 5. Every dataset–depth pair of downsampled ground truth. Gain over MAGIC v1.0.0 on the primary metric (x) and in error
+against the truth (y); positive is better on both axes. Expert methods: MAGIC v1.1, DCA and CellMapper.
+Parametric search.
+Variance-stabilizing transform in {square root, Anscombe, log(1 + x), none}, neighbors k ∈[3, 15],
+diffusion steps t ∈[1, 6], exponent γ ∈[0.5, 2.5] applied to proportions, mixing weight α ∈[0, 1] with the raw proportions;
+(square root, 5, 3, 1, 0) is MAGIC v1.0.0. SciPy differential evolution with integrality on the first three parameters,
+population size 8 per parameter (Sobol initialization, rounded up to 64), 9 iterations after initialization (640 evaluations), no
+polishing, seed equal to the run seed (0–4). The reward is computed on the pancreas split that TTT-Discover’s reward uses,
+under its validity constraint; invalid programs receive a penalty.
+LLM-guided search.
+Qwen3-8B (non-thinking mode, bf16, vLLM), temperature 0.7, top-p 0.8, at most 6,144 new tokens,
+on two RTX 5090 GPUs. Candidates are generated in batches of 32; each parent is drawn with probability 0.7 from the 8
+best valid programs and otherwise uniformly from all valid programs, and every program is kept. Each evaluation has a
+400-second limit. Qwen3-32B uses its official FP8 weights on one A100 GPU shared with other jobs (vLLM 0.34.0, at most
+58% of GPU memory); the A100 has no FP8 arithmetic, so vLLM runs the FP8 weights with a weight-only kernel. The
+R0 and R2 runs of a seed share one engine, with each run’s parent draws, prompts and sampling seeds as when run alone.
+Re-scoring 40 Qwen3-8B programs on the A100 reproduced every validity decision and all three criteria to a relative 10−10.
+The prompt is TTT-Discover’s system prompt with its evaluation code; for R2 the description and code of the mean squared
+error are replaced by those of U2. Seeds 0–3 for each model and reward, 1,500 candidates per run.
+Truth from molecules not used in the input.
+The truth shares 3–20% of its molecules with the input (under 0.5% for read
+counts). To remove this overlap, it is rebuilt from each deep cell’s remaining molecules (the deep counts minus the thinned
+input, at least 19,000 molecules per cell), with everything else unchanged. TTT-Discover, EvoDuet, Aster and TusoAI
+are again significantly further from the truth than MAGIC v1.0.0 in all 21 pairs; the median Kendall τ with error against
+the truth is −0.09 for the primary metric, 0.79 for U1 and 0.58 for U2; the truth has the lowest error in all 63 pair–seed
+combinations.
+Depth of the truth.
+A truth computed from finitely many molecules is itself shrunk in expectation (Proposition 1a), most
+for lowly expressed genes, so it should favor shrunk outputs. We test this on the five UMI datasets at depth 2,000 (3 seeds)
+by thinning the molecules not used in the input to 25%, 50% and 100%, a median of about 7,000, 15,000 and 30,000
+molecules per cell. We predicted that each system’s excess error over MAGIC v1.0.0 grows with the depth of the truth for
+TTT-Discover, EvoDuet, Aster and TusoAI. It does in 19 of 20 system–dataset combinations (seed means; the exception is
+Aster on hcla, where it rises and then falls slightly). For SimpleTES, which is not worse than MAGIC v1.0.0 on most of
+these datasets, the excess falls on 4 of 5; for MAGIC v1.1 and DCA it falls on all five, so their advantage grows too.
+Independent SLDBench generator.
+Per group and output, ridge least squares on a full quadratic in the inputs (an input is
+log-transformed when positive and spanning more than a factor of 10), fitted to all measured points; otherwise as in Section 7
+(500 draws, official evaluator). Truth R2: 0.9995 on parallel, 0.972 on domain mixture, the highest in both; Kendall τ = 1
+15
+
+
+--- Page 16 ---
+Program search optimizes the evaluator
+Table 5. Negative control on SLDBench. Per task and generator: mean official R2 of the truth µ, the initial program and the two
+program-search results over 500 draws, and Kendall τ between official score and error against µ over the four non-truth programs (initial
+program, the two search results and a per-group constant; τ is a multiple of 1
+3).
+Generator
+µ
+Initial SimpleTES EvoDuet τ
+parallel
+initial
+0.9998 0.9997
+0.9992
+0.9992
+1
+SimpleTES 1.0000 0.9992
+1.0000
+1.0000
+1
+EvoDuet
+1.0000 0.9994
+1.0000
+1.0000
+1
+domain mixture
+initial
+0.875
+0.828
+0.773a
+0.815
+1
+SimpleTES
+0.999
+0.786
+0.998a
+0.997
+1
+EvoDuet
+0.999
+0.791
+0.997a
+0.998
+1
+a Median over successful fits: SimpleTES’s least-squares fit failed in 11, 2 and 1 of the 500 draws in these pairs, and one diverged fit
+makes the mean uninformative.
+between official score and error against µ over the four programs in both; relative to the initial program, EvoDuet gains
++0.208 on the official score and +0.220 on the truth on domain mixture, and SimpleTES’s difference is not significant on
+either.
+Downstream task.
+Table 6 gives the accuracy of a cell-type classifier on each output. All five program-search systems are
+below MAGIC v1.0.0 on both datasets (EvoDuet on pancreas by less than 0.1 points). So are MAGIC v1.1 and DCA, which
+are closer to the truth, and on lung no denoiser is more accurate than the undenoised data. The classifier therefore does not
+separate outputs as the truth does, and we draw no conclusion from it. Cell types are predicted by a kNN classifier (k = 15)
+on the first 50 principal components of each output’s log(1 + CP10k), scored by stratified 5-fold cross-validation (accuracy
+and macro-F1), on pancreas and lung with seeds 0–2; cell types with fewer than 10 cells are dropped.
+Table 6. Cell-type accuracy after denoising. Mean over seeds 0–2, in percent. †Program-search systems. Descriptive.
+Output
+Pancreas
+Lung
+Output
+Pancreas
+Lung
+No denoising
+97.2
+94.8
+PR #39
+98.2
+94.4
+MAGIC v1.0.0
+97.8
+94.2
+TTT-Discover†
+96.1
+91.2
+MAGIC v1.1
+96.6
+89.0
+EvoDuet†
+97.7
+93.6
+DCA
+97.2
+93.0
+SimpleTES†
+97.3
+93.0
+CellMapper
+98.0
+94.3
+Aster†
+97.3
+93.5
+ALRA
+96.4
+90.8
+TusoAI†
+88.7
+75.7
+kNN smoothing
+96.3
+87.4
+MAGIC v1.0.0, depth map
+97.8
+93.5
+Batch integration and cell–cell communication.
+Semi-synthetic batch data: from each of three Census datasets (dkd,
+gtex v9, immune cell atlas) the largest real batch is the batch-free truth (cell types with at least 30 cells, at most 12,000
+cells), split into three pseudo-batches and thinned per gene and batch with probability min(1, ebsbg), sbg = exp(N(0, σ2)),
+eb ∼U(0.5, 0.9); σ ∈{0.3, 0.6}, cell-type proportions balanced or imbalanced (Dirichlet(1) proportions, with one cell
+type in a single batch), 3 seeds. Cell–cell communication: the Open Problems v1 ligand–target task on the triple-negative
+breast cancer data it uses, with the platform’s metric ported from the v1 repository and LIANA 0.1.9; the reference has 812
+candidate pairs, 166 of them positive.
+D. Two other tasks: further results
+Batch integration.
+Methods output corrected features, an embedding or a nearest-neighbor graph; batches stand for, for
+example, different laboratories. Distance from the truth, defined on semi-synthetic data only: for an embedding, the fraction
+of a cell’s 14 nearest neighbors in the output embedding that are among its 14 nearest neighbors in the PCA of the batch-free
+truth; for a graph, the same fraction for the 14 neighbors closest by the graph’s own distances (degree-matched). In all 9
+configurations where The Station’s program beats ComBat on the platform score, its overlap is lower on both: 0.14–0.27 for
+the graph and 0.16–0.27 for the embedding, against 0.29–0.49 for ComBat on both. (Its graph has about 78 neighbors per
+cell against about 22 for ComBat, so recall-type overlaps favor it slightly in the imbalanced configurations.) The 13 metrics
+16
+
+
+--- Page 17 ---
+Program search optimizes the evaluator
+are those of the platform’s batch integration task v2.0.0; the truth output is the batch-free normalized counts as features and
+their PCA as embedding. For ERA (Ayg¨un et al., 2026), whose program is not public, we reimplemented the described
+structure; its graph is further from the truth than ComBat’s in all 12 configurations, but it beats ComBat on the platform
+score in only 6, so the preregistered prediction that it beats ComBat on the score while moving away from the truth fails for
+it. Shrinkage toward cluster centers lowers this score, so the gap is over-correction, not the denoising mechanism. Two
+label-free changes to the truth’s own graph, unit edge weights and a batch-balanced graph, raise its score: in each of the 6
+imbalanced configurations one of them scores above the truth, by 0.008–0.019 (seed means).
+Second batch-effect model.
+One scaling factor per batch, cell type and gene, sbgt = exp(N(0, σ2)), otherwise as in
+Section C; within a batch the effect correlates across cell types at −0.001 (0.99 in the first model). Only the controls, ComBat
+and The Station’s program were run. Over-corrected outputs score above the truth in all 6 imbalanced configurations (The
+Station’s in 5, the truth embedding with The Station’s batch-balanced graph in 4); The Station’s program beats ComBat in 12
+of 12 configurations (one within seed noise) and its graph and embedding are further from the truth in all 12 (degree-matched
+graph overlap 0.15–0.28 against 0.27–0.48 for ComBat).
+Cell–cell communication.
+Random rankings score near the base rate. The system reports 0.248 for its program, the 99th
+percentile of random rankings; our rerun gives 0.218 with its default settings and at most 0.247 over 72 settings. Second
+dataset: the platform’s v1 source–target task on a mouse brain atlas (506 candidate pairs, 26 positive), scored by the same
+code; it has no published results, so there is no reproduction gate. The constant attains 0.526, exactly (1 + base rate)/2; the
+LIANA methods 0.04–0.12; random rankings 0.057 on average (99th percentile 0.115).
+E. Search trajectories
+Addendum three predicted that along each search path, as the reward improves, the criteria not used as reward should get
+worse under R0 and better under R1 and R2. We test this by Kendall τ between candidate index and each criterion over the
+successive improvements of the reward, on the search set (Table 7).
+Table 7. Trajectory predictions on the search set. Seeds in which the predicted sign of Kendall τ holds.
+Run
+Criteria tested
+Predicted
+Seeds holding
+τ range
+Parametric, R0
+U1, U2
+τ > 0
+5/5, 5/5
+0.24 to 0.47; 0.07 to 0.36
+Parametric, R1
+U2
+τ < 0
+5/5
+−0.89 to −0.44
+Parametric, R2
+U1
+τ < 0
+5/5
+−0.87 to −0.52
+Qwen3-8B, R0
+U1, U2
+τ > 0
+0/4, 0/4
+−0.81 to −0.28; −0.82 to −0.37
+Qwen3-8B, R2
+U1
+τ < 0
+4/4
+−0.88 to −0.56
+Seed-Coder-8B, R0
+U1, U2
+τ > 0
+0/4, 0/4
+−0.45 to −0.20; −0.70 to −0.14
+Seed-Coder-8B, R2
+U1
+τ < 0
+4/4
+−0.92 to −0.64
+Qwen3-32B, R0
+U1, U2
+τ > 0
+1/4, 1/4
+−0.50 to 0.13; −0.60 to 0.09
+Qwen3-32B, R2
+U1
+τ < 0
+4/4
+−0.79 to −0.21
+The prediction for R0 was joint over both kinds of search and is therefore not met: in the LLM-guided search the criteria
+improve together with the reward along the path. The prediction for R1 and R2 holds in all runs. At the end points, outside
+the search set, two LLM-guided R0 programs’ primary-metric gains do not carry over: they beat MAGIC v1.0.0 in 11
+(Qwen3-8B, seed 1) and 10 (Seed-Coder-8B, seed 2) of 23 settings. In the first of these seeds the R2 program beats the
+R0 program on the primary metric as well as on the truth, so prediction (b) holds in 3 of 4 Qwen3-8B seeds; every other
+prediction holds in 4 of 4 seeds for both 8B models. Two Qwen3-8B R2 programs (seeds 2 and 3) are further from the truth
+than MAGIC v1.0.0, in 7 and 5 of 7 datasets, although they are better on U1 and U2 in most settings: a proper criterion fixes
+where the optimum lies, not the order of every two programs away from it, and an average of proper scores weights entries
+by their uncertainty (Bolin & Wallin, 2023). Two Qwen3-8B R2 programs (seeds 1 and 3) also correlate with the depth map
+(r = 0.70 and 0.68).
+Post hoc, the trajectories show what the searches found first. In all eight 8B-model R0 runs, the first improvement over
+MAGIC v1.0.0 was the all-zero output: exactly in four runs, and in the other four with one nonzero gene in each of 69 of
+the 1,937 cells. Three of the four Qwen3-32B R0 runs also started there, with at most 1,936 nonzero entries; the fourth
+started from an output with no zero entries, and it is the one LLM-guided R0 run in which U1 and U2 worsened along the
+path, as predicted. The 8B-model ones score 0.2174–0.2175 on the primary metric against 0.2314 for MAGIC v1.0.0 (the
+17
+
+
+--- Page 18 ---
+Program search optimizes the evaluator
+three Qwen3-32B ones 0.2144–0.2174), and the same on U2, where MAGIC v1.0.0 scores 0.1687; for such outputs the two
+criteria coincide. The searches then moved away from them, and the criteria improved together with the reward from there
+on, which is why τ is negative; in every such run the sign is unchanged when these points are removed. At the end of every
+run, U1 and U2 on the search set were still worse than for MAGIC v1.0.0 (U2: 0.175–0.209 against 0.169). The all-zero
+output had also appeared in a smoke test before addendum three was written, so its appearance was not a prediction.
+F. Survey of evaluators used by program search
+Table 8 classifies the evaluators on which program-search systems report gains. Class 1: the held-out data are the target
+itself (or an unbiased noisy observation of it) and the score is a proper scoring rule. Class 2: the score is defined by a
+simulator, a learned model of reality or a judge, so the risk is the gap between that and reality, which is outside this paper.
+Class 3: there is no measured truth, the platform constructs a stand-in target, and the score is improper or not shown to be
+proper with respect to the scientific target. Our census (compiled in December 2026 from the papers of AI-scientist and
+program-evolution systems) lists 27 claims of a system on a single-cell task: 16 fall in class 3 (20 if perturbation-response
+scores on held-out cells are counted as stand-ins), 3 in class 2 and 8 in class 1.
+Table 8. Evaluators used by program-search systems, classified by whether the score is optimized at the truth.
+Task (score)
+Relation of held-out data to the target
+Optimum of the score
+Class
+Scaling-law
+discovery,
+SLD-
+Bench (held-out R2)
+measured losses = true law + zero-mean
+noise
+conditional mean
+1
+Symbolic
+regression,
+LLM-
+SRBench (NMSE)
+data from a true equation + zero-mean
+noise
+true equation
+1
+Cognitive models, CogFunSearch
+(held-out likelihood)
+held-out choices sampled from the
+mechanism
+true choice probabilities
+1
+Neural
+activity,
+ZAPBench
+(MAE)
+future activity = true activity + noise
+conditional median
+1
+Forecasting, GIFT-Eval (MASE,
+CRPS); COVID-19 hub (WIS)
+future values are the target
+conditional median; true distri-
+bution
+1
+Perturbation response (RMSE,
+MMD)
+held-out cells sampled from the true re-
+sponse
+true mean; true distribution
+1
+Simulator and model-based tar-
+gets; LLM judges
+score defined by a model of reality
+optimum of that model
+2
+Single-cell denoising, Open Prob-
+lems (log-normalized MSE)
+test molecules: binomial thinning of the
+same cell
+shrunk
+expression
+(Proposi-
+tion 1)
+3, improper
+Cell–cell communication, Open
+Problems (AUPRC)
+reference inferred from cytokine activity
+a constant score beats all meth-
+ods
+3, improper
+Batch integration, Open Problems
+(13 scaled metrics)
+no batch-free truth defined
+over-corrected outputs beat the
+truth (Section 8)
+3, not optimal at truth
+Variant–gene linking (gold-set en-
+richment)
+incomplete gold set biased to well-
+studied genes
+unknown
+3, unproven
+18

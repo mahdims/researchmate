@@ -1,0 +1,3455 @@
+--- Page 1 ---
+MARCO: Multi-Agent Research-and-Coding for Algorithm Optimization
+using External Knowledge
+Sandeep Nishad1, Venkatraman Ramakrishna1, Akshar Kaul1, Jayant Kalagnanam2, Andrea
+Giovannini3
+1IBM Research, India
+2IBM Research, Yorktown Heights, NY, USA
+3IBM Research, Zurich, Switzerland
+sandeep.nishad1@ibm.com, vramakr2@in.ibm.com, akshar.kaul@in.ibm.com,
+jayant@us.ibm.com, agv@zurich.ibm.com
+Abstract
+We propose MARCO, a methodology for multi-agent-driven
+algorithm optimization that explicitly separates the research
+phase—literature survey and design of proposal alternatives
+via the agent’s web-search and document-reading tools—from
+the coding phase—implement, benchmark, and reason about
+the result. The system comprises 4 agents: research, cod-
+ing, evaluator and a reviewer agent. This contrasts with evo-
+lutionary code-search systems such as AlphaEvolve and its
+open-source counterparts OpenEvolve, SimpleTES and Sky-
+Discover AdaEvolve and EvoX, which couple the same lan-
+guage model directly to a program mutator. We instantiate the
+methodology on the GPU optimization of LZ4 lossless com-
+pression, starting from the upstream open-source CPU refer-
+ence and targeting the closed-source nvCOMP-LZ4 codec as
+baseline. Driven by Claude Opus-4.8 through Claude Code,
+we report two generated GPU kernels that exceed nvCOMP by
+2× (compress) and 2.06 −5.36× (decompress) in geometric
+mean across 42 datasets.
+1
+Introduction
+Frontier large language models (LLMs) today are exhibiting
+a level of performance that makes it feasible to automate the
+discovery and optimization of algorithms, which is perhaps
+the most fundamental quest in computer science. Tradition-
+ally, algorithm discovery or optimization would require "a
+prolonged process of ideation, exploration, backtracking on
+unpromising hypotheses, experimentation, and validation",
+as aptly characterized by Novikov et al (Novikov et al. 2025).
+But recent research and practice has revealed that substan-
+tial portions of this process can be automated using modern
+LLMs (Novikov et al. 2025; Romera-Paredes et al. 2024;
+SkyDiscover 2026; Ye et al. 2026). Several coding agents
+exist that can produce optimized or even novel code from
+initial seed code ("code" being a formal representation of
+"algorithm") through multi-stage iterations and evolutions.
+In parallel, releases of new models with inbuilt thinking and
+chain-of-thought prompting, coupled with agentic assistants,
+e.g. Opus-4.8/Claude-Code, GPT-5.5-Pro/Codex, Gemini-
+3.1-Pro/Gemini-CLI, that provide access to tools or MCP
+servers like web search, have proven to be discovery/opti-
+mization agents in themselves. As examples, frontier models
+have recently been used to crack longstanding open Erdős
+multiple proposals (islands)
+theory
+code
+eval
+review
+Research
+Coding
+Evaluator
+Reviewer
+external knowledge via tools
+Figure 1: MARCO: algorithm optimization cycle.
+problems, producing novel proofs that human experts then
+verified and refined (Howlett 2026b,a). This raises the ques-
+tion: do evolutionary coding agents offer meaningful ad-
+vantages over direct usage of frontier LLM-backed agentic
+assistants?
+The question is not a purely academic one. Evolutionary
+coding agents have provided remarkable results that in an
+earlier era would have required a lot of manual effort and
+experimentation. But even these require non-trivial effort to
+bootstrap and configure for a given challenge and incur some
+cost. Their parameters, including the ideal prompt, need to
+be carefully selected, and tuned through trial-and-error. Dif-
+ferent backend LLMs, and perhaps a mix of LLMs, need to
+be experimented with to achieve desired results. Carefully
+designed and validated evaluation logic coupled with bench-
+marks needs to be provided before a run. And last but not
+the least, evolutionary coding agent runs can take a long
+time to terminate, running over many iterations and consum-
+ing a lot of tokens as multiple LLM calls must be made at
+each iteration with ever-increasing prompt sizes. Instead, if
+we can use a frontier model directly via its agentic assis-
+tant and achieve our goal purely through prompting, we can
+achieve a higher level of automation and ease of use com-
+pared to the evolutionary agents. We investigate this directly:
+do LLM-backed-agentic-assistant driven runs (Claude Code,
+Codex) produce outputs at least as good as those from evo-
+arXiv:2612.29655v1  [cs.MA]  4 Dec 2026
+
+
+--- Page 2 ---
+lutionary coding agents like AlphaEvolve, SkyDiscover, and
+SimpleTES while remaining agnostic to the problem? Fur-
+ther, we wanted to identify standard templates or procedures
+for the direct usage (i.e., prompting) of LLMs.
+To carry out our investigation, we need to pick one or
+more use cases. A literature survey shows that systems for
+algorithm discovery and optimization are validated empiri-
+cally, not theoretically, against selected examples; their effi-
+cacy rests on model quality, prompt quality, sound evaluation
+logic, and iterative refinement, all of which are invariant to
+the choice of problem. Therefore, a template that lets di-
+rect prompting beat evolutionary agents on one emblematic
+use case should extend to others. Under this assumption, we
+wanted to pick an algorithm that has evolved over decades
+through the traditional method of exploration, ideation, and
+validation, and so offering no low-hanging fruit, while re-
+maining highly relevant today. The algorithm we selected
+was LZ4 data compression and decompression (LZ4 Project
+2024), targeted primarily at optimizing data-transfer through-
+put in GPU kernels (Sakharnykh, LaSalle, and Karsin 2020).
+Our contributions in this paper are as follows:
+• MARCO: A multi-agent research and coding method
+for algorithm optimization: a method that separates the
+research phase from coding. Fig 1 shows the high level
+iterative flow of our method. The four agents work in
+cycle to generate theory, code, evaluate and review. The
+agents used here will have access to tools or MCP servers
+to get external knowledge.
+• An end-to-end realization of the methodology on the op-
+timization of LZ4 lossless compression for data trans-
+fers in NVIDIA GPUs, producing three structurally
+distinct implementations that exceed the closed-source
+nvCOMP LZ4 baseline (NVIDIA Corporation 2024) by
+2× in compression and 2.06–5.36× in decompression in
+geometric mean across 42 benchmark datasets.
+We present related works in Sec 2, then explain our
+methodology in Sec 3. We do a case study of GPU LZ4
+compression algorithm as a problem statement for algorithm
+optimization in Sec 4, followed by experiments in Sec 5, and
+finally conclude in Sec 6.
+2
+Related Work
+LLM-driven evolutionary code search:
+The most com-
+mon approach for algorithm discovery is island-based popu-
+lation evolution (Tanese 1989; Whitley 1994) using one LLM
+as a “mutator”, which updates parent code (code mutation)
+for optimization, benchmarks it and feeds the result back
+to LLM to generate next mutation, while aiming to diver-
+sify population using multiple islands. FunSearch (Romera-
+Paredes et al. 2024), AlphaEvolve (Novikov et al. 2025),
+AdaEvolve (Cemri et al. 2026), EvoX (Liu et al. 2026) and
+SimpleTES (Ye et al. 2026) are some of the latest work in
+this area. Rather than mutating code, we apply mutation and
+crossover in a tool-grounded research and design phase. Our
+work is not another harness or hyperparameter of evolution-
+ary search, but a different paradigm for structured discov-
+ery using a research–code–evaluate–review cycle rather than
+search via stochastic code mutations.
+LLM based GPU-kernel optimization:
+The strategy used
+in the QiMeng-Kernel (Zhu et al. 2026) decouples “macro-
+thinking” — using RL to train a lightweight LLM to se-
+lect optimization strategies — from “micro-coding” that
+implements them, while our approach treats LLM as a
+black box (no finetuning). Another system evolves GPU
+kernels with an island based MAP-Elites (Mouret and
+Clune 2015) archive, mutating candidate kernels through an
+LLM guided by hardware-aware feedback and meta-evolved
+prompts (Wiedemann et al. 2026). We reuse islands but seed
+each from a research-phase proposal, so search starts from
+grounded hypotheses. A recent multi-agent system (Wei et al.
+2025) optimizes CUDA kernels through a plan, code, test,
+and profile loop, but evolves a single kernel rather than
+an island based population. Other works generate or op-
+timize CUDA kernels through reinforcement learning (Li
+et al. 2025; Dai et al. 2026), autonomous and multi-agent
+pipelines (Wang and The PyTorch Team at Meta 2025; Sun
+et al. 2026), and hardware-aware prompting (Chen et al.
+2025; Jaber and Jaber 2026); none grounds design in a
+literature-driven research phase.
+While separating research from coding is not new in this
+domain, no prior works have used tool-grounded agents for
+the research phase (for literature survey, web search or docu-
+ment reading). Our Research Agent seeds islands with theory
+grounded proposals rather than mutated code, enabling inno-
+vative and novel improvements over state-of-the-art (SOTA)
+algorithms. Our Review Agent prunes ideas by reasoning
+rather than empirical metrics alone. It guides the Research
+Agent to specific bottlenecks and gaps for next iteration.
+These LLM-mutator search methods are also constrained
+by the LLM’s context-window limit on code size, while an
+agentic assistant is designed to overcome that.
+3
+Method: Multi-Agent Research and Coding
+Our method was inspired by the conjecture that LLMs ought
+to be used for different purposes at different stages of the
+algorithm discovery and optimization process. This conjec-
+ture in turn was the result of observing how evolutionary
+coding agents operate: i.e., portions of a codebase get incre-
+mentally modified to optimize the objective function given
+by the provided evaluation function. Anecdotally, outputs are
+better than the initial code but often not by much; novel im-
+provements are rare, and searches often plateau out or go
+down wrong trails (experimental results shown in Sec 5.3)
+Through testing and experimentation, we identified a promis-
+ing method that only required an LLM-backed agentic assis-
+tant (e.g., Opus 4.8 with Claude Code). We call this method
+MARCO. It separates the research phase (survey + theory
+generation) from the coding phase, and supplements these
+with evaluation and review phases, coordinated through four
+specialized agents: Research, Coding, Evaluator, and Re-
+viewer. Because these agents run through an agentic assis-
+tant (instead of directly prompting LLMs), they can use tools,
+letting the Research Agent stay aware of SOTA algorithms
+and generate proposals that genuinely improve on them, and
+apply optimization techniques drawn from the latest litera-
+ture. We detail the design principles behind this separation
+in Sec. 3.1 and each agent’s role in Sec. 3.2. We refer to
+
+
+--- Page 3 ---
+iterations and versions (v1–vM) interchangeably.
+3.1
+Design Principles
+• Problem-agnostic separation of concerns. Separating
+knowledge acquisition and design from implementation,
+evaluation, and review ensures that the Research Agent
+is focused on generating hypotheses or ideas that may or
+may not work, which simplifies the algorithm generation
+compared to the LLM-as-mutator approach in AlphaE-
+volve (Novikov et al. 2025), SimpleTES (Ye et al. 2026),
+and SkyDiscover (SkyDiscover 2026), where the LLM
+assumes the burden of a complex task in its entirety, gen-
+erating code that is an optimized version of previous code.
+• Tool-grounded research. The Research Agent can use
+tools like web search, document reading or literature sur-
+vey exposed via built-in and MCP-server integrations, to
+get updated knowledge of the domain, without needing
+to finetune the LLM for the domain, unlike the “macro-
+thinking” proposed in Zhu et al. (2026).
+• Combinatorial idea exploration. Because optimization
+ideas need not compose additively — combinations may
+synergize or interfere — the best-performing combination
+cannot be predicted from the single-idea results alone.
+Each version therefore implements and evaluates all non-
+empty combinations of the iteration’s top-k ideas and
+retains the empirically strongest.
+• Traceable rationale and provenance. Every design de-
+cision is written to an artifact: the Research Agent pro-
+duces theory.md, the Evaluator evaluation.md,
+and the Reviewer review.md. Each version directory is
+self-contained and frozen once its successor is created, so
+the lineage forms a traceable chain back to the proposal,
+measurement, and review that produced it, and every ver-
+sion stays independently reproducible. A mutation loop
+cannot give this: a diff records what changed, not why.
+• Structured branch pruning. Low yield ideas/branches
+are retired by explicit, reasoned decisions from the Re-
+viewer and Research Agents rather than by population
+attrition, so every pruning is justified and recorded. Be-
+cause the Research Agent may draw on any idea from any
+prior proposal or iteration, retired branches are not lost:
+ideas that underperformed or needed refinement remain
+available for revival in later versions.
+3.2
+Agent Roles
+Research Agent
+does deep research using external knowl-
+edge such as SOTA literature gathered via tools and generates
+three fundamentally different proposals, pragmatic →inno-
+vative, where at least one proposal is ambitious. These are
+similar to multiple islands in population based evolutionary
+search, but here they are differentiated by theory via propos-
+als (Fig. 2a). In the iterative loop, based on previous reviews
+and codes, it generates the top three ideas for the next version
+and names an explicit base version vK to build on (research
+mutation), which enables discarding bad lineages. It can also
+take ideas from other proposals (islands) to generate the next
+theory (research crossover). Even in this case, access to tools
+Agent
+Consumes
+Produces
+Research
+previous review.md,
+existing versions, we-
+b/literature
+proposals.md,
+theory.md, chosen
+base vK
+Coding
+theory.md, base ver-
+sion vK
+candidates bc: b1 . . . b7
+(v1: one impl.)
+Evaluator
+candidates
+b1 . . . b7,
+evaluation harness that
+gives metrics µc
+i
+evaluation.md,
+selected vM (delegates
+build/correctness
+re-
+pair to Coding)
+Reviewer
+theory.md,
+evaluation.md,
+candidate code b1 . . . b7
+review.md:
+pre-
+dicted vs. measured,
+originality (1–5), code
+bottlenecks
+Table 1: The four agents and their artifact interface. Each
+agent records its findings in files that later agents read, keep-
+ing design, implementation, evaluation, and review as dis-
+tinct responsibilities and leaving a traceable record behind
+every version.
+lets the agent search for works that aid optimization or over-
+come the specific blockers that caused promising ideas to be
+pruned earlier. It writes initial proposals to proposals.md
+and theory for iterations M > 1 in theory.md.
+Coding Agent
+implements the Research Agent’s designs,
+decoupling implementation from ideation, unlike the LLM-
+as-mutator approach, which generates one better code from
+a parent. Once a research proposal or theory is generated,
+it is easy for Coding Agent to just focus on implementa-
+tion based on theory rather than optimizing and coding at
+the same time. For the initial proposal it produces a sin-
+gle implementation v1; from v2 onward it implements all
+seven combinations of this proposal’s iteration M’s top three
+ideas {A, B, C}: {A, B, C, A+B, A+C, B+C, A+B+C}
+indexed c = 1, . . . , 7 as candidates bc: b1, . . . , b7, each built
+on the vK given by the Research Agent.
+Evaluator Agent
+compiles the seven candidates, verifies
+correctness, and benchmarks those that pass. Each bench-
+mark is repeated ρ times and the median taken to suppress
+hardware noise. Let µc
+i(r) be the ith benchmark metric of bc
+on repetition r. The Evaluator selects vM by:
+vM = arg max bc : 1≤c≤7 Agg
+i
+(︂
+median ρ
+r=1 µc
+i(r)
+)︂
+,
+(1)
+where the problem-specific Agg reduces the per-metric
+medians to a scalar. The Evaluator logs the selection and
+all seven results in evaluation.md. Build or correctness
+failures are delegated back to the Coding Agent with the
+failure logs for up to three retries rather than triggering a
+fresh research–coding iteration or discarding the idea, so
+an implementation bug is never scored as an idea failing.
+Candidates still failing after the retries are also documented.
+Reviewer Agent
+acts as a critic. It consumes theory.md,
+evaluation.md, and the seven generated codes, and
+writes review.md. It rates each idea’s originality on a 1–5
+
+
+--- Page 4 ---
+Research Agent
+generate 3 proposals
+Problem statement
++ initial code
+External knowledge
+literature, web, docs
+Proposal 1
+(island)
+Proposal 2
+(island)
+Proposal 3
+(island)
+proposals.md
+iterate
+iterate
+iterate
+crossover
+crossover
+crossover
+Reporting: per-proposal + consolidated report
+best-version table vs. baselines, plots, insights
+(a) Island-model workflow
+Research
+Agent
+Coding
+Agent
+Evaluator
+Agent
+Reviewer
+Agent
+External knowledge
+literature, web, docs
+vM/theory.md
+vM/b1-b7
+vM/evaluation.md
+debug + repair
+build/correctness, up to 3×
+vM/review.md
+iterate
+up to T
+Eval harness
+median over ρ runs
+best-of-7 ⇒vM
+7 idea-combinations
+A, B, C, . . . , A+B+C
+(b) One refinement iteration
+Figure 2: MARCO methodology. (a) The problem statement, initial code, and tool-grounded external knowledge feed the
+Research Agent, which emits three competing proposals (proposals.md) that seed a population of islands, refined indepen-
+dently (iterate) and exchanging ideas across islands and versions (crossover). (b) One refinement iteration (Algorithm 1): the
+Research, Coding, Evaluator, and Reviewer Agents pass work through immutable files, with the Evaluator delegating repairs
+back to the Coding Agent (dotted)
+scale (minor tweak to substantial innovation), which moti-
+vates the Research Agent toward ideas that are both novel
+and effective. It also contrasts predicted against measured
+gains, reporting gaps or regressions with their likely causes,
+the winner’s strengths and weaknesses, the performance bot-
+tlenecks it finds in the code, and flags any promising rejected
+ideas for future iterations.
+3.3
+Algorithm Steps
+Each proposal N has its own working directory: proposalN,
+and within each proposal, each version vM (iteration M) has
+its own working directory to write generated theory, codes,
+evaluation results, and reviews. Figure 2 visualizes the steps
+of our methodology explained below:
+1. Research Agent reads problem statement, initial code,
+and then uses external knowledge gathered via tools. It
+then generates 3 proposals, first being pragmatic to last
+being highly innovative and ambitious and writes them to
+proposals.md.
+2. Loop for T times, v1–vT : For iteration M, repeat follow-
+ing steps for each proposal N, in proposalN directory.
+(The steps for v2–vT iterations are detailed in Alg. 1 and
+visualized in Fig 2b.)
+• Coding Agent: For M = 1 implements v1 based on the
+proposal N; else generates 7 candidate codes vM/b1–
+b7 for the 7 combinations of 3 ideas. We use bc as the
+directory name where codebase for cth candidate lies.
+• Evaluator Agent evaluates: v1 if M = 1, else vM/b1–
+b7 and writes results to vM/evaluation.md. Del-
+egates any code with build or correctness failure back
+to Coding Agent to debug, max up to 3 times.
+• Reviewer
+Agent
+reads
+vM/evaluation.md,
+vM/theory.md or proposals.md (for M = 1),
+and vM/b1–b7, and generates its critic review in
+vM/review.md.
+• Once vM is complete for every proposal, the Research
+Agent reads vM/review.md together with the code
+and reviews of all earlier iterations, selects the base
+version vK ∈V to build on, and writes the top three
+ideas for the next iteration to vM+1’s theory.md.
+It may crossover ideas from other proposals or earlier
+iterations, including ones that did not work, keeping
+diversity across lineages instead of just refining one.
+3. Reporting: A per-proposal report records every idea gen-
+erated, even pruned ones, and the path that led to the best
+version, along with their results. A final consolidated PDF
+report then collects the theory of each proposal through
+its best version, tabulates its results per proposal against
+the baselines, and adds comparison plots and analysis.
+4
+Case Study: GPU LZ4 Compression
+LZ4 (LZ4 Project 2024) is a high-throughput, lossless byte-
+level compression algorithm in the LZ77 family. It encodes
+the input as a stream of tokens, each a run of literal bytes
+followed by a back-reference (an offset and a match length)
+into the already-decoded output. Because the algorithm is
+lossless, the metrics we sought to optimize were compres-
+sion and decompression throughput and compression ratio.
+The application we targeted was GPU-to-GPU data trans-
+fer (Sakharnykh, LaSalle, and Karsin 2020), which is bot-
+tlenecked by the speed and bandwidth of the interconnect
+(e.g., PCIe). Here, it’s typically faster to compress data be-
+
+
+--- Page 5 ---
+Algorithm 1: One version-refinement iteration (Fig 2b): pro-
+ducing version vM and its review RM (proposal N)
+Require: RM−1, existing versions V
+1: (I, vK) ←Research(RM−1, V)
+2: for c = 1 to 7 do
+3:
+bc ←Code(I, vK, c)
+4:
+bc ←BuildVerify(bc) {compile + correctness; on
+failure, up to 3 repair retries delegated to Coding}
+5:
+sc ←Agg
+i
+(︂
+median ρ
+r=1 µc
+i(r)
+)︂
+6: end for
+7: E ←{(bc, sc) : 1 ≤c ≤7}
+8: vM ←arg max bc sc
+9: RM ←Review(I, E) {originality 1–5; predicted vs.
+measured; code bottlenecks}
+10: return vM, RM
+fore a transfer and decompress after. Current state of the
+art is nvCOMP’s LZ4, NVIDIA’s vendor-tuned GPU ver-
+sion (NVIDIA Corporation 2024).
+Problem Statement:
+Our goal is to surpass nvCOMP’s
+LZ4 GPU compression and decompression throughput.
+Compression ratio is reported but is not a constraint, so a
+kernel may trade ratio for throughput. Let D be the dataset
+suite and k a candidate kernel. For a dataset i, all through-
+puts are taken as the median over ρ runs: T c
+k(i), T d
+k (i) for k
+and T c
+nv(i), T d
+nv(i) for nvCOMP (compression and decom-
+pression, respectively). The compression and decompression
+speedups, c×(k) and d×(k), are the geometric means of the
+per-dataset throughput ratios,
+c×(k) =
+(︂∏︂
+i∈D
+T c
+k(i)
+T cnv(i)
+)︂1/|D|
+, d×(k) =
+(︂∏︂
+i∈D
+T d
+k (i)
+T d
+nv(i)
+)︂1/|D|
+,
+and the objective is their geometric mean,
+max
+k
+S(k) =
+√︁
+c×(k) · d×(k) .
+(2)
+The kernel k should pass correctness verification, else
+S(k) = 0 is given.
+Initial Code:
+Since nvCOMP library is closed source,
+we take an open source implementation of LZ4 (LZ4
+Project 2024), naively port it for GPU using __device__
+and __global__ specifiers, and created gpu API func-
+tions (the evolution shouldn’t modify their signatures):
+LZ4_compress_gpu, LZ4_decompress_gpu, and
+LZ4_compressBound, that launch the existing API
+LZ4_compress_default, LZ4_decompress_safe
+and LZ4_compressBound on a single GPU thread. This
+is to use this as a working initial code for the algorithm op-
+timization problem. The initial code itself runs at roughly
+0.001× nvCOMP’s throughput.
+4.1
+Algorithms Discovered
+All discovered kernels using our method, replace the single-
+threaded seed with the same structure: the input is split into
+independent 64 KiB chunks, one warp processes each chunk,
+and the 32 lanes in a warp copy literals and matches together
+with vectorised uint4 loads. The output stays valid standard
+LZ4, so each kernel is a drop-in. On top of this the proposals
+produced two designs. Proposal 2 reached almost the same
+design as Proposal 1, so we describe the other two.
+Kernel 1 (Proposal 1).
+This kernel (K1) design speeds
+up the decoder without changing the token stream, so the
+compression ratio is preserved. Lane 0 reads a batch of tokens
+into a shared-memory descriptor array, and the 32 lanes then
+copy the literals and matches of that batch together. On the
+compress side the shared-memory hash table is made smaller
+to raise occupancy. The kernel is faster than nvCOMP on both
+compression and decompression with no loss in ratio.
+Kernel 2 (Proposal 3).
+This kernel (K2) design keeps
+the same decoder but changes the token stream at compress
+time with a minimum match length that depends on match
+distance: short matches at far offsets are dropped and writ-
+ten as literals. This gives longer, literal-heavy runs that the
+warp copies at full bandwidth, so decompression is much
+faster, at the cost of compression ratio on token-dense data.
+The distance-based minimum match came from the Research
+Agent’s literature survey and not from mutating the previous
+version, which is the kind of change a plain mutation loop is
+unlikely to find. There is no ratio constraint in the problem,
+only exact round-trips, so this trade is allowed.
+4.2
+Outcome
+Both kernels exceed the closed source nvCOMP-LZ4 base-
+line with full table in Sec 5.3. Kernel 1 beats nvCOMP at
+no compression ratio cost, while Kernel 2 trades ratio for
+peak throughput (a Pareto pair). Kernel 2 was rated highly
+innovative (4/5) by Review Agent which means there are no
+similar existing works and is evidence that our methodology
+is doing actual research design not mutation.
+5
+Experiments
+We ran MARCO on LZ4 compression using Claude Code.
+We prompted Claude Code with a complete set of instruc-
+tions for tackling an algorithm: agent roles, problem state-
+ment, constraints, baseline, and evaluation harness usage.
+Claude Code spawns sub-agents, each serving a different
+purpose as defined in Section 3.2, to generate kernels (see
+Section 4.1) and select the top two candidates on the basis of
+performance. To compare with state-of-the-art evolutionary
+search methods (that do not need LLM finetuning), we also
+ran: OpenEvolve (OpenEvolve 2025) (an open source imple-
+mentation of AlphaEvolve (Novikov et al. 2025)), AdaEvolve
+and EvoX search methods from SkyDiscover (SkyDiscover
+2026), and SimpleTES (Ye et al. 2026) on this LZ4 com-
+pression optimization problem. For a fair comparison, we
+used the two fixed set of prompts P1 and P2 (Table 2)
+with all four search methods, where P2 just adds over P1:
+“to avoid overfitting to evaluation metric and generalize for
+larger datasets”. The prompt P3 used with MARCO had
+instructions on agent roles and method steps and fewer prob-
+lem solving instructions compared to P1 and P2. We wanted
+to determine how well MARCO perform with minimal in-
+structions. (Exact prompt details are included in the code
+
+
+--- Page 6 ---
+supplement.) We compared all methods using the datasets
+and metrics defined below.
+5.1
+Datasets
+For evaluation and benchmarking we collected a total of 42
+datasets, covering all types and sizes of datasets of different
+sizes:
+• Synthetic bytes: ZEROS (string of zeros), REPETITIVE
+(a repeated string), RANDOM (pseudorandom string),
+and MIXED, an equal sized concatenation of the other
+three. This covers corner cases of data.
+• Floating point: 33 datasets aggregated and distributed by
+FCBench (Tian et al. 2024). A comprehensive benchmark
+for floating point, common in compression literature.
+• Integer:
+MORTGAGE_COL0_LONG
+(Fannie
+Mae
+2024) (int64) and USCENSUS_COL8_INT32 (U.S. Cen-
+sus Bureau 2024).
+• String:
+MORTGAGE_COL2_STRING
+and
+MORT-
+GAGE_COL30_STRING (Fannie Mae 2024), plus EN-
+WIK9 (Hutter 2024).
+Held-out datasets: Out of these, we selected 8 as "held-
+out" datasets, which are never used in any evaluation during
+evolution. Only the remaining 34 datasets were used for code
+evolution. We retained all synthetic and integer datasets and 2
+string datasets for evolution, as they give insight into different
+data types. The details of full dataset list and heldout dataset
+are included in appendix.
+Progressive Dataset Strategy: All search methods started
+from same initial code, and ran for fixed 150 iterations, while
+our method ran for T=9 iterations. The evolution of code
+across all methods was divided into two phases:
+• For the first 100 iterations of search methods and M =
+1 →6 of our method, only 10 datasets (4 synthetic, 2
+FCBench, 2 integer, 2 string) are used, each capped at
+10 MB. This is to speed up evaluation of early iterations.
+• For the next 50 iterations of search methods and M =
+7 →9 of our method, all 34 datasets (including the pre-
+vious 10) are used at full size, so that the code evolves
+over full-sized data.
+After each method generated its best code, final bench-
+marking was done over the complete set of 42 datasets (in-
+cluding 8 held-out datasets) and is reported in this paper.
+5.2
+Metrics and Evaluation
+In our method, a single run does a “warm up pass” (to avoid
+outliers) and then reports average of throughputs and ratios
+over 10 iterations. We repeated each run ρ times, and com-
+puted median of throughputs per dataset, to suppress hard-
+ware noise. Inter-Quartile Range (IQR) was also reported
+to visualize spread of the noise. ρ = 3 during evolution
+and ρ = 10 during final benchmarking. These median com-
+pression and decompression throughputs were then used to
+compute the speedup S(k) as defined in Eq. 2, the aggregate
+score of a candidate kernel k shared by all search methods.
+To benchmark our evaluations, we relied on the open
+source Velox execution engine for data processing sys-
+tems (Pedreira et al. 2022). Specifically, we used the cuDF
+Method
+Prompt
+c×
+d×
+S
+ratio×
+OpenEvolve
+P1
+0.50
+0.07
+0.19
+1.02
+P2
+0.48
+0.08
+0.20
+1.04
+AdaEvolve
+P1
+0.26
+1.08
+0.53
+1.04
+P2†
+—
+—
+0
+—
+SimpleTES
+P1
+0.45
+0.07
+0.18
+1.04
+P2†
+—
+—
+0
+—
+EvoX
+P1†
+—
+—
+0
+—
+P2
+0.35
+1.53
+0.73
+1.01
+MARCO: Kernel 1
+P3
+2.03
+2.06
+2.04
+1.00
+MARCO: Kernel 2
+P3
+1.99
+5.36
+3.27
+0.86
+Table 2: Final benchmark over all 42 datasets: c×, d×, and
+objective are defined in S (Eq. 2), ratio× ≥1 matches or
+beats nvCOMP’s compression). Both of our kernels beat
+nvCOMP and every search baseline. †Fails the correctness
+round-trip at full size—no valid kernel (reported as 0).
+library (Kimball 2025) integration with Velox, which en-
+ables GPU acceleration of queries (Kimball et al. 2025) using
+ucx-exchange (Meta Platforms 2025) for inter-GPU data
+transfer. This relies on nvcomp and indirectly LZ4, thereby
+benefiting from any optimizations discovered by our method.
+Environment:
+All evaluation and benchmarking was done
+on single NVIDIA H100 GPU with 80 GB HBM3, 16 CPU
+cores and 256 GB RAM, running RHEL 9, with CUDA 12.8
+and nvCOMP 5.0.0 as baseline. All search methods used the
+same LLM: Claude-Opus-4.8 (Anthropic 2026), our method
+used Claude Code 2.1.220.
+5.3
+Results
+Table 2 shows that our method easily outperforms evo-
+lutionary search based on a sole LLM as mutator. Our
+Pareto pair leads: Kernel 1 gives S = 2.04 while matching
+nvCOMP’s ratio, and Kernel 2 gives S = 3.27 by trading ra-
+tio. OpenEvolve, AdaEvolve, EvoX and SimpleTES all fail to
+match nvCOMP’s throughput overall, all S < 1. Only AdaE-
+volve (P1: 1.08) and EvoX’s (P2:1.50) decompression beats
+it but still behind Kernel 1 and 2. Full dataset benchmark
+table and more detailed evaluation is included in appendix.
+AdaEvolve, EvoX, and SimpleTES, at least once, failed
+the round-trip correctness on MIRANDA3D (FCBench
+dataset)—a 32-bit size field, generated by AdaEvolve, over-
+flows at its 4 GB size. Their kernel worked for the first 100
+iterations, where data is capped at 10 MB, but over the next
+50 iterations at full size 34 datasets, where the 4 GB MI-
+RANDA3D enters the suite, they never fixed the bug, so had
+no valid candidate to report. This exposes the weakness of
+the single-LLM-as-mutator pipeline: with no dedicated
+Reviewer Agent to diagnose the cause, the failure persists
+across all 50 iterations.
+LLM Usage cost:
+Table 3 contrasts token usage across
+methods. Three of the search baselines: EvoX, AdaEvolve,
+and OpenEvolve, are input-dominated; each sends 30–35 M
+
+
+--- Page 7 ---
+MARCO
+EvoX
+Ada
+SimpleTES
+Open
+(ours)
+Evolve
+Evolve
+Input
+0.76 M
+30.5 M
+33.4 M
+5.3 M
+34.5 M
+Output
+2.0 M
+0.56 M
+0.80 M
+1.6 M
+0.61 M
+Table 3: LLM usage per method
+input tokens against under 1 M output; because every muta-
+tion step re-feeds multiple large prior programs as inspiration
+into the prompt. SimpleTES is lighter on input (5.3 M) and
+heavier on output (1.6 M), as it re-feeds less context but
+emits more per step. MARCO inverts the pattern entirely—
+0.76 M input against 2.0 M output—since its agents generate
+and reason rather than re-feed context, and output tokens are
+more expensive than input tokens. (Building seven combi-
+nations of three ideas requires generation of seven instances
+of the following: code base, evaluation, review, research,
+and report.) Despite the heavier output, MARCO is the only
+method whose kernels beat nvCOMP (Table 2), so the spend
+buys the only usable result.
+5.4
+Ablation Study
+Without Research Agent
+To verify the impact of using
+a Research Agent, we re-ran the experiment without it: the
+Coding Agent mutates code directly with no web or literature
+tools (else it would take on the research role itself), and the
+Reviewer Agent is barred from suggesting ideas for the next
+iteration.
+Its best kernel—a fixed 8 KB independent-chunk LZ4 ker-
+nel, one thread per chunk to compress and one warp per
+chunk to decompress—reaches S = 1.5 but concedes ratio
+(0.96×) as shown in Table 4. Both of our Research-Agent
+kernels (Sec. 4.1) beat it: Kernel 1 nearly doubles throughput
+at parity ratio, and Kernel 2 more than doubles it again by
+trading ratio.
+comp×
+decomp×
+S(k)
+ratio×
+No Research Agent
+1.28
+1.74
+1.50
+0.96
+Kernel 1 (ratio-safe)
+2.03
+2.06
+2.04
+1.00
+Kernel 2 (throughput)
+1.99
+5.36
+3.27
+0.86
+Table 4: Ablation Study: Without Research Agent
+The gains it forgoes—warp-cooperative long matches,
+larger effective windows, ratio-preserving token layouts—
+are exactly the ideas the Research Agent surfaced from the
+literature and direct mutation never reached.
+Without Reviewer Agent
+The AdaEvolve(P2), Sim-
+pleTES(P2) and EvoX(P1) baselines (Sec. 5.3) offer indirect
+evidence for the Reviewer Agent’s role: a pipeline with no
+dedicated diagnostic stage ran 50 full-size iterations with-
+out ever locating the 32-bit overflow that zeroed its score
+on s. Our Reviewer Agent fills exactly this role—contrasting
+predicted against measured results to surface the root cause
+of a regression—so that a correctness bug is diagnosed and
+repaired rather than silently carried forward.
+Combinatorial idea exploration:
+the design principle of
+Sec 3.1. At each version the Coding Agent builds all seven
+combinations of the round’s top three ideas and the Evaluator
+promotes the best, against two cheaper policies that skip the
+sweep: greedy best-single and apply-all (A+B+C).
+solo (best single)
+A+B+C
+full sweep
+evals / version
+3
+1
+7
+optimal steps
+12/20
+1/20
+20/20
+Table 5: Ablation Study: Combinatorial idea exploration
+Being a superset of both, the sweep is never worse, and alone
+reaches super-additive optima greedy provably cannot—at
+P1 v2, A+C gives S = 3.48 while the best singleton A alone
+gives only 2.02 and C alone 1.85. As shown in Table 5, a
+combination is the promoted champion in 8 of 20 steps. It
+includes two of the three final kernels. Apply-all is the wrong
+default: optimal in only 1 of 20 and sometimes catastrophic,
+collapsing to S = 0.56 when one idea poisons the stack.
+6
+Conclusion and Future Work
+Automated algorithm discovery and optimization is a cut-
+ting edge endeavor, and several templates have been pro-
+posed over the past few years, most notably LLM-backed
+evolutionary coding agents. Our research and experimenta-
+tion has revealed that these have limitations, as demonstrated
+by the fact that they were outperformed by our LLM-backed
+multi-agent workflow (MARCO), using prompts and exter-
+nal knowledge (accessed via tools and MCP servers), with
+no manual configuration or coding. The key to this perfor-
+mance improvement lay in the separation of duties in the op-
+timization process, where role-based agents used a common
+LLM in different ways to produce novel, diverse, and effi-
+cient algorithms (with code). Our method improved the clas-
+sic LZ4 data compression/decompression performance, even
+compared to the highly optimized closed-source nvCOMP li-
+brary, thereby providing proof of MARCO’s efficiency with
+a well-chosen use case.
+In future work, we will select other use cases to refine and
+enhance MARCO. Similarly, we will extend our experimen-
+tation to include other frontier models and their associated
+assistants for coding and research (e.g., OpenAI models with
+Codex, Gemini models with Gemini-CLI). Building on our
+evaluations in this paper, we will further investigate the lim-
+itations of evolutionary coding agents, and attempt to under-
+stand why and in what situations they perform poorly.
+References
+Anthropic. 2026. Claude Opus 4.8. https://www.anthropic.
+com/claude/opus.
+Cemri, M.; Agrawal, S.; Gupta, A.; Liu, S.; Cheng, A.; Mang,
+Q.; Naren, A.; Erdogan, L. E.; Sen, K.; Zaharia, M.; Dimakis,
+A.; and Stoica, I. 2026. AdaEvolve: Adaptive LLM Driven
+Zeroth-Order Optimization. arXiv:2602.20133.
+Chen, W.; Zhu, J.; Fan, Q.; Ma, Y.; and Zou, A. 2025.
+CUDA-LLM: LLMs Can Write Efficient CUDA Kernels.
+arXiv:2506.09092.
+
+
+--- Page 8 ---
+Dai, W.; Wu, H.; Yu, Q.; Gao, H.-a.; Li, J.; Jiang, C.; Lou,
+W.; Song, Y.; Yu, H.; Chen, J.; Ma, W.-Y.; Zhang, Y.-Q.; Liu,
+J.; Wang, M.; Liu, X.; and Zhou, H. 2026. CUDA Agent:
+Large-Scale Agentic RL for High-Performance CUDA Ker-
+nel Generation. arXiv:2602.24286.
+Fannie Mae. 2024. Single-Family Loan Performance Data.
+https://capitalmarkets.fanniemae.com/credit-risk-transfer/.
+Howlett, J. 2026a. AI Just Solved an 80-Year-Old Erdős Prob-
+lem, and Mathematicians Are Amazed. Scientific American.
+https://www.scientificamerican.com/article/ai-just-solved-
+an-80-year-old-erdos-problem-and-mathematicians-are-
+amazed/.
+Howlett, J. 2026b.
+Amateur, Armed with ChatGPT,
+‘Vibe-Maths’ a 60-Year-Old Problem.
+Scientific Amer-
+ican.
+https://www.scientificamerican.com/article/amateur-
+armed-with-chatgpt-vibe-maths-a-60-year-old-problem/.
+Hutter, M. 2024. Large Text Compression Benchmark and
+the Hutter Prize. http://prize.hutter1.net/.
+Jaber, J.; and Jaber, O. 2026.
+AutoKernel: Autonomous
+GPU Kernel Optimization via Iterative Agent-Driven Search.
+arXiv:2603.21331.
+Kimball, G. 2025.
+Extending Velox: GPU Acceleration
+with cuDF. Velox Blog. https://velox-lib.io/blog/extending-
+velox-with-cudf/.
+Kimball, G.; Nagy, Z. A.; Makkar, D.; Bauer, D.;
+and
+Jin,
+C.
+2025.
+Accelerating
+Large-Scale
+Data
+Analytics
+with
+GPU-Native
+Velox
+and
+NVIDIA
+cuDF.
+NVIDIA
+Developer
+Technical
+Blog.
+https://developer.nvidia.com/blog/accelerating-large-scale-
+data-analytics-with-gpu-native-velox-and-nvidia-cudf/.
+Li, X.; Wang, A.; Wang, G.; Li, J.; and Shum, C. 2025.
+CUDA-L1: Improving CUDA Optimization via Contrastive
+Reinforcement Learning. arXiv:2507.14111.
+Liu, S.; Agarwal, S.; Maheswaran, M.; Cemri, M.; Li, Z.;
+Mang, Q.; Naren, A.; Boneh, E.; Cheng, A.; Pan, M. Z.;
+Du, A.; Keutzer, K.; Cheung, A.; Dimakis, A. G.; Sen, K.;
+Zaharia, M.; and Stoica, I. 2026. EvoX: Meta-Evolution for
+Automated Discovery. arXiv:2602.23413.
+LZ4 Project. 2024. LZ4: Extremely Fast Lossless Compres-
+sion Algorithm. GitHub. https://github.com/lz4/lz4.
+Meta
+Platforms.
+2025.
+ucx-exchange:
+GPU-Aware
+Data-Movement
+Operator
+for
+Velox.
+GitHub.
+https://github.com/facebookincubator/velox/tree/main/
+velox/experimental/ucx-exchange.
+Mouret, J.-B.; and Clune, J. 2015. Illuminating search spaces
+by mapping elites. arXiv preprint arXiv:1504.04909.
+Novikov, A.; Vu, N.; Eisenberger, M.; et al. 2025. AlphaE-
+volve: A Coding Agent for Scientific and Algorithmic Dis-
+covery. Technical report, Google DeepMind.
+NVIDIA Corporation. 2024. nvCOMP: GPU Accelerated
+Compression Library. https://developer.nvidia.com/nvcomp.
+OpenEvolve. 2025. OpenEvolve: An Open-Source Evolu-
+tionary Coding Agent. GitHub. https://github.com/codelion/
+openevolve.
+Pedreira, P.; Erling, O.; Basmanova, M.; Wilfong, K.; Sakka,
+L.; Pai, K.; He, W.; and Chattopadhyay, B. 2022. Velox:
+Meta’s Unified Execution Engine. Proceedings of the VLDB
+Endowment, 15(12): 3372–3384.
+Romera-Paredes, B.; Barekatain, M.; Novikov, A.; Balog,
+M.; Kumar, M. P.; Dupont, E.; Ruiz, F. J. R.; Ellenberg, J. S.;
+Wang, P.; Omar, M.; Kohli, P.; Davies, C.; Botvinick, M.;
+Hassabis, D.; and Fawzi, A. 2024. Mathematical discoveries
+from program search with large language models. Nature,
+625(7995): 468–475.
+Sakharnykh,
+N.;
+LaSalle,
+D.;
+and
+Karsin,
+B.
+2020.
+Optimizing
+Data
+Transfer
+Using
+Lossless
+Compres-
+sion
+with
+nvCOMP.
+NVIDIA
+Developer
+Tech-
+nical Blog. https://developer.nvidia.com/blog/optimizing-
+data-transfer-using-lossless-compression-with-nvcomp/.
+SkyDiscover. 2026. SkyDiscover: A Modular Framework for
+AI-Driven Scientific and Algorithmic Discovery. GitHub.
+https://github.com/skydiscover-ai/skydiscover.
+Sun, Q.; Han, J.; Li, T.; Tang, Z.; Chen, S.; Yang, F.; Liu, A.;
+Liu, X.; and Liu, Y. 2026. KernelSkill: A Multi-Agent Frame-
+work for GPU Kernel Optimization. arXiv:2603.10085.
+Tanese, R. 1989. Distributed genetic algorithms for function
+optimization. Ph.D. thesis, University of Michigan.
+Tian, J.; Di, S.; Liang, X.; and Tao, D. 2024. FCBench: A
+Benchmark Suite for Lossless Floating-Point Compression of
+Real-World Data Sets. Proceedings of the VLDB Endowment
+(VLDB).
+U.S. Census Bureau. 2024. American Community Survey
+(ACS) Public Use Microdata Sample. https://www.census.
+gov/programs-surveys/acs/.
+Wang, L.; and The PyTorch Team at Meta. 2025. KernelFal-
+con: Autonomous GPU Kernel Generation via Deep Agents.
+PyTorch
+Blog.
+https://pytorch.org/blog/kernelfalcon-
+autonomous-gpu-kernel-generation-via-deep-agents/.
+Wei, A.; Sun, T.; Seenichamy, Y.; Song, H.; Ouyang, A.;
+Mirhoseini, A.; Wang, K.; and Aiken, A. 2025. Astra: A
+Multi-Agent System for GPU Kernel Performance Optimiza-
+tion. arXiv:2509.07506.
+Whitley, D. 1994. A genetic algorithm tutorial. Statistics
+and Computing, 4(2): 65–85.
+Wiedemann, N.; Leboutet, Q.; Paulitsch, M.; Wofk, D.; and
+Ummenhofer, B. 2026.
+KernelFoundry: Hardware-Aware
+Evolutionary GPU Kernel Optimization. arXiv:2603.12440.
+Ye, H.; Lin, H.; Tang, J.; Luo, Y.; Yang, C.; Su, C.; Thapa,
+R.; Yang, R.; Liu, R.; Li, Z.; Gao, C.; Ding, D.; He, G.;
+Zhang, M.; Sun, L.; Wang, W.; Zhong, Y.; Shen, Z.; He,
+D.; Ma, J.; Ermon, S.; Li, T.; Chu, X.; Zou, J.; and Xu, Y.
+2026. SimpleTES: Evaluation-Driven Scaling for Scientific
+Discovery. In AI Agents for Discovery in the Wild Workshop
+at the ACM Conference on AI and Agentic Systems (CAIS).
+Workshop paper. arXiv:2604.19341.
+Zhu, X.; Peng, S.; Guo, J.; Chen, Y.; Guo, Q.; Wen, Y.;
+Qin, H.; Chen, R.; Zhou, Q.; Gao, K.; Wu, Y.; Zhao, C.;
+and Li, L. 2026. QiMeng-Kernel: Macro-Thinking Micro-
+Coding Paradigm for LLM-Based High-Performance GPU
+Kernel Generation. In Proceedings of the AAAI Conference
+on Artificial Intelligence, volume 40, 29168–29176.
+
+
+--- Page 9 ---
+7
+Appendix A: Datasets
+Table 6 lists the complete 42 benchmark datasets along with
+their source, size, entropy and data type. As synthetic datasets
+are generated by us their entropy wasn’t computed. Details
+of synthetic datasets:
+• Zeros: All bytes were 0.
+• Repetitive: A fixed 16 byte string was repeated multiple
+times.
+• Random: All bytes were pseudo-random values gener-
+ated with default seed of 1.
+• Mixed: This dataset was equally divided into three parts.
+First part values were all Zeros data, second part values
+were all Repetitive data, and third part values were all
+Random data.
+All the other datasets source are defined in table and their
+references are cited in Section 5.1. Some datasets names are
+shortened to fit in table:
+• Mortgage-c0: MORTGAGE_COL0_LONG
+• USCensus-c8: USCENSUS_COL8_INT32
+• Mortgage-c2: MORTGAGE_COL2_STRING
+• Mortgage-c30: MORTGAGE_COL30_STRING
+8
+Appendix B: Results
+8.1
+Run-to-run Variability
+To characterise measurement stability we aggregate, for each
+method, both the per-dataset median throughput and its
+interquartile range (IQR) across all 42 datasets. Because
+throughput spans several orders of magnitude across datasets,
+we aggregate with the geometric mean — the same aggrega-
+tor used for the speedup in Section 5. Values are taken from
+prompt P1, except EvoX which is taken from P2; nvCOMP
+is the P1 baseline. Table 7 reports the aggregated median and
+IQR, and Figure 3 shows the median (bar) with the IQR as a
+spread. Across every method the aggregated IQR is below 1%
+of the median (at most 2.2%, for nvCOMP decompression),
+i.e. the benchmark is highly reproducible and the ranking is
+not an artifact of run-to-run noise.
+8.2
+Per-Dataset Throughput and Compression
+Ratio
+We tabulate our complete dataset benchmark here in three
+tables. All these tables have all 42 datasets in rows and P1
+and P2 as columns corresponding to prompt P1 and prompt
+P2 as mentioned in Section 5. These columns have sub-
+columns, one for each method: OpenEvolve (Open), AdaE-
+volve (Ada), EvoX, SimpleTES(STES), MARCO Kernel 1
+(K1), and MARCO Kernel 2(K2).
+• Table 8 shows compression throughputs (GB/s),
+• Table 9 shows decompression throughputs (GB/s), and
+• Table 10 shows compression ratio/factor.
+It is evident from the table that MARCO’s K1 and K2 beats
+evolutionary search methods almost in all cases in terms of
+throughput speeds, which was the primary objective of our
+use-case.
+Dataset
+Source
+Size
+Entropy
+Type
+Synthetic
+Random
+Synthetic
+1 GB
+—
+S
+Zeros
+Synthetic
+1 GB
+—
+S
+Repetitive
+Synthetic
+1 GB
+—
+S
+Mixed
+Synthetic
+1 GB
+—
+S
+Integer
+Mortgage-c0
+Fannie Mae
+170 MB
+18.41
+L
+USCensus-c8
+Public BI
+12 MB
+2.08
+I
+String
+Mortgage-c2
+Fannie Mae
+3.5 GB
+0.23
+Str
+Mortgage-c30
+Fannie Mae
+340 MB
+0.37
+Str
+enwik9
+Wikipedia
+954 MB
+5.16
+Str
+FCBench: HPC
+msg_bt
+FCBench
+254 MB
+23.67
+D
+num_brain
+FCBench
+135 MB
+23.97
+D
+num_control
+FCBench
+152 MB
+24.14
+D
+rsim
+FCBench
+90 MB
+18.50
+F
+astro_mhd
+FCBench
+523 MB
+0.97
+D
+astro_pt
+FCBench
+640 MB
+26.32
+D
+miranda3d
+FCBench
+4.0 GB
+23.08
+F
+turbulence
+FCBench
+64 MB
+23.73
+F
+wave
+FCBench
+512 MB
+25.27
+F
+h3d_temp
+FCBench
+95 MB
+23.54
+F
+FCBench: Time Series
+citytemp
+FCBench
+11 MB
+9.43
+F
+ts_gas
+FCBench
+293 MB
+13.95
+F
+phone_gyro
+FCBench
+319 MB
+14.77
+D
+wesad_chest
+FCBench
+260 MB
+13.86
+D
+jane_street
+FCBench
+1.7 GB
+26.07
+D
+nyc_taxi
+FCBench
+681 MB
+13.17
+D
+spain_gas
+FCBench
+846 MB
+8.66
+D
+solar_wind
+FCBench
+404 MB
+14.06
+F
+FCBench: Observational
+acs_wht
+FCBench
+215 MB
+20.13
+F
+hdr_night
+FCBench
+512 MB
+9.03
+F
+hdr_palermo
+FCBench
+804 MB
+9.34
+F
+hst_uvis
+FCBench
+104 MB
+15.61
+F
+hst_ir
+FCBench
+23 MB
+15.04
+F
+spitzer
+FCBench
+157 MB
+20.54
+F
+g24_78
+FCBench
+1.2 GB
+26.02
+F
+jw_mirimage
+FCBench
+161 MB
+23.16
+F
+FCBench: Database
+tpch_order
+FCBench
+114 MB
+23.40
+D
+tpcxbb_store
+FCBench
+753 MB
+16.74
+D
+tpcxbb_web
+FCBench
+941 MB
+17.64
+D
+tpch_line
+FCBench
+915 MB
+8.87
+F
+tpcds_cat
+FCBench
+165 MB
+17.34
+F
+tpcds_store
+FCBench
+264 MB
+15.17
+F
+tpcds_web
+FCBench
+82 MB
+17.33
+F
+Table 6: Benchmark datasets used throughout the pa-
+per, grouped by category. Type: S=Synthetic byte stream,
+L=Long (64-bit), I=Integer (32-bit), F=32-bit float, D=64-
+bit float, Str=String. Entropy is in bits/value for numeric
+columns and bits/byte for byte streams (FCBench values from
+the FCBench suite).
+
+
+--- Page 10 ---
+Compression
+Decompression
+Method
+Median
+IQR
+Median
+IQR
+OpenEvolve
+5.65
+0.01
+4.91
+0.01
+AdaEvolve
+2.91
+0.00
+72.1
+0.20
+EvoX
+3.85
+0.02
+99.5
+0.69
+SimpleTES
+5.00
+0.01
+4.94
+0.01
+Kernel 1
+22.8
+0.05
+137.5
+0.24
+Kernel 2
+22.4
+0.05
+358.4
+1.22
+nvCOMP
+11.2
+0.06
+66.8
+1.44
+Table 7: Aggregated throughput (GB/s) across the 42 datasets: geometric mean of the per-dataset median, and geometric mean
+of the per-dataset IQR (run-to-run spread). Sourced from P1, except EvoX (P2); nvCOMP is the P1 baseline.
+OpenEvolve (P1)
+AdaEvolve (P1)
+EvoX (P2)
+SimpleTES (P1)
+Kernel 1
+Kernel 2
+nvCOMP
+100
+101
+Throughput (GB/s, log)
+geomean over 42 datasets
+5.7
+2.9
+3.8
+5.0
+23
+22
+11
+Compression throughput
+OpenEvolve (P1)
+AdaEvolve (P1)
+EvoX (P2)
+SimpleTES (P1)
+Kernel 1
+Kernel 2
+nvCOMP
+100
+101
+102
+103
+4.9
+72
+100
+4.9
+138
+358
+67
+Decompression throughput
+MARCO kernels (ours)
+Evolutionary search
+nvCOMP baseline
+Figure 3: Aggregated compression and decompression throughput (geometric mean over 42 datasets, log scale). Bar height is
+the aggregated median; black whiskers show the aggregated IQR (±IQR/2 about the median). The whiskers are barely visible
+because the IQR is under 1% of the median for nearly every method — the measurements are highly reproducible.
+
+
+--- Page 11 ---
+P1
+P2
+Dataset
+Open
+Ada
+EvoX
+STES
+K1
+K2
+nvCOMP
+Open
+Ada
+EvoX
+STES
+K1
+K2
+nvCOMP
+Random
+23.1∗
+7.2
+23.1∗
+32.7
+30.0∗
+31.4∗
+8.2
+32.0∗
+29.0∗
+14.1∗
+23.0∗
+30.0∗
+31.4∗
+8.2
+Zeros
+102.2
+6.7
+96.3∗
+74.7
+71.0
+41.3
+82.1
+73.6
+73.8
+75.2
+13.0
+71.0
+41.3
+82.1
+Repetitive
+102.7
+6.7
+95.4∗
+74.0
+74.7
+42.3
+82.1
+72.8
+74.8
+76.1
+13.0
+74.7
+42.3
+82.1
+Mixed
+30.4∗
+4.4
+28.8∗
+28.6∗
+42.2
+33.0∗
+16.7
+28.3∗
+29.0∗
+9.5
+12.3
+42.2
+33.0∗
+16.7
+Mortgage-c0
+18.9
+5.6
+19.7
+17.3
+53.3
+30.5
+49.7
+17.5
+43.9
+15.7
+11.0
+53.3
+30.5
+49.7
+USCensus-c8
+0.3
+1.7∗
+0.3
+0.3
+5.5
+1.1∗
+0.9
+0.3
+2.7∗
+0.3
+2.5∗
+5.5
+1.1∗
+0.9
+Mortgage-c2
+77.9
+6.6
+75.7
+67.5
+79.4
+44.1
+79.4
+65.1
+84.2
+66.5
+12.6
+79.4
+44.1
+79.4
+Mortgage-c30
+24.0
+6.3
+24.8
+20.5
+61.2
+35.1
+38.8
+21.7
+54.4∗
+22.1
+12.5
+61.2
+35.1
+38.8
+enwik9
+8.2
+1.6
+7.2
+7.2
+18.6∗
+21.3
+11.5
+7.5
+11.1
+1.6
+6.6
+18.6∗
+21.3
+11.5
+msg_bt
+4.1
+2.3
+2.3
+1.8
+24.9∗
+26.9
+9.1
+1.9
+6.2
+2.9
+7.1
+24.9∗
+26.9
+9.1
+num_brain
+4.7
+6.5
+5.6
+5.2
+22.3
+21.2∗
+10.5
+5.8
+19.2∗
+5.8
+18.3∗
+22.3
+21.2∗
+10.5
+num_control
+2.4
+6.2
+2.2
+1.8
+21.9
+19.5∗
+9.0
+2.0
+11.5∗
+2.8
+13.1∗
+21.9
+19.5∗
+9.0
+rsim
+1.3
+3.8
+1.3
+0.9
+25.8
+17.5∗
+7.9
+1.1
+6.8
+1.4
+10.3∗
+25.8
+17.5∗
+7.9
+astro_mhd
+16.2
+5.9
+15.6
+11.8
+56.7
+36.8
+43.1
+13.2
+40.9
+15.2
+11.9
+56.7
+36.8
+43.1
+astro_pt
+17.5∗
+7.0
+16.2∗
+17.5∗
+28.2∗
+30.0
+8.3
+19.5∗
+27.6∗
+10.1∗
+21.8∗
+28.2∗
+30.0
+8.3
+miranda3d
+21.1∗
+5.2
+—
+21.6∗
+33.3∗
+34.6
+8.3
+22.4∗
+—
+8.7∗
+—
+33.3∗
+34.6
+8.3
+turbulence
+2.4
+5.9
+3.2
+3.2
+20.8
+17.8∗
+8.6
+3.4
+13.7∗
+4.9
+14.1∗
+20.8
+17.8∗
+8.6
+wave
+3.6
+2.6
+3.1
+2.1
+24.3∗
+29.4
+9.2
+2.3
+12.2∗
+2.7
+10.2∗
+24.3∗
+29.4
+9.2
+h3d_temp
+2.2
+4.7
+2.3
+1.8
+20.9
+17.0∗
+10.9
+2.2
+8.3
+2.0
+11.4∗
+20.9
+17.0∗
+10.9
+citytemp
+0.1
+0.9∗
+0.1
+0.1
+3.0
+2.7∗
+0.8
+0.1
+1.1∗
+0.1
+1.6∗
+3.0
+2.7∗
+0.8
+ts_gas
+2.2
+1.6
+1.8
+1.7
+18.1∗
+18.5
+10.3
+1.7
+8.3
+2.2
+6.4
+18.1∗
+18.5
+10.3
+phone_gyro
+2.6
+1.5
+2.1
+1.9
+17.0
+16.1∗
+9.4
+2.0
+7.6
+1.9
+5.4
+17.0
+16.1∗
+9.4
+wesad_chest
+3.6
+1.7
+3.8
+3.7
+16.7∗
+24.3
+13.8
+3.8
+12.3
+2.1
+6.7
+16.7∗
+24.3
+13.8
+jane_street
+13.8∗
+2.2
+12.0∗
+10.9∗
+25.1∗
+33.0
+8.4
+11.3∗
+9.8∗
+3.4
+6.8
+25.1∗
+33.0
+8.4
+nyc_taxi
+7.7
+1.4
+7.6
+8.0
+15.7∗
+25.3
+12.9
+8.1
+11.1
+1.9
+6.7
+15.7∗
+25.3
+12.9
+spain_gas
+10.2
+2.7
+10.2
+9.9
+25.3
+16.1
+16.4
+10.4
+21.7∗
+4.1
+9.2
+25.3
+16.1
+16.4
+solar_wind
+3.0
+1.1
+2.4
+2.3
+14.7∗
+28.7
+8.2
+2.4
+5.0
+1.8
+3.9
+14.7∗
+28.7
+8.2
+acs_wht
+7.8
+5.3
+8.7
+7.6
+38.0
+33.1∗
+10.9
+9.2
+26.3∗
+6.0
+14.2∗
+38.0
+33.1∗
+10.9
+hdr_night
+4.7
+1.5
+4.9
+4.5
+16.1∗
+25.3
+10.1
+4.8
+12.9∗
+2.4
+7.3
+16.1∗
+25.3
+10.1
+hdr_palermo
+5.8
+1.6
+5.6
+5.0
+17.3∗
+27.1
+10.5
+5.8
+14.4∗
+2.5
+8.0
+17.3∗
+27.1
+10.5
+hst_uvis
+4.2
+5.0
+4.6
+4.0
+35.2
+22.9∗
+8.4
+4.8
+16.0∗
+4.6
+10.7∗
+35.2
+22.9∗
+8.4
+hst_ir
+0.7
+3.6∗
+0.7
+0.6
+12.2
+6.9∗
+3.0
+0.7
+4.0∗
+0.9
+5.4∗
+12.2
+6.9∗
+3.0
+spitzer
+5.7
+5.2
+6.3
+6.2
+35.3
+28.7∗
+12.4
+7.4
+23.0∗
+5.5
+12.7∗
+35.3
+28.7∗
+12.4
+g24_78
+18.5∗
+7.2
+20.0∗
+26.4∗
+30.4∗
+32.2
+8.2
+26.8∗
+29.6∗
+16.3∗
+23.2∗
+30.4∗
+32.2
+8.2
+jw_mirimage
+4.4
+5.7
+4.8
+4.2
+24.3
+22.1∗
+10.2
+5.0
+15.1∗
+4.5
+16.6∗
+24.3
+22.1∗
+10.2
+tpch_order
+1.6
+1.1
+1.8
+1.8
+12.1∗
+21.2
+6.2
+1.8
+4.2
+1.8
+4.1
+12.1∗
+21.2
+6.2
+tpcxbb_store
+8.1
+1.2
+8.5
+9.1
+14.7∗
+29.2
+13.2
+9.1
+9.9
+1.8
+6.0
+14.7∗
+29.2
+13.2
+tpcxbb_web
+9.6
+1.2
+10.0
+10.8
+14.7∗
+30.0
+12.5
+10.7
+9.5
+1.8
+5.9
+14.7∗
+30.0
+12.5
+tpch_line
+12.1∗
+1.4
+10.8
+12.0∗
+15.9∗
+29.4
+11.3
+11.9∗
+9.2
+2.0
+6.0
+15.9∗
+29.4
+11.3
+tpcds_cat
+1.4
+1.2
+1.0
+0.8
+14.3∗
+24.4
+10.4
+0.9
+3.6
+2.0
+3.1
+14.3∗
+24.4
+10.4
+tpcds_store
+2.8
+1.2
+2.0
+1.9
+16.7∗
+25.6
+11.1
+2.0
+5.9
+2.1
+3.6
+16.7∗
+25.6
+11.1
+tpcds_web
+0.8
+1.1
+0.6
+0.5
+13.8∗
+19.4
+7.9
+0.5
+2.1
+1.5
+3.1
+13.8∗
+19.4
+7.9
+Table 8: Per-dataset compression throughput (GB/s) for GPU LZ4 on an NVIDIA H100 (median of 10 runs) across all 42 datasets,
+under both prompt formulations: P1 and P2. Methods: Open=OpenEvolve, Ada=AdaEvolve, EvoX, STES=SimpleTES, and our
+two Marco kernels K1/K2 (identical across prompts). Bold marks the best value for each dataset across both prompts. ‘—’
+marks a round-trip failure (32-bit size-field overflow at the single ≥4 GiB dataset, miranda3d), matching the failure detailed in
+Section 5.3. A superscript ∗marks method values that beat the nvCOMP baseline; nvCOMP is the measurement with P1 run,
+shown identically under both prompts.
+
+
+--- Page 12 ---
+P1
+P2
+Dataset
+Open
+Ada
+EvoX
+STES
+K1
+K2
+nvCOMP
+Open
+Ada
+EvoX
+STES
+K1
+K2
+nvCOMP
+Random
+50.8
+444.6
+51.3
+49.3
+389.9∗
+420.3∗
+203.7
+44.6
+407.9∗
+347.6∗
+77.3
+389.9∗
+420.3∗
+203.7
+Zeros
+52.8
+52.6
+53.2
+50.2
+675.9∗
+911.3
+280.3
+50.2
+381.9∗
+395.5∗
+51.9
+675.9∗
+911.3
+280.3
+Repetitive
+53.2
+52.5
+53.5
+50.2
+675.6∗
+911.5
+280.7
+50.4
+408.8∗
+406.0∗
+51.6
+675.6∗
+911.5
+280.7
+Mixed
+40.9
+303.5∗
+51.5
+36.4
+681.6
+650.4∗
+232.4
+45.0
+463.7∗
+431.5∗
+66.3
+681.6
+650.4∗
+232.4
+Mortgage-c0
+4.0
+47.3
+4.1
+5.6
+351.2∗
+397.7
+113.6
+4.2
+202.1∗
+226.8∗
+44.8
+351.2∗
+397.7
+113.6
+USCensus-c8
+0.1
+2.6
+0.1
+0.1
+5.5∗
+15.1
+2.7
+0.1
+1.7
+3.0∗
+3.0∗
+5.5∗
+15.1
+2.7
+Mortgage-c2
+58.5
+128.3
+63.9
+43.8
+513.3∗
+529.5∗
+401.3
+58.3
+497.5∗
+572.5
+49.9
+513.3∗
+529.5∗
+401.3
+Mortgage-c30
+11.3
+129.1∗
+14.6
+6.5
+493.9∗
+505.5
+94.3
+13.5
+298.5∗
+413.9∗
+38.3
+493.9∗
+505.5
+94.3
+enwik9
+6.8
+52.9
+7.6
+5.7
+61.4
+420.7
+66.4
+7.7
+22.8
+48.3
+44.7
+61.4
+420.7
+66.4
+msg_bt
+7.3
+168.2∗
+8.3
+7.2
+295.7∗
+547.5
+98.4
+6.7
+123.8∗
+176.1∗
+63.3
+295.7∗
+547.5
+98.4
+num_brain
+6.0
+356.9∗
+6.9
+12.5
+355.3∗
+437.7
+75.8
+4.9
+246.1∗
+151.3∗
+56.0
+355.3∗
+437.7
+75.8
+num_control
+3.5
+81.7∗
+4.2
+2.8
+175.0∗
+243.9
+67.3
+3.6
+53.1
+124.6∗
+51.8
+175.0∗
+243.9
+67.3
+rsim
+2.3
+46.4∗
+2.8
+2.6
+215.0
+206.2∗
+22.0
+2.7
+91.5∗
+83.4∗
+37.6∗
+215.0
+206.2∗
+22.0
+astro_mhd
+17.2
+76.3
+19.3
+10.0
+580.5
+482.7∗
+125.0
+18.2
+422.9∗
+437.5∗
+49.3
+580.5
+482.7∗
+125.0
+astro_pt
+26.5
+393.4∗
+35.8
+36.3
+387.0∗
+419.2
+177.5
+23.8
+352.7∗
+374.2∗
+75.3
+387.0∗
+419.2
+177.5
+miranda3d
+51.6
+326.0∗
+—
+45.9
+387.8∗
+500.4
+305.7
+51.4
+—
+400.7∗
+—
+387.8∗
+500.4
+305.7
+turbulence
+3.0
+476.4∗
+3.4
+6.6
+406.2∗
+511.1
+37.2
+2.9
+195.9∗
+76.2∗
+48.1∗
+406.2∗
+511.1
+37.2
+wave
+6.9
+191.8∗
+7.7
+5.8
+312.9∗
+419.4
+129.0
+7.1
+116.5
+288.1∗
+73.1
+312.9∗
+419.4
+129.0
+h3d_temp
+3.0
+106.2∗
+4.0
+3.7
+269.8∗
+276.2
+47.4
+3.2
+157.4∗
+104.0∗
+44.6
+269.8∗
+276.2
+47.4
+citytemp
+0.0
+1.8
+0.1
+0.0
+4.2∗
+57.7
+2.5
+0.1
+1.0
+1.9
+2.2
+4.2∗
+57.7
+2.5
+ts_gas
+1.2
+37.6
+1.5
+1.1
+41.9
+240.3
+43.8
+1.4
+16.1
+32.1
+34.1
+41.9
+240.3
+43.8
+phone_gyro
+2.2
+52.1
+2.6
+2.0
+61.7∗
+282.4
+58.6
+2.7
+20.4
+50.3
+35.8
+61.7∗
+282.4
+58.6
+wesad_chest
+1.7
+43.4
+2.2
+1.6
+46.3
+416.5
+52.7
+2.2
+19.3
+39.6
+41.7
+46.3
+416.5
+52.7
+jane_street
+38.7
+347.6∗
+44.3
+40.8
+409.4∗
+445.8
+183.0
+41.8
+342.9∗
+347.7∗
+79.2
+409.4∗
+445.8
+183.0
+nyc_taxi
+4.2
+45.9
+4.9
+3.7
+46.2
+406.3
+64.6
+5.0
+19.4
+39.5
+38.9
+46.2
+406.3
+64.6
+spain_gas
+5.8
+65.1
+6.9
+5.3
+60.2
+250.7
+71.6
+7.0
+26.6
+55.1
+45.5
+60.2
+250.7
+71.6
+solar_wind
+2.9
+40.3
+3.2
+2.5
+58.7∗
+423.7
+52.6
+3.2
+20.8
+66.8∗
+38.5
+58.7∗
+423.7
+52.6
+acs_wht
+6.8
+86.9
+9.8
+9.1
+312.3∗
+468.7
+105.9
+7.4
+192.7∗
+233.2∗
+52.8
+312.3∗
+468.7
+105.9
+hdr_night
+2.0
+30.4
+2.5
+1.9
+30.1
+633.7
+41.1
+2.4
+12.4
+26.7
+35.3
+30.1
+633.7
+41.1
+hdr_palermo
+2.8
+33.0
+3.6
+2.8
+26.7
+419.3
+44.9
+3.6
+12.7
+26.6
+33.8
+26.7
+419.3
+44.9
+hst_uvis
+3.5
+51.0∗
+4.5
+4.1
+298.1
+240.3∗
+23.8
+3.8
+166.0∗
+120.6∗
+40.7∗
+298.1
+240.3∗
+23.8
+hst_ir
+0.8
+12.9∗
+1.0
+0.9
+131.2
+83.7∗
+8.2
+0.9
+40.9∗
+28.8∗
+11.3∗
+131.2
+83.7∗
+8.2
+spitzer
+5.6
+71.8
+7.3
+5.3
+305.0
+303.4∗
+81.0
+6.2
+185.1∗
+178.0∗
+49.1
+305.0
+303.4∗
+81.0
+g24_78
+38.3
+437.9
+46.9
+44.6
+392.6∗
+420.5∗
+213.8
+35.5
+389.9∗
+419.1∗
+79.1
+392.6∗
+420.5∗
+213.8
+jw_mirimage
+4.7
+338.2∗
+6.4
+6.9
+359.3∗
+413.5
+86.1
+5.4
+231.7∗
+175.6∗
+65.1
+359.3∗
+413.5
+86.1
+tpch_order
+0.8
+21.3
+0.9
+0.7
+47.6∗
+546.7
+33.5
+0.9
+13.3
+39.4∗
+22.5
+47.6∗
+546.7
+33.5
+tpcxbb_store
+4.8
+46.2
+5.6
+4.3
+47.9
+420.8
+68.5
+5.7
+20.9
+48.0
+41.1
+47.9
+420.8
+68.5
+tpcxbb_web
+6.0
+46.3
+7.0
+5.3
+48.1
+420.5
+70.9
+7.1
+21.1
+51.7
+40.5
+48.1
+420.5
+70.9
+tpch_line
+4.8
+49.7
+6.5
+4.9
+40.2
+420.0
+64.5
+6.6
+20.2
+39.8
+42.2
+40.2
+420.0
+64.5
+tpcds_cat
+1.9
+64.0∗
+2.2
+1.9
+65.6∗
+420.1
+56.6
+2.2
+40.9
+107.4∗
+51.8
+65.6∗
+420.1
+56.6
+tpcds_store
+2.1
+64.5∗
+2.6
+2.1
+57.7∗
+421.5
+55.8
+2.6
+31.8
+97.3∗
+53.5
+57.7∗
+421.5
+55.8
+tpcds_web
+1.0
+34.5∗
+1.1
+1.0
+63.3∗
+583.2
+31.3
+1.1
+24.0
+57.4∗
+30.3
+63.3∗
+583.2
+31.3
+Table 9: Per-dataset decompression throughput (GB/s) for GPU LZ4 on an NVIDIA H100 (median of 10 runs) across all 42
+datasets, under both prompt formulations: P1 and P2. Methods: Open=OpenEvolve, Ada=AdaEvolve, EvoX, STES=SimpleTES,
+and our two Marco kernels K1/K2 (identical across prompts). Bold marks the best value for each dataset across both prompts.
+‘—’ marks a round-trip failure (32-bit size-field overflow at the single ≥4 GiB dataset, miranda3d), matching the failure detailed
+in Section 5.3. A superscript ∗marks method values that beat the nvCOMP baseline; nvCOMP is the measurement with P1 run,
+shown identically under both prompts.
+
+
+--- Page 13 ---
+P1
+P2
+Dataset
+Open
+Ada
+EvoX
+STES
+K1
+K2
+nvCOMP
+Open
+Ada
+EvoX
+STES
+K1
+K2
+nvCOMP
+Random
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+Zeros
+238.31∗
+238.31∗
+241.83
+241.83
+237.45∗
+237.45∗
+227.55
+241.83
+241.83
+241.83
+238.31∗
+237.45∗
+237.45∗
+227.55
+Repetitive
+225.21∗
+225.21∗
+228.35
+228.35
+224.44∗
+224.44∗
+215.58
+228.35
+228.35
+228.35
+225.21∗
+224.44∗
+224.44∗
+215.58
+Mixed
+1.97
+1.97
+1.97
+1.97
+1.97
+1.96
+1.97
+1.97
+1.97
+1.96
+1.97
+1.97
+1.96
+1.97
+Mortgage-c0
+38.73∗
+38.7∗
+38.79∗
+38.79∗
+38.14
+52.02
+38.41
+38.79∗
+38.79∗
+51.95∗
+38.7∗
+38.14
+52.02
+38.41
+USCensus-c8
+3.25
+3.25
+3.25
+3.25
+3.24∗
+1.68
+2.65
+3.25
+3.25
+3.25
+3.25
+3.24∗
+1.68
+2.65
+Mortgage-c2
+105.03∗
+105.09∗
+105.77
+105.77
+105.07∗
+86.63
+89.65
+105.77
+105.77
+105.71∗
+105.09∗
+105.07∗
+86.63
+89.65
+Mortgage-c30
+68.12∗
+68.12∗
+68.4∗
+68.4∗
+66.67∗
+76.97
+44.67
+68.4∗
+68.4∗
+68.4∗
+68.11∗
+66.67∗
+76.97
+44.67
+enwik9
+1.88∗
+1.94
+1.94
+1.94
+1.73
+1.11
+1.85
+1.94
+1.94
+1.87∗
+1.94
+1.73
+1.11
+1.85
+msg_bt
+1.1
+1.1
+1.1
+1.1
+1.1
+1.1
+1.06
+1.1
+1.1
+1.1
+1.1
+1.1
+1.1
+1.06
+num_brain
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+num_control
+1
+1
+1
+1
+1
+1
+1.01
+1
+1
+1
+1
+1
+1
+1.01
+rsim
+1.3
+1.3
+1.3
+1.3
+1.3
+1.3
+1.31
+1.3
+1.3
+1.3
+1.3
+1.3
+1.3
+1.31
+astro_mhd
+24.5∗
+24.7
+24.7
+24.7
+24.6∗
+23.4∗
+22.67
+24.7
+24.7
+24.4∗
+24.7
+24.6∗
+23.4∗
+22.67
+astro_pt
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+miranda3d
+1
+1
+—
+1
+1
+1
+1.02
+1
+—
+1
+—
+1
+1
+1.02
+turbulence
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+wave
+1
+1
+1
+1
+1
+1
+1.03
+1
+1
+1
+1
+1
+1
+1.03
+h3d_temp
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+citytemp
+1.5
+1.5
+1.5
+1.5
+1.4∗
+1
+1.37
+1.5
+1.5
+1.5
+1.5
+1.4∗
+1
+1.37
+ts_gas
+1.6
+1.6
+1.6
+1.6
+1.5
+1.2
+1.56
+1.6
+1.6
+1.5
+1.6
+1.5
+1.2
+1.56
+phone_gyro
+1.7
+1.8
+1.8
+1.8
+1.4
+1
+1.81
+1.8
+1.8
+1.5
+1.8
+1.4
+1
+1.81
+wesad_chest
+2.2
+2.2
+2.2
+2.2
+2
+1
+2.13
+2.2
+2.2
+2.2
+2.2
+2
+1
+2.13
+jane_street
+1
+1
+1
+1
+1
+1
+1.04
+1
+1
+1
+1
+1
+1
+1.04
+nyc_taxi
+1.9
+1.9
+1.9
+1.9
+1.8
+1
+1.84
+1.9
+1.9
+1.8
+1.9
+1.8
+1
+1.84
+spain_gas
+3.4
+3.4
+3.4
+3.4
+3.1∗
+1.4
+2.89
+3.4
+3.4
+3.3∗
+3.4
+3.1∗
+1.4
+2.89
+solar_wind
+1.1
+1.2
+1.2
+1.2
+1.1
+1
+1.17
+1.2
+1.2
+1.1
+1.2
+1.1
+1
+1.17
+acs_wht
+1.2
+1.2
+1.2
+1.2
+1.2
+1.2
+1.16
+1.2
+1.2
+1.2
+1.2
+1.2
+1.2
+1.16
+hdr_night
+1.5
+1.5
+1.5
+1.5
+1.5
+1
+1.4
+1.5
+1.5
+1.5
+1.5
+1.5
+1
+1.4
+hdr_palermo
+1.5
+1.5
+1.5
+1.5
+1.5
+1
+1.42
+1.5
+1.5
+1.5
+1.5
+1.5
+1
+1.42
+hst_uvis
+1.6
+1.6
+1.6
+1.6
+1.6
+1.6
+1.54
+1.6
+1.6
+1.6
+1.6
+1.6
+1.6
+1.54
+hst_ir
+1.5
+1.5
+1.5
+1.5
+1.5
+1.5
+1.49
+1.5
+1.5
+1.5
+1.5
+1.5
+1.5
+1.49
+spitzer
+1.2
+1.2
+1.2
+1.2
+1.2
+1.2
+1.23
+1.2
+1.2
+1.2
+1.2
+1.2
+1.2
+1.23
+g24_78
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+jw_mirimage
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+tpch_order
+1.4
+1.5
+1.5
+1.5
+1.3
+1
+1.5
+1.5
+1.5
+1.1
+1.5
+1.3
+1
+1.5
+tpcxbb_store
+1.7
+1.7
+1.7
+1.7
+1.6
+1
+1.73
+1.7
+1.7
+1.5
+1.7
+1.6
+1
+1.73
+tpcxbb_web
+1.6
+1.7
+1.7
+1.7
+1.6
+1
+1.69
+1.7
+1.7
+1.4
+1.7
+1.6
+1
+1.69
+tpch_line
+1.4
+1.5
+1.5
+1.5
+1.4
+1
+1.51
+1.5
+1.5
+1.4
+1.5
+1.4
+1
+1.51
+tpcds_cat
+1
+1.1
+1
+1.1
+1
+1
+1.06
+1.1
+1.1
+1
+1.1
+1
+1
+1.06
+tpcds_store
+1.1
+1.1
+1.1
+1.1
+1.1
+1
+1.13
+1.1
+1.1
+1.1
+1.1
+1.1
+1
+1.13
+tpcds_web
+1
+1.1
+1
+1.1
+1
+1
+1.06
+1.1
+1.1
+1
+1.1
+1
+1
+1.06
+Table 10: Per-dataset compression ratio for GPU LZ4 on an NVIDIA H100 (median of 10 runs) across all 42 datasets, under
+both prompt formulations: P1 and P2. Methods: Open=OpenEvolve, Ada=AdaEvolve, EvoX, STES=SimpleTES, and our two
+Marco kernels K1/K2 (identical across prompts). Bold marks the best value for each dataset across both prompts. ‘—’ marks a
+round-trip failure (32-bit size-field overflow at the single ≥4 GiB dataset, miranda3d), matching the failure detailed in Section
+5.3. A superscript ∗marks method values that beat the nvCOMP baseline; nvCOMP is the measurement with P1 run, shown
+identically under both prompts.
