@@ -1,0 +1,2641 @@
+--- Page 1 ---
+CAESURA: SLO-AWARE PREFILL SCHEDULING
+WITH RELEASE-AWARE ROLLOUT FOR BURSTY TRAFFIC
+Zhixiang Zhou 1 2 Long Sha 2 Ming Chen 2 Yong Liu 1
+ABSTRACT
+Long-context and agentic workloads make Time To First Token (TTFT) increasingly hard to guarantee because
+prompts are long, and traffic arrives in bursts. During bursts, serving engines such as SGLang lose most of their
+TTFT service-level objective (SLO) attainment to head-of-line blocking, both at admission and within chunked
+prefill. Out-of-order serving can remove this blocking, but optimal prefill scheduling solves a multi-dimensional
+knapsack problem at every step, and decisions are coupled across steps through the KV cache. We present
+CAESURA, which formulates prefill scheduling as a multi-step optimal control problem that orchestrates request
+bypass, preemption, SLO awareness and prefix reuse. CAESURA approximates the resulting dynamic program in
+two stages: a bounded greedy planner that optimizes a per-step surrogate of deadline misses, and a release-aware
+rollout that inserts short decode-only steps when predicted decode completions put more requests on time. Both
+run within the engine’s step time. On a 400B-class open-source model served by two B300 GPUs, with production
+traffic and two public workloads, CAESURA’s planner meets a 3-s TTFT SLO for 1.7–4.2× more requests than
+the best tested SGLang scheduler, and the complete method raises attainment to 97.1% on L-Eval and 88.5% on
+Mooncake. The gains are consistent across models and hardware in testbed experiments and simulations.
+1
+INTRODUCTION
+Contemporary LLMs increasingly serve long-context ap-
+plications such as multi-turn chat, tool-using agents and
+question answering over long documents. In our produc-
+tion traffic, agents send over 90% of requests, and prompts
+average 107k tokens. Such long prompts raise the Time
+to First Token (TTFT): users see no output until every un-
+cached prompt token has been prefilled. Worse, agents
+dispatch tools and sub-agents in parallel and many users can
+be active at the same time, so requests arrive in bursts and
+compete for limited prefill capacity and KV cache space.
+In-order Serving in engines such as SGLang (Zheng et al.,
+2024) and vLLM (Kwon et al., 2023) compounds this pres-
+sure through head-of-line (HOL) blocking at two levels. A
+long, uncached prompt that does not fit in the KV cache
+blocks the smaller requests behind it, and once admitted, its
+chunked prefill keeps them waiting for multiple steps. Fig-
+ure 1 replays production traffic on a 400B-class open-source
+mixture-of-experts (MoE) model served by two NVIDIA
+B300 GPUs. When arrivals triple, the attainment of a 3-s
+TTFT service-level objective (SLO) falls from about 90% to
+1New York University 2Innoferra. Correspondence to: Zhixiang
+Zhou <zz4819@nyu.edu, zhixiang@innomatrix.ai>, Long Sha
+<long@innomatrix.ai>, Ming Chen <ming@innomatrix.ai>, Yong
+Liu <yongliu@nyu.edu>.
+Preprint.
+Baseline
+Short
+burst
+Recovery
+Long
+burst
+Long
+recov.
+Late
+recov.
+0%
+50%
+100%
+3× arrivals
+76.8%
+SLO attainment
+FCFS
+LPM
+PQ+aging
+CAESURA planner
+Figure 1. Share of requests that meet a 3-s TTFT SLO by phase.
+In the long burst, all baselines lose most of their attainment, while
+CAESURA’s planner keeps 77%.
+below 35% for all SGLang schedulers, and recovers slowly.
+Relieving HOL blocking necessitates Out-of-Order Serv-
+ing: Request Bypass (Li et al., 2026; She et al., 2026; Wu
+et al., 2026; Fu et al., 2024) lets smaller requests overtake
+a long request at the head; Preemption (Hsieh et al., 2026;
+Liu et al., 2024; Gao et al., 2025) pauses a started prefill
+to serve requests that are closer to their deadlines. While
+out-of-order serving opens up the scheduling solution space,
+optimal prefill scheduling faces unprecedented challenges.
+At each step, prefill scheduling solves a Multi-dimensional
+Knapsack (MKP) problem by choosing which prefill re-
+quests/chunks go into one step’s batch under multiple re-
+source constraints on token/request budgets and available
+KV-cache memory. The scheduling decisions are strongly
+arXiv:2612.30744v1  [cs.DC]  4 Nov 2026
+
+
+--- Page 2 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+coupled across steps and requests. The prefill work sched-
+uled in a step both advances the scheduled requests and sets
+the step’s duration, which every waiting request pays. SLO
+attainment therefore results from decisions accumulated
+over many steps. The KV cache couples decisions further:
+computed pages shorten later prefix-sharing prompts, and
+finished decodes free space for new prefills. As a result, ad
+hoc, heuristic-driven scheduling solutions are inadequate to
+address these strong spatial and temporal couplings.
+To close this gap, we present CAESURA, which formulates
+prefill scheduling as an optimal control problem over mul-
+tiple steps, rather than a sequence of isolated per-step op-
+timizations, and derives from it tractable algorithms for
+online deployment. The couplings are captured by the evo-
+lution of the system state: waiting and running requests,
+available compute and memory, and the KV cache with
+its prefix contents. Each decision must satisfy the current
+step’s constraints while accounting for its effect on later
+steps. The control objective directly counts TTFT deadline
+misses, with per-request deadlines supporting differentiated
+services with mixed SLOs. An exact online solution is
+out of reach. CAESURA approximates it in two stages. A
+greedy planner schedules each step with a surrogate that
+rewards on-time first tokens, charges new misses and antici-
+pates future ones. A release-aware rollout (Bertsekas et al.,
+1997) then improves on the planner by strategically inserting
+short decode-only steps that speed up decode completions
+and the KV cache they release, putting more requests on
+time. Through the design, implementation and evaluation
+of CAESURA, this paper makes four contributions:
+• Characterization. We show that bursty long-context
+traffic collapses TTFT SLO attainment through head-of-
+line blocking at two levels, admission and chunked prefill,
+and that prefill decisions are coupled within and across
+steps through step durations and the KV cache.
+• Formulation. We formulate prefill scheduling as a multi-
+step optimal control problem that jointly orchestrates
+request bypass, preemption, SLO awareness and prefix
+reuse over a two-tier KV cache. Its objective counts TTFT
+deadline misses directly and supports mixed SLOs.
+• Algorithms.
+We approximate the resulting dynamic
+program with a greedy planner, whose bounded search
+reaches the per-step optimum in 99.6% of steps, and a
+release-aware rollout that improves on it. Both run within
+the engine’s step time.
+• Implementation and evaluation.
+We implement
+CAESURA as an SGLang overlay with no model or
+kernel changes.
+On the 400B-class model served by
+two NVIDIA B300 GPUs, with production traffic and
+two public workloads, CAESURA’s planner meets a 3-s
+TTFT SLO for 1.7–4.2× more requests than the best
+tested SGLang scheduler. The complete method raises
+attainment to 97.1% on L-Eval (An et al., 2024) and
+(a) Blocking at admission
+r1 does not fit, so admission stops
+KV cache
+decodes
+free
+waiting
+r1
+×
+r2 r3 r4
+(b) Blocking at the chunk level
+once r1 fits, its chunks take every step’s budget
+token budget
+step 1
+r1 chunk
+step 2
+r1 chunk
+step 3
+r1 chunk
+waiting r2 r3 r4
+(c) CAESURA
+admits r2–r4 and gives r1 a smaller chunk
+KV cache
+decodes
+r2 r3 r4 r1
+Figure 2. In-order Serving Leads to Head-of-Line Blocking at two
+levels: (a) at admission and (b) at the chunk level. (c) CAESURA
+admits r2–r4 at once and advances r1 with a chunk that fits.
+88.5% on Mooncake (Qin et al., 2025). Consistent gains
+are also obtained on other models and hardware.
+2
+BACKGROUND AND CHALLENGES
+2.1
+Mixed Batching of Prefill and Decode
+An LLM request is processed in two phases: a prefill phase
+that processes the input prompt, followed by a decode phase
+that generates output tokens. LLM serving engines process
+active requests in batches and run one forward pass, or step,
+at a time (Yu et al., 2022). With mixed batching, one batch
+consists of prefills of new prompts together with decodes
+of running requests. Prefilling a long prompt stalls the
+decode requests co-scheduled in the same batch. To mitigate
+this, most modern mixed-batching frameworks split long
+prompts into smaller chunks, a technique known as chunked
+prefill (Agrawal et al., 2024).
+To maintain low Time Per Output Token (TPOT) and high
+token goodput, we prioritize decodes over prefills. Once
+decoding begins, a request is scheduled in every step and
+occupies its KV cache and request slot until it finishes. The
+scheduler therefore controls only the prefill portion of each
+batch. At the beginning of each step, it schedules a subset
+of prefill requests to the batch and determines the number of
+prompt tokens to compute for each scheduled request. Prefill
+scheduling matters the most during bursts, when running
+decodes hold much of the KV cache and many request slots.
+2.2
+In-order Serving and HOL Blocking
+SGLang (Zheng et al., 2024) and vLLM (Kwon et al., 2023)
+by default employ in-order serving, e.g., First Come First
+Serve (FCFS) and Longest Prefix Match (LPM). FCFS sorts
+queued prefill requests only based on their arrival time,
+totally ignoring the cached prompt prefixes. LPM sorts
+prefill requests by their cached prefix lengths, so that the
+requests that reuse the most cache are scheduled first. Both
+policies sequentially admit prefill requests subject to the
+batch’s total token and request budgets and the available KV
+cache space, and stop at the first request that cannot fit.
+
+
+--- Page 3 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+(a) Prefill and decode compete for compute and memory
+Prefill
+waiting
+r1
+r2
+r3
+Decode
+running
++1 token per step
+last token
+first token
+TTFT
+Compute
+one step
+r1
+r2
+token budget, step time
+request slots
+Memory
+KV cache
+GPU
+host
+load
+compete
+chunks
+frees on
+finish
+(b) The KV cache couples consecutive steps
+step 0
+decodes
+d1 d2
+free
+waiting
+p1
+p2
+Greedy planner prefills p1 at once
+step 1
+step 2
+p1 now decodes
+decodes
+d1 d2
+p1
+decodes
+p2
+p1
+d1, d2 end
+step 1: prefill p1
+step 2: prefill p2
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+s
+deadline
+p1 on time
+p2 late
+With rollout waits for d1, d2 to release
+step 1
+step 2
+decodes
+d1 d2
+free
+decodes
+p1
+p2
+step 1: decode only, then d1, d2 end
+step 2: prefill p1 and p2
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+s
+p1, p2 on time
+cached prefix
+prompt left to compute
+computed in this step
+decode KV
+decode reserve
+decode in its last step
+free
+new token
+Figure 3. Prefill scheduling in a serving engine. (a) In every step, prefill and decode compete for the compute of the step and for the KV
+cache in memory. (b) The KV cache couples consecutive steps. The running decodes leave room for only one of p1 and p2. The greedy
+planner prefills p1 at once, so d1 and d2 free their KV only after a 0.25-s step and p2 misses its deadline. A more strategic rollout first
+runs one 0.03-s decode-only step, after which both p1 and p2 are scheduled to meet their deadlines.
+While simple, in-order serving leads to head-of-line block-
+ing at two levels. In Figure 2(a), a cold long prompt at the
+head of the queue cannot be admitted due to insufficient KV
+cache space. The subsequent smaller requests that may fit in
+are also blocked. In Figure 2(b), at the chunk level, when the
+cold prompt is admitted after enough KV cache is released,
+its long prompt is divided into multiple chunks that are pre-
+filled across multiple steps, further blocking small requests
+behind it. During a burst both barriers persist, leading to
+low TTFT SLO attainment for small requests.
+2.3
+Challenges: Multi-dimensional Knapsack,
+Multi-step and Multi-request Couplings
+Request Bypass and Preemption remove both barriers with
+out-of-order serving, as Figure 2(c) shows. Bypass lets a
+request that fits overtake a head request that does not, and
+preemption pauses a started prefill to serve more “urgent”
+requests. Yet choosing which requests and chunks go into
+each batch becomes a Multi-dimensional Knapsack prob-
+lem under multiple resource constraints. As illustrated in
+Figure 3(a), prefill chunks share the compute with the run-
+ning decodes. Each running decode takes one token and
+one request slot, and the prefill chunks must fit in what re-
+mains. The chunks also set how long the step takes. This
+duration grows with the prompt tokens that the step com-
+putes and with the cached prefix that each chunk attends to.
+Prefills also share memory with decodes. In our SGLang
+deployment with HiCache (Xie, 2025), memory has two
+tiers, namely GPU HBM and host memory. The running
+decodes keep their own KV and a reserve for the tokens to
+be generated in HBM. Each scheduled prefill request needs
+new HBM pages for its chunk, and its cached prefix must be
+loaded in HBM. If its prefix is cached only in host memory,
+its KV cache must first be transferred to HBM, and this
+transfer latency adds to the step time.
+The decisions are also coupled across steps and requests,
+through the step duration and the KV cache. The TTFT of a
+request accumulates over the steps until its prefill completes,
+and the prefill work of each step delays every request that
+still waits. For SLO attainment, the urgency of a request
+at a step thus depends on the tokens prefilled and the time
+elapsed in all earlier steps. Through the KV cache, the pages
+computed in a step reduce the compute and memory of
+later prefix-sharing requests, and a finished decode releases
+its KV for new prefills. Figure 3(b) illustrates a counter-
+intuitive example where greedily packing a prefill request p1
+into a batch prolongs the step, delays decode completion and
+KV release, and consequently leads to a deadline miss of a
+waiting request p2. A more strategic schedule is to let the
+decodes complete and release KV cache early so that p1 and
+p2 get scheduled together to avoid deadline misses. These
+strong spatial and temporal couplings make it essential to
+study prefill scheduling as an optimal control problem.
+3
+OPTIMAL PREFILL CONTROL
+3.1
+Discrete-Time State-Space Model
+The serving instance runs over time steps j = 0, 1, . . . ,
+and step j starts at time tj. The waiting set Wj holds the
+requests that have not received their first tokens by tj, and
+the running set Rj holds the requests in their decoding phase.
+Request i arrives at ai with a prompt of Li tokens. Under a
+TTFT SLO of Di, its first token is due at di = ai + Di. The
+engine keeps the KV of earlier prompts as a prefix cache
+
+
+--- Page 4 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+Kj in pages of b tokens in GPU HBM and host memory.
+Request i reuses a cached prefix of Hit(i, Kj) tokens and
+has uj,i uncached prompt tokens left to compute at step j. A
+step computes one token for each running decode together
+with the scheduled prompt tokens, subject to a budget of B
+tokens and N requests in total. At tj the KV cache has Aj
+tokens that are free or evictable.
+The prefill schedule xj = (xj,i)i∈Wj determines the number
+of prompt tokens of each waiting request to compute in
+step j, and xj = 0 is a decode-only step. At step j, the
+set of scheduled requests is Pj(xj) = {i : xj,i > 0},
+among which a subset Cj(xj) = {i : xj,i = uj,i} will
+complete their prefills and receive their first output tokens.
+Two functions give the cost of a decision. Tj(xj) is the
+modeled duration of the step, and KVj(xj) is the KV that
+xj needs for the tokens it computes, the cached prefixes it
+pins, the host prefixes it loads, and the output of the requests
+it completes. ρ(Rj) reserves KV for the growing decodes.
+Each step reveals the arrivals Vj and the decodes Fj ⊆Rj
+that finish. Appendix A states the assumptions of the model,
+and Appendix B gives the exact form of Tj and KVj.
+3.2
+Optimal Control Problem
+Given a finite control horizon H in which all arrivals and
+output lengths are known, prefill control chooses a schedule
+sequence {xj, 0 ≤j ≤H} so that as few requests as
+possible miss their SLO.
+min
+{xj,0≤j≤H}
+∑︁H
+j=0⃓⃓⃓{i ∈Wj : tj ≤di < tj+1}⃓⃓⃓
+(1a)
+s.t. xj,i ∈Qj,i,
+∀i ∈Wj,
+(1b)
+∑︁
+i∈Wj xj,i ≤B −|Rj|,
+(1c)
+|Pj(xj)| ≤N −|Rj|,
+(1d)
+Tj(xj) ≤Tmax,
+if xj̸ = 0,
+(1e)
+KVj(xj) < max{0, Aj −ρ(Rj)},
+(1f)
+tj+1 = tj + Tj(xj),
+(1g)
+Wj+1 =
+(︁
+Wj \ Cj(xj)
+)︁
+∪Vj,
+(1h)
+Rj+1 =
+(︁
+Rj \ Fj
+)︁
+∪Cj(xj),
+(1i)
+Kj+1 = LRU(Kj, xj),
+(1j)
+where every constraint holds for every step 0 ≤j ≤H,
+Qj,i = {0, uj,i} ∪{ kb : k ∈Z>0, kb < uj,i }, and
+Sj = (tj, Wj, Rj, Kj, (om)m∈Rj) is the state at tj. om is
+the number of tokens that decode m has generated.
+The objective (1a) sums up the numbers of requests that
+miss their SLOs at each step. Constraint (1b) lets a request
+compute whole pages of its remaining prompt or all of
+it. The scheduled prefills must fit within the token budget
+(1c) and request slots (1d) left over by the running decodes.
+Constraint (1e) enforces that the estimated duration of the
+step does not exceed Tmax. Constraint (1f) enforces that the
+KV cache space that the batch needs stays strictly below the
+residual capacity after the decode reserve. Constraints (1g)–
+(1j) describe system state evolution over steps. The modeled
+duration of a step advances the clock, and the arrivals of the
+step join the waiting set. A completed prefill request leaves
+the waiting set and starts decoding. The completed decode
+requests release their request slots and KV, and the newly
+computed pages enter the cache.
+3.3
+Dynamic Program Formulation
+The finite-horizon control problem can be generalized to an
+infinite-horizon dynamic program formulation. At step j,
+the controller observes the state Sj, chooses a decision from
+X(Sj) defined by (1b)–(1f), and pays the local cost of
+c(Sj, xj) =⃓⃓{i ∈Wj : tj ≤di < tj+1}⃓⃓.
+(2)
+Constraints (1g)–(1j) then define the state transition Sj+1 =
+f(Sj, xj, ωj), where ωj = (Vj, Fj) is the exogenous input
+of the step. The optimal value function J∗(S) of (1) from a
+state S satisfies the Bellman equation
+J∗(S) =
+min
+x∈X(S)
+(︂
+c(S, x) + Eω
+[︁
+J∗(︁
+f(S, x, ω)
+)︁]︁)︂
+.
+(3)
+The first term penalizes the requests that pass their deadlines
+during the current step. The second term, the expected cost-
+to-go, accounts for the future impact of the current decision.
+Solving (3) exactly online is out of reach. It needs the new
+request arrival law and the decode output length distribution.
+It is computationally prohibitive to search over the large
+cache state and a combinatorial action space.
+4
+GREEDY PLANNING AND
+RELEASE-AWARE ROLLOUT
+CAESURA approximately solves the Bellman equation (3)
+online with a greedy planner πB and a release-aware rollout,
+and Figure 4 shows how the two stages work together.
+4.1
+Greedy Planner
+4.1.1
+Per-Step Objective
+At step j, let Ej = {i ∈Wj : di ≥tj} be the waiting
+requests that can still meet their SLO. The planner approxi-
+mately solves
+min
+xj∈X(Sj)
+ˆJ(xj) = M(xj) −K(xj) + λ Φ(xj),
+(4)
+where
+K(xj) =⃓⃓{i ∈Ej ∩Cj(xj) : tj + Tj(xj) ≤di}⃓⃓,
+M(xj) =⃓⃓{i ∈Ej : tj + Tj(xj) > di}⃓⃓.
+(5)
+
+
+--- Page 5 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+SGLang engine (GPU)
+waiting
+r1
+r2 r3
+KV cache
+decodes
+free
+Forward step
+CAESURA scheduler (CPU)
+Greedy planner
+πB
+Release-aware rollout
+runs when |R| ≥nmin
+Length predictor
+Wait k steps
+Greedy planner
+πB
+k ∈H
+Compare
+Kk∗≥K0 + δ
+S
+ˆFk
+ˆSk
+Kk∗
+ˆx0, K0
+x
+Figure 4. Per-step scheduling of CAESURA. The greedy planner πB schedules a batch ˆx0 that serves K0 requests on time. When at least
+nmin decodes run, the release-aware rollout predicts the decodes ˆFk that finish within k decode-only steps and runs πB again in the
+predicted state ˆSk. CAESURA runs one decode-only step if waiting serves at least δ more requests on time, and ˆx0 otherwise.
+K(xj) and M(xj) count the number of requests that would
+complete on time or miss their deadlines respectively in
+step j based on the step duration Tj(xj) estimated by (12).
+Each request in Ej thus receives an reward (cost −1) if
+it completes on time, a penalty (cost 1) if it becomes late,
+and cost 0 if it can still has potential to make its dead-
+line.
+Besides accounting for requests that make or miss their
+deadlines in the current step, greedy planner also plans
+for the SLO attainment likelihoods of the other waiting
+requests in future steps. A waiting request is likely to miss
+its deadline later when much of its prompt remains and its
+deadline is near. The terminal cost function Φ(xj) combines
+these two signals over the waiting requests,
+Φ(xj) =
+∑︁
+i∈Wj wij r′
+i(xj)/ri(xj)
+∑︁
+i∈Wj wij
+,
+(6)
+where ri(xj) and r′
+i(xj) are the prompt tokens of request i
+that remain before and after step j under schedule xj, and
+r′
+i(xj) = 0 if i completes in step j. The remaining tokens
+exclude cache hits on the GPU but include hits in host mem-
+ory, which must still be loaded. The ratio 1 −r′
+i(xj)/ri(xj)
+is the relative prefill progress of request i in step j. For
+i ∈Ej, the weight wij = 1/ max(di −tj, ϵ) is the ur-
+gency that grows as the deadline nears. Minimizing Φ(xj)
+therefore prioritizes progress on requests closer to their
+deadlines, as a surrogate for SLO attainment in future steps.
+In addition, if serving request i can generate KV pages
+that will benefit another waiting request k sharing prefix
+with i, r′
+k(xj) will also decrease even if k is not served
+directly. Therefore, minimizing Φ(xj) further favors a re-
+quest sharing longer prefixes with other waiting requests.
+For more details on the formulation, please refer to Ap-
+pendix B.
+4.1.2
+Solving the Per-Step Problem
+To solve (4), one needs to select an optimal subset of the
+waiting requests and an optimal chunk size for each. Its
+search space grows exponentially with the queue length
+Algorithm 1 Planner, one step of Problem (4)
+Require: waiting set W, running set R, limits B, N, A −
+ρ(R), Tmax
+1: if no i ∈W satisfies (1c), (1d) and (1f) with xi = min(b, ui)
+then
+2:
+return 0 {decode-only certificate}
+3: end if
+4: x∗←0 if R̸ = ∅, else first feasible minimal chunk
+5: for all orders o and chunk modes c do
+6:
+x ←greedy fill of W in order o and mode c
+7:
+if ˆJ(x) < ˆJ(x∗) then x∗←x
+8: end for
+9: for all local moves x of x∗do
+10:
+if x is feasible and ˆJ(x) < ˆJ(x∗) then x∗←x
+11: end for
+12: return x∗
+and the remaining prompt lengths. An exact search over
+∏︁
+i∈Wj |Qj,i| candidate solutions is possible but slow, and
+the scheduling time becomes the bottleneck. The planner
+therefore takes one exact shortcut and otherwise searches
+heuristically under a fixed solving budget.
+The short-
+cut is a decode-only certificate.
+If no waiting request
+alone fits with its smallest chunk, then no prefill can
+be scheduled and the step is decode-only. This case is
+common during a decode burst, when the KV cache is
+full.
+Otherwise, the planner searches in two rounds, as Algo-
+rithm 1 shows. The first round fills candidate batches greed-
+ily, scanning the waiting requests in different orders, for
+example by urgency or by age. Each fill also follows a
+chunk mode, which sets the chunk sizes it tries for each
+request. For example, one mode takes the largest chunk that
+fits, whereas another takes either the whole remainder or
+a single page. The second round is a local search around
+the best of these batches. Each move changes one or two
+requests, for example by adding a request that the batch left
+out or by enlarging a scheduled chunk. The planner scores
+every candidate by (4), including the decode-only step when
+decodes run, and returns the best. Appendix C gives the
+details of the search.
+
+
+--- Page 6 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+4.1.3
+What a Greedy Planner Cannot See
+The planner uses Φ(x) as a request-level surrogate for future
+SLO attainment, extrapolating progresses of the current step
+from the remaining tokens and time to deadline. However,
+this surrogate does not predict how KV-cache occupancy
+and request-slot availability will evolve in future steps, nor
+how these resource changes affect subsequent scheduling
+decisions. For example, the planner accounts for the imme-
+diate cost of a decode-only step where no waiting request
+receives its first token, and no additional tokens are com-
+puted. Yet it does not credit the capacity that finishing
+decodes release for later prefills. As Figure 3(b) shows, near
+capacity, the planner can therefore favor a thin prefill step
+carrying only a few hundred tokens over a short wait. A
+few short decode-only steps would instead release enough
+KV space and request slots sooner to start a larger prefill
+batch, allowing more requests to receive their first tokens be-
+fore their deadlines. We therefore introduce a release-aware
+rollout to predict these resource changes and evaluate their
+effect on future SLO attainment.
+4.2
+Release-Aware Rollout
+4.2.1
+Policy Improvement through Rollout
+A rollout improves a base policy by lookahead (Bertsekas
+et al., 1997). Let Jπ(S) be the expected number of misses
+when a policy π runs from state S on. In state S, a rollout
+evaluates a subset U(S) ⊆X(S) of candidate actions at the
+current step by assuming the base policy πB controls the
+future steps, and executes the best candidate,
+˜π(S) = arg min
+x∈U(S)
+(︂
+c(S, x) + Eω
+[︁
+JπB
+(︁
+f(S, x, ω)
+)︁]︁)︂
+. (7)
+Compared with Bellman equation (3), the rollout replaces
+the unknown optimal cost J∗with the cost of the base policy,
+estimated by running πB forward for a fixed window. A
+rollout can work with different candidate subsets U(S) and
+base policies πB. A candidate can be a decode-only step, or
+a schedule from existing policies, e.g. FCFS, LPM, or even
+the planner itself. Any scheduler can also act as the base
+policy. Customized rollout trades off planning complexity
+and scheduling overhead with performance improvement.
+4.2.2
+Rollout in CAESURA
+Under bursty decodes, a simple yet effective non-greedy
+planning is to run a few decode-only steps to let decodes
+finish early to release their KV and request slots. CAESURA
+therefore uses a truncated approximation inspired by (7),
+with its planner πB as the base policy and waiting for k
+decode-only steps as candidates. Specifically, let ℓm be the
+remaining output length for running decode m. Candidate
+k ∈{0} ∪H runs k decode-only steps and then lets the
+Algorithm 2 Release-aware rollout, one step
+Require: state S, planner πB, predictor ˆℓ, waits H, margin δ,
+gate nmin
+1: ˆx0 ←πB(S)
+2: if ˆx0 = 0 or E = ∅or |R| < nmin then
+3:
+return ˆx0
+4: end if
+5: for all k ∈H with ˆFk̸ = ∅do
+6:
+build ˆSk from ˆFk, then ˆxk ←πB( ˆSk) {one greedy step}
+7:
+if Kk ≥K0 + δ then
+8:
+return 0 {one decode-only step, go back to line 1}
+9:
+end if
+10: end for
+11: return ˆx0
+greedy planner take over, where H is a small set of wait
+lengths and k = 0 runs the planner now. After k decode-
+only steps, the decodes Fk = {m ∈R : ℓm ≤k} would
+have finished, and the system state would evolve to
+ˆSk =
+(︁
+t + k T(0), Wk, R \ Fk, Kk
+)︁
+,
+(8)
+in which the request slots and the KV cache of Fk are
+released. With ˆxk = πB( ˆSk), the score of candidate k
+counts the requests in E that receive their first token on time
+by the end of the window,
+Kk ≜⃓⃓⃓{i ∈E∩Ck+1(ˆxk) : t+k T(0)+ ˆTk+1(ˆxk) ≤di}⃓⃓⃓,
+where ˆTk+1 is the estimated duration for step k + 1 con-
+trolled by the greedy planner under system state ˆSk, and K0
+is the count K of (5) for the planner’s batch now. A wait
+pays for its delay, because its batch starts k T(0) later.
+4.2.3
+Predicting Output Lengths
+In practice the remaining decode output lengths are un-
+known, so CAESURA replaces ℓm by a prediction ˆℓm to
+estimate ˆFk. It groups requests into classes by a hash of
+their first prompt page, which usually holds the system
+prompt, tool schema or document header. Let Oc be the
+output lengths of the completed requests of class c. For a
+decode m of class c that has generated om tokens,
+ˆℓm(q, om) = Quantileq
+{︁
+v ∈O : v > om
+}︁
+−om,
+(9)
+where O = Oc if at least nc completed requests of class c
+are longer than om. Otherwise, O falls back to the output
+lengths of all completed requests. For example, ˆℓm(0.5, om)
+is the median remaining length of similar requests generat-
+ing more than om tokens. If no completed request is longer
+than om, then ˆℓm = ∞.
+4.2.4
+Running the Rollout
+CAESURA runs the rollout once per step. As in Algorithm 2,
+it first computes the planner’s batch ˆx0 = πB(S) and com-
+pares candidates only when there is something to gain,
+
+
+--- Page 7 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+Table 1. Workloads of the primary B300 study.
+Requests are
+counted in total, in the measurement window and in the long
+burst. Prompt and output are mean lengths in tokens.
+Workload
+Req. Meas. Burst
+Prompt Output Duration
+Production
+868
+607
+153 107,520
+720
+31 min
+L-Eval
+804
+347
+68
+8,316
+21
+85 s
+Mooncake 2,119 1,620
+577
+8,494
+191 15.5 min
+namely when E̸ = ∅, ˆx0̸ = 0 and at least nmin decodes are
+running. With few running decodes and long prompts, a
+release frees too little KV to admit a waiting request, and
+waiting only delays it. Otherwise, the rollout builds ˆSk for
+every wait length k ∈H during which some decode finishes,
+solves the greedy planner once and scores the candidate. A
+wait step during which no decode finishes frees nothing and
+is skipped. CAESURA chooses the number of decode-only
+steps as
+k⋆= arg max
+k∈{0}∪H
+(︁
+Kk −δ · 1[k > 0]
+)︁
+,
+(10)
+Following the model predictive control (MPC) frame-
+work (Camacho & Bordons, 2007), CAESURA executes
+only the first step of the selected candidate k⋆(the planner’s
+batch if k⋆= 0, and a single decode-only step otherwise)
+and re-plans at the next step. This receding-horizon strategy
+corrects for unavoidable prediction errors and incorporates
+newly observed system state, such as new request arrivals.
+Appendix C gives more implementation details.
+5
+IMPLEMENTATION AND EVALUATION
+5.1
+Methodology
+We implement CAESURA as an SGLang overlay in 4,800
+lines of Python.
+It replaces next-prefill-batch construc-
+tion and running-batch updates, without model/kernel
+changes. Our code is available at https://github.
+com/Shawnpider/caesura-serving.
+Testbed.
+Our primary experiments serve a 400B-class
+open-source MoE model with tensor parallelism on two
+NVIDIA B300 GPUs. The GPU HBM KV cache holds
+568,960 tokens in 128-token pages, and a write-through host
+cache holds 1,707,008 tokens. The engine runs chunked
+prefill with an 8,192-token step budget, at most 128 running
+requests, overlap scheduling and mixed batches.
+Workloads.
+The primary study replays three workloads
+that differ in prompt length, output length and prefix reuse.
+• Production traffic replays whole sessions sampled from
+a production LLM service in August 2026. Coding as-
+sistants and other tool-using agents send over 90% of its
+requests, and chat requests without tools make up the rest.
+Requests reuse long prefixes of earlier requests, so most
+prompt tokens hit the prefix KV cache.
+• L-Eval (An et al., 2024) is a long-context benchmark
+of questions on long documents. We replay the ques-
+tions on 81 documents from 19 of its tasks with the clock
+compressed 36×. All questions on a document share the
+document as a common prompt prefix.
+• Mooncake (Qin et al., 2025) is a public trace of the Kimi
+service. We replay a 30% sample of the continuation
+chains in its tool-agent trace, with synthetic tokens that
+keep the recorded arrival times, lengths and prefix sharing.
+Every workload has an unscored warm-up, a baseline phase,
+a short burst at 1.4× the base rate, a recovery phase, a long
+burst and two recovery phases. The long burst runs at 3× the
+base rate on production traffic and at 5× on Mooncake. The
+measurement window includes all phases excluding warm-
+up. An example workload is illustrated in Fig. 1. Table 1
+gives the request counts, mean lengths and durations.
+Metrics and baselines.
+SLO attainment is the share of
+requests whose TTFT, including queuing and prefilling time,
+is at most 3 s. Table 2 reports it together with the P50,
+P90 and P95 TTFT and the prefix-cache hit ratio for the
+measurement window and for the long burst. We compare
+against three baselines. SGLang FCFS and SGLang LPM
+are the in-order schedulers in Section 2. PQ+aging uses
+priority queues with aging, motivated by FastServe (Wu
+et al., 2026). It places each waiting request into one of three
+priority queues by its estimated prefill time and moves any
+request that has waited ≥5 s to the top priority. We evaluate
+two versions of our method. CAESURA planner runs the
+greedy planner of Section 4.1 alone, and CAESURA adds
+the release-aware rollout of Section 4.2.
+Simulator.
+We build a discrete-event simulator of one
+serving instance that reproduces SGLang’s admission, page-
+level GPU/host caching and overlap scheduling. Its de-
+sign is based on DynoSim (Ding et al., 2026), the simu-
+lator of NVIDIA Dynamo. GPU-step and scheduler-CPU
+costs are calibrated by measurements. The simulator closely
+matches the GPU runs. On held-out production traffic, its
+per-request TTFT correlates with the GPU measurements
+at 0.994–0.999 for the three baselines and at 0.978 for the
+planner. We use the simulator for the mixed-SLO and ab-
+lation experiments and parameter screening. Appendix D
+presents its construction and validation.
+5.2
+End to End Performance
+In the measurement window, the CAESURA planner meets
+the 3-s SLO for 1.7–4.2× more requests than the best base-
+line on every workload, as Table 2 and Figure 5 show. Out-
+
+
+--- Page 8 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+SGLang FCFS
+SGLang LPM
+PQ+aging
+CAESURA planner
+CAESURA
+SLO
+0.1
+1
+10
+100
+1k
+10k
+0%
+50%
+100%
+Requests
+Production, Measurement
+0.1
+1
+10
+100
+L-Eval, Measurement
+0.1
+1
+10
+100
+1k
+Mooncake, Measurement
+0.1
+1
+10
+100
+1k
+10k
+0%
+50%
+100%
+TTFT (s)
+Requests
+Production, Long burst
+0.1
+1
+10
+100
+TTFT (s)
+L-Eval, Long burst
+0.1
+1
+10
+100
+1k
+TTFT (s)
+Mooncake, Long burst
+Figure 5. TTFT distributions by workload (columns) and arrival window (rows). The planner shifts most requests below the 3-s SLO, and
+full CAESURA improves further, most on L-Eval. Appendix Table 8 gives the paired planner–CAESURA comparison.
+of-order serving changes the cache hit ratio by at most 4.3
+points against the baselines, so the gains mainly come from
+which requests CAESURA schedules and when rather than
+from more cache hits. Each workload highlights a different
+lever of the planner.
+Bypass and preemption remove head-of-line blocking.
+On production traffic, requests wait mostly at admission.
+Prompts average 107k tokens, and most of their cache hits
+reside in host memory and must be loaded into HBM. When
+HBM lacks room for this load, the request at the head of the
+queue blocks requests behind it. By bypassing such heads
+and preempting long partial prefills, the planner raises attain-
+ment over LPM from 19.4% to 57.0% in the measurement
+window and from 2.6% to 50.3% in the long burst.
+SLO awareness serves requests that can still meet their
+deadlines.
+On L-Eval, the bursts build a backlog that the
+GPU cannot prefill in time. In-order serving drains this
+backlog from its head, whose requests have already missed
+their deadlines, so the requests behind them miss as well.
+LPM keeps this order, because SGLang reverts LPM to
+arrival order once more than 128 requests wait. The planner
+prioritizes the requests that can still meet their deadlines.
+Attainment rises over FCFS from 20.5% to 86.7% and from
+zero to 78.4% in the two windows.
+Prefix awareness reuses more of each prompt.
+On
+Mooncake, only about half of the prompt tokens hit the
+prefix cache, which leaves room for more reuse. Both
+versions of CAESURA serve a larger share of prompt tokens
+from the cache than every baseline, namely higher cache
+hit ratio. The planner weighs each request by its number of
+uncached tokens and credits the pages reusable by waiting
+requests that share the same prefix. Under the planner,
+65 of the 1,620 measured requests reuse more of their
+prompts than under LPM, the strongest baseline there.
+These requests reuse 8.3k tokens on average instead of
+0.7k, and fourteen of the 65 meet the SLO. With all levers
+combined, attainment rises from 49.0% to 82.2% and from
+39.0% to 67.2%. During the long burst, CAESURA defers
+the long cold prompts that cannot meet the SLO, so its P95
+TTFT exceeds that of FCFS and LPM.
+Size-based priority falls back to FCFS under bursts.
+PQ+aging lets short requests overtake long ones, but it
+moves every request that has waited ≥5 s to a top queue
+served in arrival order. During a burst, most requests, es-
+pecially long ones, wait that long. Moreover, PQ+aging
+still stops at the first request that does not fit, sticks with
+a started prefill and sizes each request by its prefix match
+only at arrival. PQ+aging therefore performs close to FCFS
+on production traffic and Mooncake, and does not meet the
+SLO for any L-Eval request.
+The rollout helps when decodes release capacity of-
+ten.
+The rollout adds lookahead for decode releases to
+the planner. On L-Eval, CAESURA strategically schedules
+79 decode-only steps, each of which frees several request
+slots for one joint prefill. In paired runs, these steps raise
+
+
+--- Page 9 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+Table 2. TTFT SLO attainment (Att.) and prefix-cache hit ratio (Hit) in percent, and TTFT percentiles in seconds. Hit is the share of
+prompt tokens served from the GPU or host prefix cache. The planner raises attainment over the best baseline by 33.2–66.2 points in the
+measurement window and by 28.2–78.4 points in the long burst.
+Measurement window
+Long burst
+Workload
+Scheduler
+Att.↑
+P50↓
+P90↓
+P95↓
+Hit
+Att.↑
+P50↓
+P90↓
+P95↓
+Hit
+Production
+SGLang FCFS
+9.1
+431.7
+2190.1
+2220.8
+94.5
+0.0
+344.6
+1098.7
+1322.1
+93.9
+SGLang LPM
+19.4
+24.5
+353.4
+561.5
+94.5
+2.6
+143.1
+719.4
+743.0
+93.2
+PQ+aging
+8.6
+547.1
+2779.4
+2818.3
+95.3
+0.0
+358.1
+1376.4
+1626.4
+94.7
+CAESURA planner
+57.0
+1.29
+247.6
+594.6
+94.2
+50.3
+2.54
+684.9
+757.8
+94.3
+CAESURA
+60.6
+1.08
+124.4
+316.1
+94.2
+54.4
+1.16
+341.1
+360.8
+94.3
+L-Eval
+SGLang FCFS
+20.5
+9.49
+19.2
+20.2
+98.7
+0.0
+10.2
+11.1
+11.2
+98.7
+SGLang LPM
+15.4
+14.5
+22.0
+22.6
+98.7
+0.0
+14.9
+15.6
+15.8
+98.7
+PQ+aging
+0.0
+29.8
+42.8
+45.1
+98.7
+0.0
+27.8
+40.4
+40.6
+98.7
+CAESURA planner
+86.7
+1.20
+3.7
+13.5
+94.7
+78.4
+1.58
+8.6
+13.5
+98.1
+CAESURA
+97.1
+0.94
+1.37
+1.57
+94.7
+100.0
+0.83
+1.18
+1.34
+98.7
+Mooncake
+SGLang FCFS
+32.0
+41.2
+118.2
+125.0
+47.4
+2.8
+78.3
+124.9
+125.8
+45.3
+SGLang LPM
+49.0
+4.22
+118.9
+125.2
+47.8
+39.0
+44.6
+125.6
+126.7
+46.0
+PQ+aging
+34.5
+52.5
+132.6
+138.5
+49.4
+9.5
+83.5
+138.4
+139.2
+48.4
+CAESURA planner
+82.2
+0.90
+35.8
+241.0
+50.6
+67.2
+1.14
+192.9
+425.7
+49.6
+CAESURA
+88.5
+0.68
+5.14
+99.0
+50.0
+79.5
+0.95
+99.0
+245.0
+49.2
+attainment over the planner from 82.4% to 97.1% in the
+measurement window and from 58.8% to 100% in the long
+burst. The benefit depends on how many decodes run and
+how predictable their output lengths are. The gate nmin
+skips the rollout when few decodes run, and output lengths
+that are hard to predict make the predicted releases unreli-
+able. The gain therefore shrinks from L-Eval to Mooncake
+to production traffic, as Table 2 shows.
+5.3
+Differentiated Services with Mixed SLOs
+A serving system can host differentiated services with dif-
+ferent priorities, e.g. different TTFT SLOs. CAESURA is
+a natural fit for handling mixed SLOs, since its objective
+function accounts for each request’s deadline derived from
+its own SLO Di. We evaluate the potential differentiated
+services on production traffic in the simulator. Each session
+is randomly assigned to a class with a TTFT SLO of 1, 3 or
+30 s with probabilities of 20%, 60% and 20% respectively.
+Table 3 lists the TTFT percentiles under mixed SLOs, and
+Figure 6 shows that CAESURA widens its lead under mixed
+SLOs. Over all classes, it meets 65.3% of the SLOs in the
+measurement window and 57.3% in the long burst, 41.1
+and 56.2 points above LPM, the best baseline. The planner
+alone leads LPM by 35.9 and 48.4 points. The 1-s class
+reveals a deliberate trade-off. Both versions of CAESURA
+estimate the duration of each step and serve a request only
+if it can still meet its deadline. During the long burst, most
+1-s requests cannot finish within 1 s, so CAESURA allocates
+the scarce capacity to 3-s requests that have more chances
+to meet their SLOs.
+FCFS
+LPM
+PQ+aging
+CAESURA planner
+CAESURA
+1 s
+3 s
+30 s
+All
+0%
+50%
+100%
+SLO class
+SLO attainment
+Measurement window
+1 s
+3 s
+30 s
+All
+SLO class
+Long burst
+Figure 6. SLO attainment per SLO class on production traffic with
+mixed SLOs. All counts every measured request.
+5.4
+Mixed-SLO Experiments with Out-of-Order
+Baselines
+We also compare CAESURA with two out-of-order SLO-
+aware schedulers, FlowPrefill (Hsieh et al., 2026) and
+Niyama (Goel et al., 2025). At the start tj of a step, Flow-
+Prefill predicts the prefill time ˆpi of each request from its
+prompt length and calls the request late if tj + ˆpi > di.
+FlowPrefill serves the requests that are not late in increas-
+ing order of di. The late ones are only served after the
+on-time ones, in decreasing order of di. Niyama serves the
+requests in increasing order of di + αℓi, where ℓi counts the
+prompt tokens left to prefill and α is chosen by the authors
+as 8 ms per token. With prompts of thousands of tokens,
+αℓi amounts to tens of seconds, so this order is dominated
+by the remaining prompt length more than the deadline.
+Niyama relegates a request once it has missed or will miss
+
+
+--- Page 10 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+FlowPrefill
+Niyama
+CAESURA
+SLO
+0.1
+1
+10
+100
+1k
+0%
+25%
+50%
+75%
+100%
+SLO
+TTFT / SLO
+Requests
+Production
+0.1
+1
+10
+100
+SLO
+TTFT / SLO
+L-Eval
+0.1
+1
+10
+100
+1k
+SLO
+TTFT / SLO
+Mooncake
+0.1
+1
+10
+100
+1k
+0%
+25%
+50%
+75%
+100%
+TTFT (s)
+Requests
+0.1
+1
+10
+100
+TTFT (s)
+0.1
+1
+10
+100
+1k
+TTFT (s)
+Figure 7. TTFT distributions in the long burst, with customized SLO of each request set by (11). The top row divides the TTFT of each
+request by its SLO so that requests to the left of the red line meet their SLOs, and the bottom row shows the TTFT in seconds.
+Table 3. SLO attainment (Att.) in percent and TTFT percentiles
+in seconds on production traffic with the mixed SLOs of Figure 6.
+Bold marks the best value in each column.
+Measurement Window
+Long Burst
+Scheduler
+Att.↑
+P50↓
+P90↓Att.↑
+P50↓
+P90↓
+SGLang FCFS
+16.1 434.2
+2407.5
+0.7 330.0 1117.0
+SGLang LPM
+24.2
+23.1
+344.9
+1.1 132.1
+735.9
+PQ+aging
+16.2 344.9
+1828.7
+0.9 283.7
+843.8
+CAESURA planner
+60.1
+1.28
+211.4
+49.5
+4.93
+646.7
+CAESURA
+65.3
+0.95
+137.2
+57.3
+1.56
+405.7
+its deadline in the current step, and serves it only with the
+room that the others leave. We port these ordering rules to
+the simulator and run them with the KV cache, step budget
+and step-time model of CAESURA, pooling 15 seeds per
+workload.
+To compare with these SLO-aware schedulers more strictly,
+we give every request its own SLO, rather than one SLO for
+all requests as in Table 2 or one per class as in Section 5.3.
+We assume that the waiting time a user tolerates grows with
+the length of new input prompt of a request. A follow-up
+question or a tool result should then be answered quickly,
+whereas a new document or a new session can wait longer.
+Specifically, the SLO of request i is
+Di = max
+(︂
+1 s, 3 s · ni
+˜n
+)︂
+,
+(11)
+where ni counts the new tokens of request i, namely its
+prompt tokens beyond the longest prefix that it shares with
+an earlier request, and ˜n is the median of ni in the workload.
+The median request thus keeps the 3-s SLO of the main ex-
+periments. At the 90th percentile, the SLO reaches 16.2 s on
+production traffic, 4.9 s on L-Eval and 48.5 s on Mooncake.
+The rule depends only on the trace, so all three schedulers
+see the same deadlines.
+Table 4 shows that CAESURA meets the most SLOs in the
+long burst of every workload and has the lowest P50, P90
+and P95 TTFT in every column. Figure 7 plots the TTFT dis-
+tributions behind Table 4. The two baselines order requests
+only by deadline and prompt length, whereas CAESURA
+accounts for three more factors. First, CAESURA is cache-
+aware. As mentioned in Section 5.2, CAESURA accounts
+for the prefix cache both before and after a step, sizing each
+request by its uncached tokens and crediting the computed
+pages that can benefit the waiting requests. However, both
+baselines are cache-unaware. The tightest SLOs fall on re-
+quests that mostly reuse earlier prompts. As a result, among
+the requests with an SLO of at most 2 s, CAESURA meets
+45.9%, 95.6% and 90.4% on production traffic, L-Eval and
+Mooncake, whereas the better of the two baselines meets
+39.5%, 93.3% and 75.7%. Second, the planner of CAESURA
+has more freedom in choosing requests and chunk size, since
+they are modeled explicitly. Both baselines instead fill each
+step in their fixed order and admit a request only when its
+whole uncached prompt fits. Third, CAESURA still serves
+late requests when capacity allows, whereas both baselines
+defer them behind all the others. The deferred requests wait
+long, so the P90 TTFT of the baselines is 2.2 to 2.8 times
+
+
+--- Page 11 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+Table 4. TTFT SLO attainment (Att.) in percent and TTFT percentiles in seconds in the long burst, with the customized SLO of each
+request set by (11). Bold marks the best value in each column.
+Production
+L-Eval
+Mooncake
+Scheduler
+Att.↑P50↓
+P90↓
+P95↓Att.↑P50↓P90↓P95↓Att.↑P50↓
+P90↓
+P95↓
+FlowPrefill
+43.2
+9.02 957.9 988.5
+95.6
+1.12
+3.62
+4.80
+70.0
+1.88 138.9 381.8
+Niyama
+53.1
+6.95 755.5 831.0
+94.7
+0.89
+1.79
+2.58
+71.9
+1.22 338.9 371.3
+CAESURA
+57.9
+1.48 339.9 389.9
+98.6
+0.68
+1.11
+1.37
+82.9
+0.92 102.6 239.2
+CAESURA planner
+without the control
+0
+20
+40
+60
+Request bypass
+Preemption
+Prefix awareness
+SLO awareness
+−6.2
+−12.4
+−23.9
+−57.5
+SLO attainment (%)
+Measurement window
+0
+20
+40
+60
+−8.8
+−11.8
+−27.2
+−50.6
+SLO attainment (%)
+Long burst
+Figure 8. SLO attainment of the planner with one scheduling con-
+trol removed, on production traffic in simulation, averaged over
+five timing seeds. Labels give the loss in points.
+that of CAESURA on production traffic and 1.4 to 3.3 times
+on Mooncake. Even with deadlines that both baselines are
+built to use, CAESURA keeps its lead.
+5.5
+Control Ablation
+CAESURA employs four major control levers, Request By-
+pass, Prefill Preemption, SLO Awareness and Prefix Aware-
+ness. We conduct a leave-one-out ablation study by remov-
+ing one control at a time from the planner on production
+traffic in simulation. Without bypass, the planner admits re-
+quests in arrival order and stops at the first one that does not
+fit. It thus behaves like FCFS but still pays the scheduling
+overhead of the planner at every step. Without preemption,
+the planner still chooses which requests to start, but each
+started prefill continues with its largest possible chunk until
+it completes. The SLO-unaware variant maximizes prefill
+throughput instead. It weighs each request by the tokens it
+must prefill and ignores deadlines. The prefix-unaware vari-
+ant scores each request as if none of its prompt were cached.
+It also gives no credit for the pages that a step publishes for
+waiting requests with the same prefix.
+As illustrated in Figure 8, bypass matters the most. Without
+it, feasible work waits behind a head request that does not
+fit, and no request meets the SLO in either window. Prefill
+preemption removes the blocking at the chunk level. A plan-
+ner that must finish every started prefill lets a long prompt
+hold the token budget of each step, and attainment falls by
+23.9 points in the measurement window and 27.2 points
+in the long burst. The other two controls shape the score
+of the planner and matter less, because they only rank the
+requests that fit. Prefix awareness weighs each request by
+its uncached work. On production traffic, repeated long pre-
+fixes keep this work far below the prompt length, and prefix
+awareness contributes about 12 points. SLO awareness adds
+6.2 points in the measurement window and 8.8 points in
+the long burst, where capacity spent on requests that have
+already missed their deadlines yields no on-time first token.
+5.6
+Scheduling Overhead
+Any planning time beyond the GPU step in flight idles the
+GPU, so CAESURA keeps planning short and hides it behind
+that step. The search itself costs little. The rest goes to
+cross-rank exchange, the snapshot with its prefix matching,
+the engine’s own bookkeeping and the staging of loads
+from host memory. Accordingly, we make the following
+optimizations. The decode-only certificate skips the search
+in decode-only steps, which are common during bursts. In
+the other steps, a bounded search stays within the solving
+budget yet reaches the per-step optimum in 99.6% of the
+simulated steps. The numeric exchange sends fixed-size
+numeric collectives across ranks instead of pickled objects
+and saves about 10 ms of CPU per mixed step. The one-step
+lag hides the remaining work by planning on the state of
+the previous step while the GPU runs the current one. The
+certificate and the one-step lag matter the most, as Table 5
+shows. With CAESURA, the GPU idles for an estimated
+5.0% of the production run, close to 4.7% under native
+SGLang methods. These estimates replay the production
+GPU run of the planner with fixed decisions, and Appendix
+Table 10 breaks them down per step.
+5.7
+Experiments on Qwen
+CAESURA also applies to smaller models. We serve Qwen3-
+30B-A3B (Yang et al., 2025), a MoE model with 3B active
+parameters, on two NVIDIA H200 GPUs with the same
+resource limits as the primary study. Figure 9 shows the
+results for the L-Eval and Mooncake datasets, and the results
+
+
+--- Page 12 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+SGLang FCFS
+SGLang LPM
+PQ+aging
+CAESURA planner
+CAESURA
+SLO
+0.1
+1
+10
+100
+0%
+50%
+100%
+TTFT (s)
+Requests
+L-Eval, Measurement
+0.1
+1
+10
+100
+TTFT (s)
+L-Eval, Long burst
+0.1
+1
+10
+100
+TTFT (s)
+Mooncake, Measurement
+0.1
+1
+10
+100
+TTFT (s)
+Mooncake, Long burst
+Figure 9. TTFT distributions of Qwen3-30B-A3B on two H200 GPUs and the 3-s SLO in red.
+Table 5. Share of the run during which the GPU is idle, on produc-
+tion traffic.
+Scheduler
+GPU idle
+CAESURA, all optimizations
+5.0%
+without numeric exchange, measured
+8.1%
+exact search instead of bounded search
+≥21.5%
+without one-step lag
+30.3%
+without certificate
+32.9%
+without certificate, exchange and lag
+52.1%
+SGLang LPM
+4.7%
+mirror those on the 400B-class model. On L-Eval, the in-
+order baselines leave almost every request past the SLO,
+while the planner serves most requests on time. The rollout
+helps most on this workload and brings CAESURA above
+95% attainment in both windows. On Mooncake, LPM
+already meets the SLO for most requests on the smaller
+model. CAESURA still gains where the load peaks and
+raises attainment in the long burst from 72.6% to 92.2%.
+6
+RELATED WORK
+LLM
+Serving
+Systems
+and
+Caching.
+Orca
+(Yu
+et
+al.,
+2022)
+introduced
+iteration-level
+scheduling,
+vLLM (Kwon et al., 2023) pages the KV cache, and
+Sarathi-Serve (Agrawal et al., 2024) chunks prefills.
+SGLang (Zheng et al., 2024) caches prefixes in a radix tree
+and orders its queue by the longest prefix match, which
+k-LPM (Dexter et al., 2025) interleaves with arrival order.
+Preble (Srivatsa et al., 2025) and a follow-up (Arango
+et al., 2025) balance prefix reuse against load across GPUs,
+and DistServe (Zhong et al., 2024), Splitwise (Patel et al.,
+2024) and Mooncake (Qin et al., 2025) disaggregate prefill
+and decode. CAESURA acts within a compatible mixed
+prefill/decode instance and complements request routing
+and instance placement.
+Preemption, Size and SLO awareness.
+FastServe (Wu
+et al., 2026) and FlowPrefill (Hsieh et al., 2026) preempt
+at token or operator granularity.
+Learning-to-rank (Fu
+et al., 2024), Beyond Prediction (Li et al., 2026) and PLA-
+Serve (She et al., 2026) favor short requests. QLM (Patke
+et al., 2024), Kairos (Wang, 2026), Ascendra (Ikram et al.,
+2025), Niyama (Goel et al., 2025) and Cascade (Adnan et al.,
+2026) order or size work by waiting time, urgency or slack,
+and SuperInfer (Yu et al., 2026) rotates requests through
+host memory. CAESURA focuses on page-level prefill deci-
+sions that jointly account for TTFT deadlines, KV fit and
+prefix reuse.
+Admission and Lookahead.
+Past-Future (Gong et al.,
+2025) and MC-SF (Jaillet et al., 2025) use predicted output
+lengths to keep batches memory-feasible. WAIT (Ao et al.,
+2025) and Staggered Batch Scheduling (Tian et al., 2025)
+hold requests to form better batches. CAESURA instead
+strategically waits when predicted releases let more requests
+meet their SLOs. It truncates the rollout to one planner solve
+per candidate so that the lookahead stays off the critical path.
+7
+CONCLUSION & FUTURE WORK
+CAESURA addresses TTFT SLO attainment under bursty
+long-context traffic with a principled approach: it models
+the spatial and temporal couplings of prefill scheduling as a
+multi-step optimal control problem. A greedy planner and
+a release-aware rollout approximately solve the resulting
+dynamic program, reaching near-optimal per-step decisions
+with a control overhead low enough for online serving. We
+implement CAESURA in SGLang and demonstrate large
+gains in SLO attainment on a frontier MoE model, B300
+GPUs and production traffic. The gains are consistent across
+models and hardware in extensive testbed experiments and
+calibrated simulations. Rollout strategies tailored to each
+SLO class could further improve differentiated serving. On
+traffic with low prefix-cache hit ratios, such as Mooncake,
+default LRU eviction becomes a bottleneck, which calls
+for managing the KV cache jointly with prefill scheduling.
+Finally, we plan to extend CAESURA to prefill–decode (PD)
+disaggregated systems, where prefill instances face the same
+scheduling problem without decodes competing in the batch.
+
+
+--- Page 13 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+REFERENCES
+Adnan, M., Mahapatra, R., Nair, P. J., Berger, D., Zardoshti,
+P., Fonseca, R., and Choukse, E. Cascade: Exploiting
+SLO-aware latency budget for fair and high goodput
+LLM inference serving. arXiv:2608.06557, 2026.
+Agrawal, A., Kedia, N., Panwar, A., Mohan, J., Kwatra, N.,
+Gulavani, B. S., Tumanov, A., and Ramjee, R. Taming
+throughput-latency tradeoff in LLM inference with
+Sarathi-Serve. In 18th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI), 2024.
+An, C., Gong, S., Zhong, M., Zhao, X., Li, M., Zhang, J.,
+Kong, L., and Qiu, X. L-Eval: Instituting standardized
+evaluation for long context language models. In 62nd
+Annual Meeting of the Association for Computational
+Linguistics (ACL), 2024.
+Ao, R., Luo, G., Simchi-Levi, D., and Wang, X. Optimizing
+LLM inference: Fluid-guided online scheduling with
+memory constraints. arXiv:2504.11320, 2025.
+Arango, I., Noori, A., Huang, Y., Shahout, R., and Yu, M.
+Prefix and output length-aware scheduling for efficient
+online LLM inference. In ICLR 2025 Workshop on
+Sparsity in LLMs (SLLM), 2025.
+Bertsekas, D. P., Tsitsiklis, J. N., and Wu, C. Rollout
+algorithms for combinatorial optimization. Journal of
+Heuristics, 3(3):245–262, 1997.
+Camacho, E. F. and Bordons, C. Model Predictive Control.
+Advanced Textbooks in Control and Signal Processing.
+Springer, London, 2nd edition, 2007. doi:
+10.1007/978-0-85729-398-5.
+Dexter, G., Tang, S., Baarzi, A. F., Song, Q., Dharamsi, T.,
+and Gupta, A. LLM query scheduling with prefix reuse
+and latency constraints. In Advances in Neural
+Information Processing Systems (NeurIPS), 2025.
+Ding, Y., Pei, R., Zhou, H., Olson, R., Flowers, A., and
+Mailthody, V. S. DynoSim: Simulating the Pareto
+frontier. NVIDIA Technical Blog, https:
+//developer.nvidia.com/blog/dynosim-
+simulating-the-pareto-frontier/, 2026.
+Fu, Y., Zhu, S., Su, R., Qiao, A., Stoica, I., and Zhang, H.
+Efficient LLM scheduling by learning to rank. In
+Advances in Neural Information Processing Systems
+(NeurIPS), 2024.
+Gao, S., Zhang, X., Shen, Y., and Chen, L. Apt-Serve:
+Adaptive request scheduling on hybrid cache for scalable
+LLM inference serving. Proceedings of the ACM on
+Management of Data (SIGMOD), 2025.
+arXiv:2504.07494.
+Goel, K., Mohan, J., Kwatra, N., Anupindi, R. S., and
+Ramjee, R. Niyama: Breaking the silos of LLM
+inference serving. arXiv:2503.22562, 2025.
+Gong, R., Bai, S., Wu, S., Fan, Y., Wang, Z., Li, X., Yang,
+H., and Liu, X. Past-future scheduler for LLM serving
+under SLA guarantees. In 30th ACM International
+Conference on Architectural Support for Programming
+Languages and Operating Systems (ASPLOS), 2025.
+Hsieh, C., Zong, Z., Chen, X., Li, J., Zhai, J., and Wen, L.
+FlowPrefill: Decoupling preemption from prefill
+scheduling granularity to mitigate head-of-line blocking
+in LLM serving. arXiv:2602.16603, 2026.
+Ikram, A., Li, X., Elnikety, S., and Bagchi, S. Ascendra:
+Dynamic request prioritization for efficient LLM serving.
+arXiv:2504.20828, 2025.
+Jaillet, P., Jiang, J., Mellou, K., Molinaro, M., Podimata, C.,
+and Zhou, Z. Online scheduling for LLM inference with
+KV cache constraints. arXiv:2502.07115, 2025.
+Kwon, W., Li, Z., Zhuang, S., Sheng, Y., Zheng, L., Yu,
+C. H., Gonzalez, J. E., Zhang, H., and Stoica, I. Efficient
+memory management for large language model serving
+with PagedAttention. In 29th Symposium on Operating
+Systems Principles (SOSP), 2023.
+Li, Y., Chen, Y., Chen, J., Choukse, E., Qiu, H., Suh, G. E.,
+Fonseca, R., Scully, Z., and Gupta, U. Beyond
+prediction: Tail-aware scheduling for LLM inference. In
+International Conference on Machine Learning (ICML),
+2026.
+Liu, J., Chung, J.-W., Wu, Z., Lai, F., Lee, M., and
+Chowdhury, M. Andes: Defining and enhancing
+quality-of-experience in LLM-based text streaming
+services. arXiv:2404.16283, 2024.
+Patel, P., Choukse, E., Zhang, C., Shah, A., Goiri, Í.,
+Maleki, S., and Bianchini, R. Splitwise: Efficient
+generative LLM inference using phase splitting. In 51st
+ACM/IEEE Annual International Symposium on
+Computer Architecture (ISCA), 2024.
+Patke, A., Reddy, D., Jha, S., Qiu, H., Pinto, C.,
+Narayanaswami, C., Kalbarczyk, Z., and Iyer, R. Queue
+management for SLO-oriented large language model
+serving. In ACM Symposium on Cloud Computing
+(SoCC), 2024.
+Qin, R., Li, Z., He, W., Cui, J., Ren, F., Zhang, M., Wu, Y.,
+Zheng, W., and Xu, X. Mooncake: Trading more storage
+for less computation — a KVCache-centric architecture
+for serving LLM chatbot. In 23rd USENIX Conference
+on File and Storage Technologies (FAST), 2025.
+
+
+--- Page 14 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+She, J., Li, Z., Du, H., Wu, S., Zheng, W., Xing, E. P., Liu,
+Z., Yao, H., Xue, J., and Ho, Q. PLA-Serve: A
+prefill-length-aware LLM serving system. In
+Proceedings of Machine Learning and Systems (MLSys),
+2026. arXiv:2601.11589, titled LAPS.
+Srivatsa, V., He, Z., Abhyankar, R., Li, D., and Zhang, Y.
+Preble: Efficient distributed prompt scheduling for LLM
+serving. In International Conference on Learning
+Representations (ICLR), 2025.
+Tian, J., Li, S., Cao, Y., Cui, W., Zhu, M., Wu, W., Zhang,
+J., Wang, Y., Xiao, Z., Hou, Z., and Shen, D. Staggered
+batch scheduling: Co-optimizing time-to-first-token and
+throughput for high-efficiency LLM inference.
+arXiv:2512.16134, 2025.
+Wang, Q. Taming request imbalance: SLO-aware
+scheduling for disaggregated LLM inference.
+arXiv:2605.02329, 2026.
+Wu, B., Zhong, Y., Zhang, Z., Liu, S., Liu, F., Sun, Y.,
+Huang, G., Liu, X., and Jin, X. FastServe: Iteration-level
+preemptive scheduling for large language model
+inference. In 23rd USENIX Symposium on Networked
+Systems Design and Implementation (NSDI), 2026.
+Xie, Z. SGLang HiCache: Fast hierarchical KV caching
+with your favorite storage backends. LMSYS blog,
+https://lmsys.org/blog/2025-09-10-
+sglang-hicache, September 2025.
+Yang, A., Li, A., Yang, B., Zhang, B., Hui, B., Zheng, B.,
+Yu, B., Gao, C., Huang, C., Lv, C., Zheng, C., Liu, D.,
+Zhou, F., Huang, F., Hu, F., Ge, H., Wei, H., Lin, H.,
+Tang, J., Yang, J., Tu, J., Zhang, J., Yang, J., Yang, J.,
+Zhou, J., Zhou, J., Lin, J., Dang, K., Bao, K., Yang, K.,
+Yu, L., Deng, L., Li, M., Xue, M., Li, M., Zhang, P.,
+Wang, P., Zhu, Q., Men, R., Gao, R., Liu, S., Luo, S., Li,
+T., Tang, T., Yin, W., Ren, X., Wang, X., Zhang, X., Ren,
+X., Fan, Y., Su, Y., Zhang, Y., Zhang, Y., Wan, Y., Liu, Y.,
+Wang, Z., Cui, Z., Zhang, Z., Zhou, Z., and Qiu, Z.
+Qwen3 technical report. arXiv preprint
+arXiv:2505.09388, 2025. URL
+https://arxiv.org/abs/2505.09388.
+Yu, G.-I., Jeong, J. S., Kim, G.-W., Kim, S., and Chun,
+B.-G. Orca: A distributed serving system for
+Transformer-Based generative models. In 16th USENIX
+Symposium on Operating Systems Design and
+Implementation (OSDI), 2022.
+Yu, J., Hu, M., Lin, Z., and Zhang, M. SuperInfer:
+SLO-aware rotary scheduling and memory management
+for LLM inference on superchips. In Proceedings of
+Machine Learning and Systems (MLSys), 2026.
+Zheng, L., Yin, L., Xie, Z., Sun, C., Huang, J., Yu, C. H.,
+Cao, S., Kozyrakis, C., Stoica, I., Gonzalez, J. E., Barrett,
+C., and Sheng, Y. SGLang: Efficient execution of
+structured language model programs. In Advances in
+Neural Information Processing Systems (NeurIPS), 2024.
+Zhong, Y., Liu, S., Chen, J., Hu, J., Zhu, Y., Liu, X., Jin, X.,
+and Zhang, H. DistServe: Disaggregating prefill and
+decoding for goodput-optimized large language model
+serving. In 18th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI), 2024.
+8
+AI USAGE DISCLOSURE
+We used AI assistants, namely Anthropic’s Claude models,
+in this work. They helped write code for the simulator, the
+scheduler overlay and the experiment and plotting scripts,
+and they helped polish the text. The authors reviewed this
+code and text and take full responsibility for the paper.
+
+
+--- Page 15 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+A
+FORMULATION DETAILS
+This appendix states the assumptions behind Problem (1)
+and the Bellman equation (3) and gives the details that
+Section 3 abbreviates. Table 6 in Appendix B lists the
+notations.
+Domain of the idealization.
+We consider a finite arrival
+population and proper policies that eventually drain it. Ac-
+tive engine steps have a positive lower-bound duration.
+The conditional arrival and output-length laws are assumed
+known and Markov given Sj for the Bellman formulation.
+For deadline accounting, every modeled active step lasts
+less than D. We assume Tmax < D for prefill steps and
+Tj(0) < D for decode-only steps. Thus a request arriv-
+ing during a step cannot expire before the next boundary
+at which it joins W. If W = R = ∅while future arrivals
+remain, an idle transition advances to the next arrival with
+zero cost, and the displayed engine-step constraints apply
+to active steps. These are assumptions of the mathematical
+model. Runtime cost estimates, learned output-length pre-
+dictions and the one-step scheduling lag do not guarantee
+the model’s duration cap or exact transition law.
+Prefix cache.
+Hit(i, K) is the reusable prefix length,
+capped at b⌊(Li −1)/b⌋so that the final prompt token
+is recomputed, which makes ui ≥1. A step adds the full
+pages it computes to the cache and evicts unused pages in
+Least-Recently-Used (LRU) order, and LRU(K, x) denotes
+the cache after a step that executes decision x.
+Cost Estimation.
+Tj(x) is the duration assumed by the
+planning model for x together with the running decodes. It
+grows with the number of prompt tokens, their attention over
+cached prefixes and the loads from host memory. It is cali-
+brated offline and corrected online. Both Tj(x) and KVj(x)
+depend on the cache and the running decodes at tj, and we
+drop the subscript j where the step is clear. Appendix B
+gives their exact form.
+Decode-only steps.
+A decode-only action is available
+when Rj̸ = ∅, even if the future-output reserve exceeds free
+KV. The engine’s native decode-headroom and retraction
+safeguards still apply, so the prefill-admission constraint (1f)
+does not prohibit mandatory decoding.
+Dynamics.
+Oi is the eventual output length of request i,
+unknown when planning, and Gj = {i ∈Cj(xj) : Oi = 1}
+holds the requests whose first token is also their last. A
+decode emits one token per step, so the decodes that finish
+are Fj = {m ∈Rj : om + 1 = Om}. Every active
+decode adds one token to om per step, and every request
+in Cj(xj) \ Gj starts decoding with oi = 1. Requests in Gj
+have already completed and do not enter Rj+1. Section 3
+omits them for clarity, because they are rare. They make
+up 0.6% of Mooncake requests and none of the production
+or L-Eval requests. With them, constraint (1i) becomes
+Rj+1 = (Rj \ Fj) ∪(Cj(xj) \ Gj), and the outcome of a
+step becomes ωj = (Vj, Fj, Gj).
+Bellman equation.
+The expectation in (3) is over arrivals
+and the termination outcomes of existing decodes and newly
+completed prefills, conditional on the current state. Requests
+arrive over a finite period, and J∗(S) = 0 in every state in
+which no request waits or will arrive. An optimal policy
+for (1) executes a minimizer of (3) in every state.
+B
+MODEL DETAILS
+Section 3 models the engine through a few functions, such
+as the step time T, the KV demand KV, the decode reserve
+ρ and the cache update LRU. This appendix gives the exact
+form of each function as CAESURA implements it and the
+remaining work that Φ uses. Table 6 lists the notations used.
+The functions share a few quantities. For request i, let gi
+and hi be the lengths of the prefixes cached on the GPU and
+reusable from host memory, so that Hit(i, K) = gi + hi.
+A host prefix too short to be worth loading is recomputed
+rather than loaded. For decode m, ¯Om is the output cap that
+its request sets. We write ⌈z⌉b = b⌈z/b⌉for z rounded up
+to whole pages.
+Step time.
+The duration of a step decides which dead-
+lines the step meets in (5). For a step with prefill work x,
+CAESURA predicts its duration as
+T(x) = max
+{︁
+s (β0 + β1X + β2Y ), τd 1[R̸ = ∅]
+}︁
++ βhZ + βl,
+(12)
+with X = ∑︁
+i xi prompt tokens, attention work Y
+=
+∑︁
+i xi
+(︁
+gi + hi + xi+1
+2
+)︁
+and host loads Z = ∑︁
+i∈P(x) hi.
+The attention work Y counts token pairs, because the k-th
+new token of i attends to gi + hi + k tokens. The coefficient
+β0 is the fixed cost of a step with prefill work, and β1, β2
+and βh are the costs per prompt token, per token pair and
+per host-loaded token. The scale s corrects the compute
+time, and βl is the launch cost of a step. The running de-
+codes share the step, so a step with decodes lasts at least
+the decode-only step time τd, and a decode-only step takes
+T(0) = τd + βl. The coefficients β• come from profiling,
+and s and τd track measured step times online.
+With overlap scheduling, the CPU plans a step while the
+GPU still runs the previous one. The planner reads the state
+at a time t, and the planned step starts at a later time t0, after
+the step in flight and the planning. CAESURA estimates
+t0 as t plus the planning time spent so far, the predicted
+remaining time of the step in flight and a moving average of
+
+
+--- Page 16 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+Table 6. Notations of the scheduling model. KV space is counted
+in tokens.
+Symbol
+Meaning
+j, tj
+step index, start time of step j
+t, t0
+time of the planner snapshot, start time
+of the planned step
+Wj, Rj
+waiting requests, running decodes at tj
+ai, Li, di
+arrival, prompt length and deadline ai +
+Di of request i
+Kj
+contents of the prefix cache at tj
+Hit(i, K)
+longest prefix of i’s prompt held in K
+gi, hi
+prefix of i cached on the GPU, prefix of i
+reusable from host memory
+ui
+prompt tokens left to compute, initialized
+as Li −Hit(i, Kj)
+ri(x), r′
+i(x)
+prompt tokens of i not yet on the GPU
+before and after schedule x
+LRU(K, x)
+cache after a step that executes x
+Π(x)
+full prompt pages that a step publishes
+under x
+xj = (xj,i)i∈Wj
+decision, the prompt tokens of i com-
+puted in step j
+P(x), C(x)
+requests that x selects, requests it com-
+pletes
+Tj(x)
+predicted duration of step j under deci-
+sion x
+KVj(x)
+KV space that x needs in step j
+Aj, ρ(Rj)
+free or evictable KV, reserve for the run-
+ning decodes
+B, N
+token budget and request limit of one step
+Tmax
+modeled step-duration cap
+D, b
+TTFT SLO, KV page size
+Sj, X(Sj)
+state at tj, decisions that satisfy (1b)–(1f)
+π
+policy, which maps a state to a decision
+c(S, x)
+cost of a step, the requests whose dead-
+line passes
+om, Om, ¯Om
+tokens that decode m has generated, its
+output length, its output cap
+Vj, Fj, Gj
+arrivals, finishing decodes, requests end-
+ing with their first token
+f(S, x, ω)
+next state after decision x and outcome
+ω = (V, F, G)
+J∗(S)
+minimum expected number of misses
+from S
+the search time. CAESURA therefore checks the deadlines
+in (5) against t0 + T(x) instead of t + T(x).
+KV demand.
+Constraint (1f) admits a batch only if its KV
+demand fits in the KV left after the decode reserve. The KV
+demand of a decision is
+KV(x) =
+∑︂
+i∈P(x)
+(︁
+⌈xi⌉b +hi +b
+)︁
++
+∑︂
+i∈C(x)
+Gi +
+∑︂
+v∈Λ(x)
+cv. (13)
+The first sum covers the selected requests. Each needs its
+new pages ⌈xi⌉b, its host prefix hi copied to the GPU and
+one page b of headroom. The second sum covers the re-
+quests that complete their prefills and start decoding. Each
+also needs room for its output, Gi = ⌈min( ¯Oi, ¯c)⌉b + b,
+where ¯c is the engine’s clip on output-length estimates. The
+third sum covers the cached prefixes that the step pins, be-
+cause pinned prefixes can no longer be evicted to make
+room. Here Λ(x) is the set of evictable cache nodes on
+the matched prefixes of the selected requests, and cv is the
+size of node v. Each node is charged once, however many
+selected requests share it.
+Reserve and capacity.
+The running decodes keep grow-
+ing their KV, so a prefill must leave room for them. The
+reserve for the running decodes is
+ρ(R) = max
+{︂⌈︂
+η ∑︁
+m∈R min{( ¯Om −om)+, ¯c}
+⌉︂
++ |R|,
+ν + 2b |R|
+}︂
+.
+(14)
+The first term is the engine’s own admission estimate. For
+decode m, ( ¯Om−om)+ is the output that its cap still allows,
+η is the engine’s running estimate of the fraction of this
+output that decodes use, and |R| adds one token per decode
+for the current step. The second term is a floor. Here ν
+is the KV the decodes need for their next token, namely
+one page for each decode whose last page is full. The term
+2b |R| keeps two more pages per decode, because overlap
+scheduling has two steps in flight. The capacity A counts
+the free KV tokens and the tokens held by cache nodes
+that no request references. Constraint (1f) then requires
+KV(x) < max{0, A−ρ(R)} for every nonempty prefill. A
+decode-only step admits no prefill, so it skips this check and
+relies on the engine’s own decode-headroom and retraction
+checks.
+Limits.
+The implementation refines the limits (1c)
+and (1d) in two ways. First, the token budget counts page-
+rounded chunks. With one token for each running decode,
+the chunks must satisfy ∑︁
+i∈W ⌈xi⌉b ≤B −|R|. Second,
+with overlap scheduling, the last chunk of a partially pre-
+filled request can still be in flight when the planner decides.
+Such a request keeps its request slot.
+Cache update.
+The cache update LRU(K, x) of (1j) adds
+the pages that a step computes and evicts pages when mem-
+ory runs out. After the step, the first gi + hi + xi tokens
+of each selected request i are on the GPU, so the step pub-
+lishes the full prompt pages Π(x) = ⋃︁
+i∈P(x){vi,r : r ≤
+⌊(gi+hi+xi)/b⌋}, where vi,r is the r-th page of i’s prompt.
+The engine copies each new page to host memory as well.
+When the free KV cannot hold the step, the engine evicts
+GPU pages in least-recently-used order, where a page is
+used when a request matches or computes it. Only pages
+that no running or scheduled request references are evictable,
+and eviction removes the last pages of a cached prefix first.
+An evicted page remains in host memory, so a later request
+
+
+--- Page 17 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+can load it back. When host memory runs out, the engine
+drops the least recently used pages that only host memory
+holds. The last prompt token is always recomputed, which
+caps every match at b⌊(Li −1)/b⌋.
+Remaining work in Φ.
+As mentioned in Section 4.1.1,
+Φ tracks the prompt tokens of each waiting request i that
+are not yet on the GPU. These are ri = max(1, Li −gi)
+before the step and r′
+i(x) = max(1, Li −g′
+i(x)) after it,
+where g′
+i(x) is the GPU prefix of i after the step. Host-
+cached tokens count as remaining, because they still need
+loading. A request that the step completes has r′
+i(x) = 0,
+and Φ(x) = 0 when W = ∅. The GPU prefix after the step
+is the longer of two prefixes,
+g′
+i(x) = max
+{︂
+gi + 1[i ∈P(x)] (hi + xi),
+min
+(︁
+b µi(Π(x)), b⌊(Li −1)/b⌋
+)︁}︂
+.
+(15)
+The first prefix comes from i itself. If the step selects i, the
+step loads the host prefix of i and computes xi more tokens,
+so the prefix grows to gi + hi + xi. Otherwise, the prefix
+stays at gi. The second prefix comes from the pages that
+the step publishes, which include pages that other selected
+requests compute for a prompt prefix they share with i. Here
+µi(Π(x)) counts the published pages that i can match, from
+the first page of its prompt up to the first page missing from
+Π(x). These pages cover b µi(Π(x)) tokens. Since i must
+compute its last prompt token itself, it can reuse at most
+b⌊(Li −1)/b⌋tokens, namely the full pages before the page
+that holds this token. The planner counts only the pages
+that a step publishes and does not predict its evictions. For
+the weights, a late request i /∈E enters Φ with the weight
+wi = 1/D of a new arrival, so the planner still serves it
+when capacity allows.
+C
+SOLUTION DETAILS
+This appendix gives the details of the two stages that approx-
+imately solve the Bellman equation (3), namely the greedy
+planner and the release-aware rollout, and the corresponding
+scheduling optimizations.
+C.1
+Greedy Planner
+As mentioned in Section 4.1.2, the planner solves the per-
+step problem (4) with the search of Algorithm 1.
+Decode-only certificate.
+The certificate checks only (1c),
+(1d) and (1f), whose left-hand sides never decrease when a
+request is added or its chunk grows. If no request satisfies
+them alone with its smallest chunk min(b, ui), then a decode
+step is the only feasible decision.
+Certificate reuse.
+CAESURA reuses a decode-only certifi-
+cate only when the state it depends on is unchanged and
+the resource bounds are the same or tighter. Otherwise it
+invalidates or revalidates the certificate.
+Greedy fills.
+A greedy fill scans the waiting requests in a
+fixed order. For each request, it tries a few chunks in turn
+and keeps the first that leaves the batch within (1c)–(1f). A
+request without such a chunk stays out of the batch, so the
+requests behind it can still enter. The fill stops when the
+token budget, the KV or the request slots run out, or after
+16 new feasibility checks. No single order suits every state,
+so the planner fills the waiting set in four orders. The first
+order ranks requests by wi/ri, which is proportional to the
+drop in Φ(x) per computed token. This order favors urgent
+requests with short remaining prompts. The second order
+sorts by ui and moves the requests whose whole remainder
+fits in the step to the front, which favors completions. The
+third order puts the oldest requests first, which under one
+SLO for all requests is earliest deadline first. The fourth
+order puts first the requests whose next page to compute is
+shared by the most waiting requests, so that one computed
+page shortens many prompts. Each order is filled in two
+chunk modes. The first mode tries the whole remainder ui,
+the largest page multiple that fits, half of it and one page,
+in this order. The second mode tries only ui and then one
+page, which favors completions and gives the other requests
+one page each.
+Local moves and budget.
+Around the best candidate, the
+planner then tries up to 14 local moves. Most moves bring
+in a request from a short list of 16 requests. The list mixes
+the shortest, the oldest, the most urgent and the most shared
+requests with a set that rotates every step. Such a move adds
+one page of a listed request, completes the request while
+cutting the largest selected chunk to one page, or drops
+the largest selected chunk and gives the request the largest
+chunk that fits. The other moves double the chunk of a
+selected request or complete that request. Every candidate
+is scored exactly by (4). The search stops after 24 scored
+candidates, 128 feasibility checks or 100 ms, and the planner
+returns the best feasible candidate.
+C.2
+Release-Aware Rollout
+Predicted state.
+The state ˆSk of (8) is a schematic snap-
+shot of the planner’s resources rather than the full stochastic
+state. It advances the waiting ages, credits the released re-
+quest slots and committed KV, and reduces the decode count
+and context. The current reserve, token budget, prefix cache,
+timing scales and completed-length history remain fixed,
+and no arrivals or future observations are synthesized.
+
+
+--- Page 18 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+C.3
+Reducing Scheduling Overhead
+To keep the GPU busy, CAESURA must finish planning a
+step before the GPU step in flight ends. Besides the search,
+planning takes a snapshot of the waiting queue with its prefix
+matches and exchanges state between the two tensor-parallel
+ranks. The engine also does its own bookkeeping and stages
+loads from host memory. CAESURA therefore uses four
+optimizations that shorten this work or hide it behind the
+step in flight. The decode-only certificate and the bounded
+search shorten the search. The numeric exchange shortens
+the exchange between ranks, and the one-step lag hides the
+remaining work.
+Decode-only certificate.
+As mentioned in Section 4.1.2,
+the decode-only certificate skips the search when no wait-
+ing request fits with its smallest chunk. During a burst,
+running decodes keep the KV cache full, so this case lasts
+for many consecutive steps. Proving the certificate anew
+at every step would take a snapshot of the whole waiting
+queue, whose cost grows with the queue length. CAESURA
+therefore reuses a certificate across steps. When a certifi-
+cate holds, CAESURA records the tokens, KV and request
+slot that the smallest chunk of each waiting request needs.
+At the next step, the reuse check runs before any snapshot.
+The certificate still holds if the waiting queue, its cached
+prefixes and the running decodes are unchanged. The reuse
+also requires that no recorded demand fits the current free
+resources. Both ranks confirm the reuse in one collective,
+and the step skips the snapshot and the search. A run of
+decode-only steps during a burst thus costs little planning
+time.
+Bounded search.
+As mentioned in Section 4.1.2, the plan-
+ner searches heuristically under a fixed solving budget when-
+ever some prefill fits. The budget counts the batches that the
+planner scores by (4) or checks for feasibility, and a time
+limit of 100 ms only guards against slow searches. When
+few requests fit, different greedy fills and local moves often
+arrive at the same batch, and scoring it again would waste
+the budget. The planner therefore caches the feasibility and
+the score of every batch it has evaluated. A repeated batch
+then costs one lookup and does not count toward the budget.
+Each search thus scores at most 24 distinct batches, whereas
+an exact search would score exponentially many.
+Numeric exchange.
+With tensor parallelism, each GPU
+runs its own scheduler process, or rank. Rank 0 plans the
+batch that both ranks run, so the plan must fit the state of
+both GPUs. Before planning, the ranks agree on the free
+resources and check that they see the same waiting and
+running requests. They also merge the prefix pages that
+each rank has locked against eviction, so that the KV con-
+straint (1f) holds on both GPUs. After planning, they con-
+firm that every scheduled request matches the same cached
+prefix on both GPUs. Exchanging the locked pages and the
+matched prefixes as pickled Python objects is simple but
+slow, and agreeing on the resources takes two or three more
+all-reduces. CAESURA therefore packs each exchange into
+one all-gather of a short integer vector. These vectors carry
+the free resources as integers and the requests, locked pages
+and matched prefixes as hashes. The plan then uses the
+minimum of each resource over the two ranks, and the ranks
+fall back to the full sets of locked pages only when their
+hashes differ. Each exchange thus costs one small collective
+in the common case.
+One-step lag.
+SGLang hides its own scheduling time with
+overlap scheduling, which prepares the next step on the CPU
+while the GPU runs the current one. The engine processes
+the results of the current step only after it launches the next
+step. The scheduler thus plans on a state that lags one step
+behind. A planner that waits for the latest results would
+instead leave the GPU idle for the whole planning time.
+CAESURA therefore keeps overlap scheduling and plans on
+the lagged state, so that its snapshot, exchange, search and
+rollout all overlap with the step in flight. Planning on a
+lagged state needs two corrections. First, the planner checks
+deadlines against the predicted start of the planned step
+rather than the current time. This start is the current time
+plus the remaining time of the step in flight and the expected
+planning time. CAESURA tracks this planning time as a
+moving average of recent solve times. Second, a paused
+prefill keeps its request slot until the engine has processed
+the results of all its chunks in flight. CAESURA then inserts
+its computed pages into the prefix cache and frees the slot.
+Appendix E.3 measures how much each of these four opti-
+mizations saves on production traffic.
+D
+EXPERIMENTAL CONFIGURATION
+Table 7 lists the values of the constants of Sections 3 and 4
+and Appendix B.
+Simulator.
+As mentioned in Section 5.1, the mixed-SLO
+study, the ablation and the load study run in a simulator,
+which must therefore reproduce the GPU runs request by
+request. The simulator models one serving instance and
+calls the planner code of CAESURA directly. It reproduces
+SGLang’s whole-prompt admission, LPM ordering and pri-
+ority queue with aging, host-cache eviction and reload, the
+one-step lag of overlap scheduling, and calibrated step and
+scheduler-CPU costs.
+We calibrated the simulator against GPU runs in three ways.
+First, it follows the admission rule of SGLang, which admits
+a request only if its whole uncached prompt fits in the free
+
+
+--- Page 19 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+Table 7. Configuration of the primary B300 experiments.
+Parameter
+Symbol
+Value
+KV page size
+b
+128 tokens
+Step token budget
+B
+8,192 tokens
+Step request limit
+N
+128
+Step-time cap
+Tmax
+0.75 s
+TTFT SLO
+D
+3 s
+Prediction weight
+λ
+1/4
+Urgency floor
+ϵ
+0.05 s
+Output-length clip
+¯c
+4,096 tokens
+Step-time intercept
+β0
+0.249 s
+Cost per prompt token
+β1
+2.6 µs
+Cost per 109 token pairs
+β2
+0.141 s
+Cost per host-loaded token
+βh
+1 µs
+Launch cost
+βl
+4 ms
+Initial decode-only step time
+τd
+25 ms
+Search orders × chunk modes
+–
+4 × 2
+Search short list, local moves
+–
+16, 14
+Search cap on scores, checks, time
+–
+24, 128, 100 ms
+Rollout waits
+H
+{1, 2, 4} steps
+Rollout margin
+δ
+1 request
+Rollout gate
+nmin
+32 decodes
+Predictor quantile, min. samples
+q, nc
+1/2, 3
+and evictable KV and otherwise stops admitting until a
+running request finishes. Second, it models HiCache, which
+demotes evicted GPU pages to host memory and loads them
+back when a request reuses them. Third, its costs come from
+GPU measurements, namely the prefill floor, the decode
+time at each CUDA-graph batch size, the load-back rate
+and the scheduler CPU of each admission pass and planning
+round.
+Before every primary B300 GPU experiment, we froze the
+prediction of the simulator. The GPU run then served as
+a held-out test of this prediction and afterwards joined the
+calibration set. We kept a change to the simulator only if
+no earlier GPU run got worse beyond a fixed tolerance. On
+held-out runs of production traffic, the per-request TTFT of
+the SGLang schedulers correlates with the GPU at 0.994–
+0.999, and calibration cut their mean absolute error from
+3.9–7.9 s to 0.7–2.6 s. For the L-Eval and Mooncake runs of
+CAESURA, the frozen predictions of SLO attainment were
+within 0.2–1.2 points of the GPU result.
+E
+ADDITIONAL RESULTS
+This appendix extends the evaluation of Section 5 with
+the paired runs of CAESURA and its planner, the gain of
+the rollout across loads and the details of the scheduling
+overhead.
+E.1
+Rollout versus Planner
+Table 8 shows that CAESURA improves on its planner at
+every percentile, and most in the tail. The CAESURA values
+repeat Table 2, whereas each planner value comes from the
+planner run paired with CAESURA and thus differs from
+Table 2. On L-Eval, the P90 and P95 TTFT of CAESURA
+stay below 1.6 s in both windows, against 6.3–15.7 s for
+the planner. On Mooncake, the P90 in the measurement
+window falls from 42.2 s to 5.1 s. As Section 4.1.3 explains,
+the planner near capacity favors thin prefill steps, each of
+which schedules only a few waiting requests. CAESURA
+instead waits a few decode-only steps and schedules several
+of these requests in one joint prefill, so they no longer queue
+behind one thin step after another. The gain in attainment
+is also larger in the long burst, nearly three times that of
+the measurement window on L-Eval and about twice on
+Mooncake. A burst keeps many decodes running and the
+KV cache full, which is when waiting for decode releases
+pays off.
+E.2
+Sensitivity to Load
+The gain of the rollout grows with load. Table 9 varies
+the load in simulation, with the L-Eval clock compressed
+30–44× and Mooncake at up to 1.3× its base load, whereas
+the GPU runs of Section 5 use 36× and the base load. At
+30×, the rollout adds only 4–5 points. From 36× on, it
+adds 13–16 points in the measurement window and 31–40
+points in the long burst. On Mooncake, the gain roughly
+doubles from the base load to 1.3× in both windows. As in
+the paired runs, the gain is larger in the long burst than in
+the measurement window at every load. A higher load, like
+a burst, keeps more decodes running, which is when waiting
+for their releases pays off.
+E.3
+Scheduling Overhead Details
+We estimate the overhead by replaying the planning times
+of the planner’s GPU run on production traffic. The replay
+holds every scheduling decision fixed and removes one opti-
+mization at a time. It thus gives a first-order estimate, which
+ignores how a slower planner would change later decisions.
+Table 10 lists the extra CPU time and the extra exposed
+GPU idle per step without each optimization, and Table 5
+lists the resulting idle share of the whole run.
+The savings of the certificate grow with the queue length.
+Without the certificate, every decode-only step would search
+the waiting queue and expose an extra 5.4 ms with fewer
+than eight waiting requests and 22.8 ms with 32 or more.
+A burst lengthens the queue and, by filling the KV cache,
+makes decode-only steps common. The certificate therefore
+saves the most when it applies most often.
+With the certificate and the solving budget, the search takes
+
+
+--- Page 20 ---
+CAESURA: SLO-Aware Prefill Scheduling for Bursty Traffic
+Table 8. CAESURA planner →CAESURA, same running worker processes, on the GPUs.
+Workload
+Window
+Attainment (%)
+P50 (s)
+P90 (s)
+P95 (s)
+P99 (s)
+L-Eval
+Measurement
+82.4 →97.1
+1.42 →0.94
+6.31 →1.37
+15.7 →1.57
+33.9 →22.5
+Long burst
+58.8 →100.0
+2.54 →0.83
+8.32 →1.18
+9.81 →1.34
+18.8 →2.34
+Mooncake
+Measurement
+79.9 →88.5
+0.90 →0.68
+42.2 →5.14
+251.1 →99.0
+511.8 →386.4
+Long burst
+63.3 →79.5
+1.24 →0.95
+243.5 →99.0
+423.1 →245.0
+553.1 →430.1
+Table 9. Gain of CAESURA over its planner across loads, in points
+of SLO attainment, in simulation with 15 seeds for L-Eval and the
+Mooncake base load and 5 seeds otherwise. Higher-load settings
+often show larger gains.
+Workload
+Load
+Measurement
+Long burst
+L-Eval
+30×
++4.3
++5.4
+36×
++13.1
++31.8
+40×
++14.0
++30.9
+44×
++16.4
++40.1
+Mooncake
+base
++6.3
++11.8
+1.15×
++7.4
++14.2
+1.3×
++14.0
++22.4
+Table 10. Extra scheduler CPU time / exposed GPU idle per step,
+in ms, by the number W of waiting requests. Each row gives the
+increase when one optimization is removed. Decode-only rows
+cover only the steps that reuse the certificate. The numbers replay
+the planner’s GPU run on production traffic. The exact search is a
+lower bound with a 2-s cap.
+Removed
+Steps
+W 1–7
+8–31
+≥32
+Certificate
+decode-only 9.7 / 5.4 12.2 / 8.1 26.3 / 22.8
+Bounded search
+mixed
+34 / 30
+431 / 430 513 / 510
+Numeric exchange mixed
+10.5 / 7.2 10.0 / 9.0
+9.9 / 7.5
+Numeric exchange decode-only 4.1 / 0.5
+3.6 / 0.4
+4.0 / 1.3
+One-step lag
+mixed
+0 / 32.3
+0 / 26.0
+0 / 40.8
+One-step lag
+decode-only
+0 / 10.6
+0 / 11.8
+0 / 11.9
+only 2–9% of the planning CPU, whereas an exact search
+would cost far more without raising attainment. The cost
+of an exact search grows even faster with the queue length.
+It would expose an extra 30 ms per mixed step with fewer
+than eight waiting requests and 430–510 ms with more, and
+the idle share would reach at least 21.5%. These values
+are lower bounds, because the exact search stops at 2 s. In
+simulation on production traffic, a complete search took
+4.7–30 ms at the median and hit this cap at the 90th per-
+centile once eight requests waited, against 0.55–3.8 ms for
+the bounded search.
+The numeric exchange saves about the same CPU time
+at every queue length, namely 10 ms per mixed step and
+4 ms per decode-only step. On mixed steps, 7–9 ms of this
+saving shows up as less GPU idle, whereas decode-only
+steps already hide nearly all of their planning. The measured
+run predates the numeric exchange and idled the GPU for
+8.1% of its time. With the exchange, this share falls to an
+estimated 5.0%, close to the 4.7% that sampled forward
+times give for LPM. The same sampling gives 7.5% for the
+planner’s own run, against the 8.1% measured. This 5.0%
+comes from the fixed-decision replay rather than from a
+measured end-to-end run.
+The one-step lag costs no CPU time, yet it hides 26–41 ms
+of planning per mixed step. Without the lag, the idle share
+would rise to 30.3%, about as high as without the certificate.
+The two optimizations thus complement each other. The
+certificate shortens the planning of decode-only steps, and
+the lag hides the planning of mixed steps.
