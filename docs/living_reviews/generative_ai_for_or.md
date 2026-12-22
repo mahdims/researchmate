@@ -1,10 +1,29 @@
 # Living Review: Generative AI for OR
 
-**Last Updated:** 2026-12-17
+**Last Updated:** 2026-12-22
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-22 (2 papers)
+
+### [Cut Generation with Large Language Models and Formal Verification](https://arxiv.org/abs/2612.29783)
+
+**2026-12-17** | Monash University, La Trobe University, RMIT University, Gurobi Optimization | M=7 P=8 I=7 **MUST-READ** *discuss*
+
+*Method:* LLM proposes cut families and separators with Lean 4 proofs; Lean verifies validity and violation, compiles separators to C for Gurobi callbacks | *LLM role:* heuristic_generator
+
+> Sun et al. propose NSCG, where an LLM generates cut families and separation algorithms for MIP problems and Lean 4 formally verifies their validity before Gurobi uses them. Results are substantive: on 22 CVRP training instances the refined exit-charged satellite cuts score 1.539 versus 1.434–1.478 for CVRPSEP separators and 0.840 for default Gurobi, with similar advantages on 35 larger test instances; on MEDP a generated level-parity separator solves all 10 instances versus 7 for the default solver. The key transferable idea is to use a proof assistant as an acceptance gate for LLM-generated cuts, certifying both that cuts are valid for all integer-feasible solutions and that separators return violated cuts for a given LP solution, thereby reducing reliance on finite test sets. The main limitation is that formal validity does not certify cut strength, and compiled Lean separators can be slow, so empirical evaluation and solver feedback remain necessary. For LLM-guided cut generation and vehicle routing research, this is directly relevant and offers a practical route to safely deploying generated cuts in MIP solvers.
+
+### [AgenticGlobalizer: LLM-Assisted Recovery of Global Constraints from MIP Models](https://arxiv.org/abs/2612.25630)
+
+**2026-12-15** | Monash University, Gurobi Optimization, OPTIMA | M=6 P=8 I=7 **MUST-READ** *discuss*
+
+*Method:* Agentic LLM loop that inspects MPS models and solver logs, proposes transformation rules, formalizes each rule's soundness in Lean, implements rules in a deterministic C++23 reformulator emitting MiniZinc, then solves with CP-SAT/Gurobi and checks solutions in exact rational arithmetic | *LLM role:* heuristic_generator
+
+> Dekker et al. present an agentic LLM loop that recovers global constraints, symmetries, and presolve reductions from MPS-format MIP models, formalizing each transformation rule in Lean and emitting deterministic C++ MiniZinc reformulations. On 212 open MIPLIB 2017 problems, the method closes 24 and improves best-known lower bounds on 81, with exact rational checking of reconstructed solutions. The key insight is that LLM-discovered transformation rules can be distilled into sound, reusable deterministic components, removing LLM inference from deployment and enabling formal verification of each generated structure. This matters for LLM-driven optimization and integer programming strengthening: it demonstrates that structural recovery into high-level CP constraints can produce stronger linearizations and solver behavior, and the exact checking surfaces tolerance pitfalls in floating-point benchmarks.
+
 
 #### 2026-12-17 (1 papers)
 

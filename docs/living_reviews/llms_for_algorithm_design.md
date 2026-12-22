@@ -1,10 +1,29 @@
 # Living Review: LLMs for Algorithm Design
 
-**Last Updated:** 2026-12-17
+**Last Updated:** 2026-12-22
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-22 (2 papers)
+
+### [Program Search Optimizes the Evaluator: Benchmark Scores Must Be Proper Before They Serve as Rewards](https://arxiv.org/abs/2612.35195)
+
+**2026-12-21** | National University of Singapore | M=7 P=7 I=8 **MUST-READ** *changes-thinking* *discuss*
+
+*Method:* Theoretical derivation of the expectation-optimal output of the Open Problems denoising metric (Proposition 1: shrinkage toward zero) plus two proper criteria (U1 count-scale Poisson deviance, U2 rescaled log-MSE); zero-parameter 'depth map' probe; differential-evolution parametric search and minimal AlphaEvolve-style LLM loop with reward swapped between Lprim, U1, U2 | *LLM role:* code_writer
+
+> Huang shows that the Open Problems single-cell denoising metric used as a reward in LLM-guided program search is improper: its expectation is minimized by a shrunk version of the truth, and the reported gains of five program-search systems mostly reproduce this shrinkage and reverse under proper criteria. The results are supported by analytical proofs and preregistered experiments with downsampled ground truth and reward-ablation searches. Key insight: any benchmark score used as an optimization target should first be checked for properness, and four concrete checks (noise-model optimum, zero-parameter probe, independent held-out evidence, negative control) can detect reward hacking before search. This matters for LLM evolutionary search because fixed public evaluators can systematically reward artifacts rather than true scientific or algorithmic targets.
+
+### [EvoPart: An Open, Lightweight, and Strong Hypergraph Partitioner Evolved with LLM Coder](https://arxiv.org/abs/2612.32951)
+
+**2026-12-20** | HKUST, Shanghai Jiao Tong University | M=8 P=5 I=8 *discuss*
+
+*Method:* LLM code evolution (OpenEvolve/AlphaEvolve paradigm) evolving a whole single-file C++ multilevel recursive-bisection hypergraph partitioner, with behavioral MAP-Elites archive (speed and k-profile descriptors), partition fingerprint deduplication, and per-cell cut/time measurement feedback in the prompt | *LLM role:* code_writer
+
+> Zhu et al. use an OpenEvolve-based LLM coding agent to evolve a complete single-file C++ hypergraph partitioner from a round-robin stub, achieving cut quality 5.5% below KaHyPar and 5.1% below hMETIS on ISPD98 and Titan23 at 0.70x KaHyPar's wall time. Results are backed by 3 seeds per cell on standard benchmarks, controlled re-runs, and held-out instance evaluation. The key transferable insight for LLM evolutionary search is to replace textual MAP-Elites descriptors with measured behavioral descriptors such as speed and k-profile, and to deduplicate candidates by their actual output fingerprints; these changes improved over OpenEvolve's defaults in the paper's ablations. The work also demonstrates that a whole solver can be evolved rather than a single heuristic, though the problem domain is outside the immediate application focus.
+
 
 #### 2026-12-17 (2 papers)
 
