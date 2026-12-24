@@ -1,0 +1,2531 @@
+--- Page 1 ---
+Feedback Is Not a Free Lunch:
+The Exploration Cost of Auxiliary Information
+in Agentic Algorithm Discovery
+Shuhan Zhang1,2,*
+Yiyang Lu3
+Lu Wang2
+Shuang Li3
+Chaoyun Zhang2
+Qingwei Lin2
+Hongyuan Zha3
+1Georgia Institute of Technology
+2Microsoft Research
+3The Chinese University of Hong Kong, Shenzhen
+Abstract
+LLM agents discover algorithms by writing programs, testing them, and revising them based on the results.
+A test gives a score and can also report truthful details about a program’s behavior. We call these extra details
+auxiliary feedback. They may suggest useful changes, but we find that even truthful feedback is not a free
+lunch. In a matched study of 15 algorithmic and engineering tasks, adding auxiliary feedback improves the
+best-found score on some tasks but lowers it on others. To understand these results, we examine the programs
+agents try in a data-center control task. For each of five models, the best run with sustained auxiliary feedback
+earns a lower score and tries fewer new ways of using information to choose control actions than the best run
+without the extra feedback. This pattern suggests an exploration cost of feedback: diagnostics may help an
+agent refine a promising idea while repeated reliance on them limits exploration of alternatives. A controlled
+auxiliary-guided Bayesian optimization setting illustrates how such a trade-off can arise. In this setting, the
+same truthful signal improves search under moderate guidance but can lead search to miss a better region under
+strong guidance; removing that guidance allows exploration to resume. Fixed-history agentic continuations
+further suggest that removing auxiliary diagnostics can improve subsequent discovery relative to retaining
+them. Together, these results suggest that feedback should help agents improve promising ideas while leaving
+room to explore alternatives.
+1 Introduction
+LLM agents increasingly search for better algorithms by writing programs, evaluating them, and using the
+results to decide what to try next (Tsoukalas et al., 2026; Novikov et al., 2025; Chen et al., 2026a; Yuksekgonul
+et al., 2026). Evaluations report both how well a candidate performs and, often, how it behaves. A data-center
+evaluator, for example, can describe how a controller schedules workloads, adjusts cooling, and uses a battery
+under different grid conditions. Such diagnostics suggest directions for the next revision.
+We study truthful details added to the usual evaluation response, which we call auxiliary feedback. Similar
+diagnostics appear in kernel optimization, where hardware measurements help identify bottlenecks, in robotic
+reward design, where reports describe individual reward components, and in equation discovery, where error
+measurements describe the contributions of different terms (Zhang et al., 2025; Ma et al., 2024; Saveliev et al.,
+2026). A score tells the agent how well a program performed; diagnostics help it decide what to change. Yet
+improving individual revisions need not improve the best solution found over a complete run. With a finite
+search budget, pursuing one promising direction leaves fewer opportunities to explore others.
+Prior work has examined several ways agents use feedback. Reflexion uses verbal feedback from earlier attempts
+to guide later decisions (Shinn et al., 2023). CausalGame studies how agents reason from the outcomes of
+experiments (Chen et al., 2026b). CUDAnalyst varies the feedback shown at fixed points in program evolution
+to examine its effect on planning decisions (Chong et al., 2026). A theoretical account of how auxiliary feedback
+redirects exploration over a complete agentic discovery run, and when this helps or hurts the final outcome,
+remains missing. Addressing this gap requires connecting feedback-driven decisions to the search histories they
+create.
+We first study the effect of auxiliary feedback on 15 algorithmic and engineering tasks. For each task, we compare
+the usual evaluation response with the same response plus auxiliary diagnostics. The objective, evaluator, agent
+*Work done during an internship at Microsoft.
+1
+arXiv:2612.36306v1  [cs.AI]  22 Dec 2026
+
+
+--- Page 2 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+setup, initial program, and per-run budget remain fixed between conditions. We repeat each condition and
+compare the best valid score found across its available runs.
+Feedback is not a free lunch. More information is not always better: truthful auxiliary feedback can make
+agents discover worse algorithms than they would with the score alone.
+The heterogeneous outcomes in our study (five higher, eight lower, and two unchanged) raise a deeper question:
+how does auxiliary feedback change the allocation of search effort?
+We examine this question in data-center control, where the agent writes rules for scheduling workloads, cooling
+servers, and charging or discharging a battery. Auxiliary feedback reports these actions under low and high
+grid carbon intensity. Code revisions distinguish refinement of existing rules, such as tuning a carbon-intensity
+threshold for battery discharge, from exploration of new dependencies on temperature or the time remaining
+in an episode. Across regular runs, agents receiving auxiliary feedback devote more search to refining carbon-
+intensity rules and less to exploring new links between information and actions. For each of five models, the
+highest-scoring regular run with auxiliary feedback explores fewer such links and reaches a lower score than the
+highest-scoring baseline run. These observations suggest an exploration cost of feedback. Diagnostics can make
+a promising direction easier to improve, while repeated attention to that direction leaves fewer opportunities to
+develop alternatives.
+To investigate this mechanism, we bridge agentic algorithm discovery and classical black-box optimization
+through auxiliary-guided Bayesian optimization (BO). Both select candidates from an evolving evaluation
+history: guidance shapes the next choice and, through that choice, the evidence available for future search. This
+shared structure provides a tractable model of how feedback reallocates exploration. Our BO setting contains a
+broad, accessible region and a narrower region with a better solution. Holding the objective and truthful auxiliary
+measurement fixed, we vary the strength of guidance. Moderate guidance improves search, whereas strong
+guidance concentrates evaluations in the inferior region and leaves the better one undiscovered. Interrupting
+strong guidance restores exploration while retaining the accumulated objective history.
+We then test renewed exploration in agentic search by removing auxiliary diagnostics while retaining the
+candidate programs and evaluation history. Removing diagnostics yields a higher best-found score than retaining
+them on seven of eight tasks. Code trajectories show how search expands through additional neighborhoods,
+alternative search paths, and new control dependencies, alongside reuse and refinement of earlier mechanisms.
+In data-center control, the highest score reaches 33.8619, exceeding the Frontier-Eng reference of 30.1873 by
+3.6746 points (Section 6).
+Our study makes three contributions.
+1. We show that truthful auxiliary feedback can impair as well as improve best-found solutions through
+matched comparisons of complete discovery runs across 15 tasks.
+2. We identify an exploration cost in data-center traces and bridge agentic algorithm discovery with auxiliary-
+guided BO, providing a controlled model that isolates how reliance on feedback shapes search.
+3. We examine renewed exploration as a simple, initial probe of the proposed mechanism. Across eight
+tasks, we compare removing and retaining diagnostics from an existing search history; code trajectories
+illustrate how broader search combines with reuse and refinement of earlier mechanisms.
+The value of feedback thus depends on the search it encourages: effective discovery requires both exploiting
+useful diagnostics and exploring beyond the directions they suggest.
+2 Related Work
+Agentic discovery.
+Systems such as FunSearch, Evolution of Heuristics, and AlphaEvolve combine candidate
+generation, executable evaluation, and reuse of promising solutions (Romera-Paredes et al., 2024; Liu et al.,
+2024; Novikov et al., 2025). AVO extends this loop with autonomous coding agents (Chen et al., 2026a), while
+TTT-Discover updates model parameters during search (Yuksekgonul et al., 2026). These systems use evaluation
+to shape subsequent attempts. We study how adding truthful diagnostics to evaluation feedback affects discovery
+under a fixed objective.
+2
+
+
+--- Page 3 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Feedback and its effects.
+Feedback can include evaluator measurements, model-generated critiques, and
+reflections on previous trials. CudaForge, Eureka, and influence-guided symbolic regression expose detailed
+diagnostics for kernel, reward, and equation search, respectively (Zhang et al., 2025; Ma et al., 2024; Saveliev
+et al., 2026). Self-Refine and Reflexion use linguistic feedback to guide revisions (Madaan et al., 2023; Shinn
+et al., 2023), while Self-Distillation Policy Optimization uses rich feedback for learning (Hübotter et al., 2026).
+Recent studies examine feedback use directly: CausalGame studies reasoning from experimental observations
+(Chen et al., 2026b), and CUDAnalyst intervenes on feedback sources at fixed evolutionary states (Chong et al.,
+2026). We examine complete discovery trajectories, focusing on the trade-off between exploiting auxiliary
+diagnostics and preserving exploration.
+Auxiliary information and guidance in optimization.
+BO incorporates additional information through richer
+objective models (Astudillo & Frazier, 2019; Zhang et al., 2019) or acquisition rules that account for feasibility
+and prior beliefs (Gardner et al., 2014; Hvarfner et al., 2022). Prior-guided BO methods reduce the relative
+influence of prior guidance as evidence accumulates (Souza et al., 2021; Hvarfner et al., 2022); policy reuse
+similarly reduces reliance on a transferred policy within an episode (Fernández & Veloso, 2006). These methods
+motivate controlling how strongly guidance shapes search. We use auxiliary-guided BO to investigate this
+trade-off and adapt guidance attenuation to test its implications for agentic discovery.
+3 Background and Problem Setup
+Objective and budget.
+A discovery agent sequentially proposes candidates x ∈X and submits them to an
+evaluator. We call each evaluation attempt a submission. Valid submissions receive an official score y = f(x),
+with larger values indicating better solutions. Let x0 denote the evaluated seed program and x1, . . . , xT the
+valid post-seed candidates evaluated within the search budget. Run-level performance is
+VT = max
+0≤t≤T f(xt).
+(1)
+Discovery seeks to advance the known performance frontier, making the best verified solution found within
+budget its central objective (Yuksekgonul et al., 2026; Romera-Paredes et al., 2024; Chi et al., 2026). Comparing
+condition maxima requires accounting for both per-run resources and the number of runs. Section 4 specifies the
+aggregation, and Appendix A documents run counts and budgets.
+Score improvement and discovery difficulty.
+The difficulty of advancing the performance frontier depends
+on the task and the quality of the current solution. As search progresses, improvements often become rarer
+and smaller; obtaining even a modest gain over a strong solution can require substantial optimization or a
+breakthrough (Yuksekgonul et al., 2026; Chi et al., 2026). Absolute and percentage score differences therefore
+provide no universal measure of discovery difficulty across tasks or stages of search (Yan et al., 2026). Under a
+fixed search budget, a numerically small shortfall can represent a substantial barrier to further progress.
+Feedback-conditioned search.
+Let zt ∈Z denote truthful auxiliary diagnostics returned by the evaluator
+for candidate xt, with the official objective and validity criteria held fixed. The evaluation histories with and
+without these diagnostics are
+Hy
+t = {(xi, yi)}t
+i=1,
+Hy,z
+t
+= {(xi, yi, zi)}t
+i=1.
+(2)
+Task instructions, workspace state, and operational feedback such as validity reports are implicit in both settings.
+The search policy generates the next candidate as xt+1 ∼π(· | Ht), encompassing reasoning, editing, and tool
+use. Full runs develop different histories; shared-history comparisons isolate the immediate effect of revealing
+diagnostics.
+Auxiliary feedback can help exploit useful information about past candidates while concentrating future
+evaluations on particular modifications, leaving fewer opportunities to explore alternatives. We study how this
+trade-off affects VT ; Section 5 develops its connection to auxiliary-guided BO.
+3
+
+
+--- Page 4 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+4 Truthful Auxiliary Feedback Has Heterogeneous Effects
+Under matched objectives and per-run budgets, truthful auxiliary feedback improves best-found solutions on
+some tasks and lowers them on others.
+4.1 Cross-task feedback comparison
+Comparison protocol.
+The study covers ten tasks from the algorithmic section of Frontier-CS (Mang et al.,
+2025) and five tasks from Frontier-Eng (Chi et al., 2026). Within each task, we compare a baseline condition
+with a baseline + auxiliary condition. The baseline provides score-only feedback on Frontier-CS and retains
+the benchmark-provided base feedback on Frontier-Eng. The auxiliary condition adds diagnostics zt to the
+respective baseline. The model, OpenCode harness, initial workspace, prompt scaffold, evaluator, official
+objective, and per-run budget are held fixed across the two conditions. We use GPT-5.5 for Frontier-CS and
+DeepSeek V4 Pro for Frontier-Eng.
+Repeated runs and score aggregation.
+Agentic search is stochastic: even under the same configuration,
+separate runs can follow different search trajectories and reach different final scores. We therefore repeat the
+search in each feedback condition, using three runs per Frontier-CS task, eight for data-center control, and
+five for each remaining Frontier-Eng task. We follow Frontier-CS’s official agent-evaluation time budget of
+five hours per run. For Frontier-Eng, we adopt the benchmark’s 100-iteration search budget (Chi et al., 2026),
+implemented in our experiments as a cap of 100 submissions. More details are in Appendix A.
+For each task and condition c ∈{0, z} (baseline or baseline + auxiliary), Table 1(a) reports
+Mc =
+max
+1≤r≤Rc V (c,r)
+Tc,r
+=
+max
+1≤r≤Rc
+max
+0≤t≤Tc,r f
+
+x(c,r)
+t
+
+,
+where Rc is the number of runs, Tc,r is the number of valid post-seed candidates evaluated within the budget of
+run r, and x(c,r)
+0
+is its evaluated seed program. Following Section 3, we report the strongest solution discovered
+across repeated searches. These best-found scores summarize what each search condition discovers within the
+available budget. We compare them within each task, since the tasks use different scoring functions and their
+score differences do not provide a common measure of discovery difficulty. Run-level outcomes in Appendix B
+document the accompanying variability. Both gains and losses also persist under equal submission budgets on
+Frontier-CS (Appendix B.2).
+To test whether the observed feedback effects generalize across models, we extend the comparison to additional
+frontier models on representative tasks, Polyomino Packing and Data-Center Control. Table 1(b) reports their
+best-found scores alongside the auxiliary feedback supplied for each task. Across the four models shown,
+auxiliary feedback improves the best-found score on packing and lowers it on data-center control under the
+regular comparison protocol. This consistency across models motivates a system-level question: how does
+auxiliary feedback change the allocation of search effort over repeated revisions? We investigate this question
+in data-center control (Section 4.2), where the recurring score decline and inspectable controller code allow
+us to trace how agents divide their search budget between refining existing rules and exploring new control
+dependencies.
+4.2 Data-center control: tracing the exploration–exploitation trade-off
+In data-center control, the agent searches for a program that coordinates workload execution and deferral,
+cooling, and battery charging and discharging. The objective rewards reductions in carbon emissions and water
+use while penalizing dropped or overdue work. The program implements decision rules that map available
+information, such as grid carbon intensity (CI), temperature, and battery charge, to control actions. For example,
+a rule may discharge the battery when CI exceeds a threshold. Both feedback conditions provide the same
+controller inputs; auxiliary feedback additionally summarizes action frequencies under low and high CI. We
+examine how agents allocate search effort between refining these rules and exploring new dependencies between
+actions and information, then relate these patterns to their best-found solutions.
+We analyze the first 100 completed post-seed submissions of regular baseline and auxiliary runs across five
+models. Appendix C specifies the cohort and trace analysis.
+4
+
+
+--- Page 5 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 1: Best-found scores with and without auxiliary feedback. Each score is the maximum over runs; higher is
+better and bold marks the higher score.
+(a) Task-suite results
+Frontier-CS
+Task
+Baseline
++ Aux.
+Polyomino Packing
+77,339.531
+81,392.321
+OgreSort
+100,000.000
+100,000.000
+Rectangle-Free Points
+58,066.965
+58,399.281
+Graph 3-Coloring
+80,750.652
+81,038.169
+Max-3-SAT
+98,946.608
+98,946.432
+Max-Cut
+87,505.564
+87,313.271
+Beacon String
+39,912.499
+38,943.926
+Cascading Flip Schedule
+77,427.673
+77,363.995
+Mobile Relay Layout
+55,122.375
+55,122.375
+Defensive Lineup
+60,102.372
+60,039.658
+Frontier-Eng
+Task
+Baseline
++ Aux.
+Data-center control
+31.4948
+30.1842
+Temporal smooth control
+0.8421
+0.8422
+JobShop SWV
+91.1019
+91.0630
+Topology optimization
+−182.5485
+−183.7623
+UAV inspection
+48.0412
+75.3020
+5 higher / 8 lower / 2 equal
+(b) Representative tasks across models
+Polyomino Packing
+Geometry; rotation/reflection frequencies; contact density
+and connectivity.
+Model
+Baseline
++ Aux.
+GPT-5.5
+77,339.531
+81,392.321
+Gemini 3.8 Flash
+80,778.9
+87,958.7
+Grok 4.6
+83,572.4
+90,218.6
+GPT-5.6 Sol
+82,783.3
+91,695.7
+Data-center control
+Workload, cooling, and battery action frequencies under
+different carbon-intensity conditions.
+Model
+Baseline
++ Aux.
+GPT-5.5
+31.3242
+31.0021
+Gemini 3.8 Flash
+30.1042
+23.8371
+Grok 4.6
+33.2293
+32.0660
+GPT-5.6 Sol
+32.7106
+32.0897
+Measuring exploitation and exploration.
+We distinguish feedback-aligned exploitation—tuning numerical
+parameters in existing CI-dependent rules—from structural exploration—trying previously unexplored depen-
+dencies between control actions and information. For example, refining an existing battery threshold exploits a
+control rule, whereas introducing remaining time into battery decisions explores a new dependency. Table 2(a)
+defines the measures: R records exploitation’s budget share, C its focus within numerical refinement, and E and
+Q the frequency and breadth of structural exploration. The same definitions apply to baseline runs, providing a
+reference for how auxiliary feedback changes search allocation.
+More exploitation accompanies narrower exploration.
+Figure 1(a) compares search allocation between the
+baseline and auxiliary-feedback conditions using all regular runs. The longest CI refinement streak measures the
+longest uninterrupted sequence of CI-linked refinements. The auxiliary condition has higher median refinement
+allocation (R) and concentration (C), together with longer CI refinement streaks. Median exploration frequency
+(E) and breadth (Q) are both lower. Figure 1(b) examines variation within the auxiliary condition: greater
+refinement allocation accompanies narrower coverage (ρ = −0.82). The association remains negative after
+accounting for model-level differences (ρ = −0.50), consistent with a trade-off between refining familiar
+rules and exploring new control dependencies. Model-level summaries and uncertainty estimates appear in
+Appendix C.
+Search behavior behind the best-found results.
+To connect these behaviors to the reported performance,
+Table 2(b) compares the highest-scoring regular run in each model and setting. Across all five models, the best
+auxiliary trajectory explores fewer new dependencies (Q) and reaches a lower maximum score than its baseline
+counterpart; four also devote more submissions to CI-linked refinement (R). Thus, narrower exploration recurs
+in the trajectories that produce each setting’s strongest result, complementing the allocation pattern across all
+runs.
+5
+
+
+--- Page 6 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 2: Search measures and the trajectories behind the best-found results. (a) Operational definitions. (b) The
+highest-scoring regular run in each model and setting; all measures describe that same trajectory. Bold marks
+the higher score within each model.
+(a) Measuring exploitation and exploration
+Search dimension
+Measure
+Operational meaning
+Exploitation
+R
+CI-linked numerical refinements / all submissions
+C
+CI-linked refinements / all numerical refinements
+Exploration
+E
+Submissions introducing new action–information pair / all submissions
+Q
+Distinct new action–information pairs explored beyond the seed
+(b) Highest-scoring trajectory in each setting
+Model
+Feedback
+R
+C
+E
+Q
+Best score
+DeepSeek V4 Pro
+Baseline
+16.0%
+94.1%
+10.0%
+110
+31.4948
++ Auxiliary
+43.0%
+82.7%
+6.0%
+42
+30.1842
+Gemini 3.8 Flash
+Baseline
+21.0%
+72.4%
+14.0%
+69
+30.1042
++ Auxiliary
+41.0%
+100.0%
+10.0%
+67
+23.8371
+GPT-5.6 Sol
+Baseline
+30.0%
+44.8%
+10.0%
+44
+32.7106
++ Auxiliary
+47.0%
+72.3%
+10.0%
+36
+32.0897
+Grok 4.6
+Baseline
+11.0%
+84.6%
+14.0%
+105
+33.2293
++ Auxiliary
+12.0%
+100.0%
+8.0%
+93
+32.0660
+GPT-5.5
+Baseline
+62.0%
+86.1%
+5.0%
+60
+31.3242
++ Auxiliary
+53.0%
+77.9%
+8.0%
+42
+31.0021
+Strongest-run trajectories show an early advantage and a lower endpoint.
+Figure 1(c) follows the five
+strongest regular runs per condition, selected across models by their best score within 100 completed post-seed
+submissions. Their mean best-so-far score favors auxiliary feedback at submissions 4–43; baseline overtakes at
+submission 44 and remains ahead through submission 100 (32.45 versus 31.70). During submissions 26–50, the
+same baseline runs introduce 13.8 new control pairs per run, compared with 3.2 under auxiliary feedback, while
+auxiliary runs devote 61.6% of submissions to CI-linked refinement versus 15.2% for baseline. The temporal
+score contrast thus accompanies a marked difference in how these strong runs allocate their search budget.
+Repeated exploitation of feedback also appears in other tasks with lower auxiliary best-found scores (Ap-
+pendix D). Agents repeatedly refine material layouts, permutation rules, and scheduling priorities suggested
+by the diagnostics, even after further revisions yield little progress. In Cascading Flip Schedule and JobShop,
+this persistence consumes many submissions without a meaningful improvement in the best-found solution.
+These traces expose a recurring failure mode: feedback keeps familiar revisions actionable after their marginal
+value has diminished. Continuing to exploit that guidance spends search opportunities on a narrowing direction,
+leaving less budget to develop alternatives.
+5 When Useful Feedback Constrains Discovery
+Section 4.2 links sustained auxiliary feedback to a recurring search pattern: agents keep refining the rules the
+diagnostics highlight, explore fewer new dependencies, and end with lower best-found scores. This raises a
+basic question. Are the diagnostics themselves unhelpful, or does the problem lie in how much they steer the
+search? We first vary feedback frequency in the agent (Section 5.1), then isolate the mechanism in a controlled
+model (Sections 5.2–5.4).
+5.1 Less Frequent Feedback, Better Discovery
+In data-center control, we hold the diagnostics fixed and vary only how often they enter the agent’s history:
+never, after every k-th submission, or after every submission (Figure 2; Table 15). With five runs per condition,
+diagnostics after every submission give a mean best-found score of 31.72, below the score-only mean of 32.01.
+This reproduces the decline in Section 4.2. Receiving the same diagnostics every three to five submissions
+6
+
+
+--- Page 7 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+0
+20
+40
+60
+80
+100
+Completed submissions per run
+10
+20
+30
+Best-so-far score
+Early auxiliary
+advantage
+Baseline overtakes
+at submission 44
+32.45
+31.70
+Search behavior, submissions 26-50
+Baseline
++ Aux.
+New control pairs / run
+13.8
+3.2
+CI-refinement share
+15.2%
+61.6%
+(c) Search progress
+Baseline
++ Auxiliary
+0.8× 1.0× 1.2× 1.4× 1.6× 1.8×
+Relative to baseline
+Exploitation allocation (R)
+24.0% → 36.0%
+CI concentration (C)
+82.6% → 92.0%
+Longest CI-refinement streak
+6 → 10
+Exploration frequency (E)
+11.0% → 8.5%
+Exploration breadth (Q)
+61 → 49.5
+10%
+30%
+50%
+70%
+CI refinement / all submissions (R)
+40
+60
+80
+100
+New action–information pairs (Q)
+ρ = −0.82
+(a) Feedback and search allocation
+(b) Exploitation and exploration
+Run medians: baseline → auxiliary
+Auxiliary runs
+Models in panel (b)
+DeepSeek V4 Pro
+Gemini 3.8 Flash
+GPT-5.6 Sol
+Grok 4.6
+GPT-5.5
+Figure 1: Feedback concentrates refinement and narrows exploration. (a) Auxiliary/baseline median ratios.
+(b) Refinement (R) versus exploration (Q); each point is an auxiliary run. (c) Top five regular runs per condition,
+ranked across models by best score within 100 post-seed submissions. Thin/thick curves show runs/means. Inset:
+new control pairs (∆Q) and CI-refinement share at submissions 26–50.
+instead raises the mean to 32.57–32.61, above both endpoints.
+The same diagnostics thus improve observed performance when they arrive intermittently, yet reduce it when
+they arrive after every submission. What matters is not only what feedback says but how strongly it shapes
+the search. Frequency is a coarse proxy for that influence, and the agent’s search landscape is unknown. To
+trace how guidance changes which alternatives are discovered, we turn to a controlled model in which guidance
+strength is set directly, the better region is known, and guidance can be removed mid-search.
+5.2 Feedback as a Reweighting of Candidate Preferences
+Agentic discovery and Bayesian optimization (BO) both choose the next candidate from a growing evaluation
+history Ht (Section 3). Let π0(· | Ht) and πz(· | Ht) denote the agent’s candidate distributions without and with
+auxiliary diagnostics at the same evaluated candidates and outcomes. For distributions with the same positive
+support, this shift can be written as a reweighting (Appendix E.1),
+πz(x | Ht) ∝π0(x | Ht) exp
+ λ gt(x)
+
+,
+(3)
+where gt is the direction the feedback points to and λ is the strength with which search follows it. A truthful
+measurement can therefore induce different degrees of reliance. Because each choice also enters the history, the
+7
+
+
+--- Page 8 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+None
+1/5
+1/4
+1/3
+1/2
+1
+Auxiliary feedback frequency (fraction of submissions)
+31
+32
+33
+Best-found score
+Mean (n = 5)
+Individual run
+Min–max range
+Score-only mean
+Figure 2: Intermittent auxiliary feedback improves observed data-center scores. Circles: five independent
+runs; diamonds: means; translucent vertical bars: minimum–maximum scores. Dashed line: score-only mean.
+Data: Table 15.
+Table 3: Correspondence between agentic search and controlled BO.
+Agentic discovery
+Controlled BO
+Candidate
+controller program
+query point in [0, 1]2
+Auxiliary feedback
+action frequencies under low/high CI
+proximity p(x) to either basin
+Feedback-aligned refinement CI-linked tuning (R)
+queries in the broad local basin
+Structural exploration
+new action–information pairs (Q)
+reaching the narrow global basin
+Influence of feedback
+diagnostic frequency (coarse proxy)
+λ (set directly)
+Removing feedback
+dropping diagnostics (Section 6)
+switching to EI mid-search
+influence of a fixed feedback rule can compound. Repeatedly favoring the region it highlights produces evidence
+mostly about that region and little about the alternatives.
+BO makes both quantities explicit. We weight expected improvement (EI) by the auxiliary signal (Hvarfner
+et al., 2022),
+αλ
+t (x) = EIt(x) exp
+ λ gt(x)
+
+,
+(4)
+where gt is the standardized, clipped posterior mean of the auxiliary measurement and λ = 0 recovers EI.
+Equation 4 has the same reweighting form as Equation 3, with λ now an experimental control. Table 3 lists the
+correspondence we use when reading the BO results.
+5.3 A Controlled Testbed with a Known Better Region
+The objective on [0, 1]2 has two promising regions (Appendix E.2, Figure 4): a broad local basin that is easy
+to find but has a lower peak, and a narrow global basin containing the best solution. Each evaluation returns
+the objective and an auxiliary measurement p(x) of proximity to either basin. The feedback is truthful and
+weights the two basin components equally. It tells the search where promising regions are, not which one is
+better. Holding this measurement rule fixed lets us isolate how guidance strength changes discovery.
+We sweep λ over a logarithmic grid and run 48 paired replicates per condition. Each replicate uses eight initial
+evaluations and 32 search queries. Paired conditions share starting points and candidate pools; their histories
+diverge as they select different candidates. Appendix E.3 gives the surrogate models and full settings.
+5.4 From Productive Focus to Missed Alternatives
+Moderate guidance directs search toward both promising regions.
+Raising λ from 0 to 10 increases the
+mean final best score from 1.013 to 1.124 (Figure 3a). Compared with EI, moderate guidance spends fewer
+8
+
+
+--- Page 9 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+0
+1
+2
+3
+Exploitation factor (log scale)
+0.9
+1.0
+1.1
+Final best score
+EI
+(a) Search quality
+0
+1
+2
+3
+Exploitation factor (log scale)
+0.0
+0.5
+1.0
+Query fraction
+(b) Search allocation
+Broad local
+Narrow global
+Elsewhere
+0
+8
+16
+24
+32
+BO queries
+0.4
+0.6
+0.8
+1.0
+Mean best-so-far score
+Stop
+(c) Recovering exploration
+λ = 100
+λ = 1000
+Stop feedback
+Keep feedback
+Figure 3: Strong guidance concentrates search; stopping it restores progress. (a) Final best score; dashed
+line: EI. (b) Query allocation across basins. (c) Best-so-far scores with continued guidance (dashed) or a switch
+to EI after query 8 (solid). Search queries follow eight initial evaluations. Means over 48 paired runs; bands:
+pointwise 95% bootstrap intervals.
+queries outside the two promising regions and more inside both basins (Figure 3b). In this regime, focus is
+productive because it improves allocation without sacrificing discovery of the better basin. This parallels the
+gain from intermittent diagnostics in Section 5.1.
+Strong guidance locks search into the accessible basin.
+Beyond this point, concentration keeps rising while
+performance falls. At λ = 1000 the mean final best score drops to 0.895, below EI. The broad basin takes 88%
+of queries and the narrow basin only 3%. Discovery histories show what is lost. Among the 41 runs whose initial
+design misses the narrow basin, EI and moderate guidance each reach it in 36; the strongest guidance reaches it
+in none. Both the gain and the loss replicate in 48 new paired runs (Appendix Table 16: +0.089 [0.038, 0.140]
+at λ = 10 and −0.080 [−0.135, −0.026] at λ = 1000, relative to EI; brackets give 95% bootstrap intervals).
+The feedback still marks both basins. Strong guidance concentrates subsequent evaluations in the accessible
+region, leaving the better alternative undiscovered. This offers a search-allocation account of the agent traces:
+continued CI-linked refinement can displace the search for new control dependencies.
+Removing guidance restores discovery without discarding history.
+We stop guidance after eight search
+queries at λ ∈{100, 1000} and continue with EI. All evaluated points and objective observations are retained.
+Stopping raises the mean final best score from 0.973 to 1.043 at λ = 100 and from 0.895 to 1.017 at λ = 1000,
+matching or exceeding EI throughout (1.013; Figure 3c). At λ = 1000, 36 of the 41 runs that had not reached
+the narrow basin find it after the switch, compared with none under continued guidance. The retained history
+supports renewed progress once strong guidance stops directing subsequent choices.
+This last finding yields a testable prediction for agents. When sustained guidance has narrowed search, removing
+auxiliary diagnostics partway through a run should allow renewed exploration and improve subsequent progress
+while preserving the earlier history. Section 6 tests this prediction.
+6 Combining Early Feedback with Renewed Exploration
+Renewing exploration.
+We test whether removing auxiliary diagnostics restores progress from an existing
+search history. For each task, we select the auxiliary-feedback run with the highest best-so-far score at the
+designated switch point. Both conditions continue from its full search history, retaining all previously attempted
+submissions and their evaluation results, including the auxiliary feedback already received. All continuations
+use GPT-5.6 Sol, with a budget of 50 additional submissions per run after the switch. The feedback-removed
+condition receives no new auxiliary diagnostics, while the feedback-kept condition continues to receive them;
+both continue to receive objective scores. We run three continuations per condition. Table 4 reports the incumbent
+at the switch and the highest score across the three continuations in each condition. From these starting histories,
+removing diagnostics yields the higher score in seven of eight tasks.
+9
+
+
+--- Page 10 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 4: Best scores after removing or retaining auxiliary feedback.
+Task
+Switch point
+Score at switch
+Feedback removed
+Feedback kept
+Max-3-SAT
+100
+98,916.77
+98,947.25
+98,928.61
+Max-Cut
+100
+87,284.06
+87,486.86
+87,398.05
+Beacon String
+100
+38,943.93
+38,975.03
+39,134.14
+Cascading Flip Schedule
+100
+77,362.76
+77,413.57
+77,410.44
+Defensive Lineup
+100
+59,991.45
+60,091.52
+60,016.36
+Data-center control
+50
+31.7892
+33.8619
+32.4473
+JobShop SWV
+50
+89.6692
+92.6524
+91.9634
+Topology optimization
+50
+−183.9828
+−180.1611
+−181.0676
+Renewed exploration expands the available search moves.
+The code trajectories show concrete ways
+in which search broadens after diagnostics are removed. Defensive Lineup expands fixed-distance swaps to
+length-dependent, long-range exchanges: its largest score jump, from 60,014.40 to 60,070.20, coincides with
+this change, and further refinement reaches 60,091.52. Beacon String extends adjacent swaps to non-adjacent
+exchanges, with incremental edge and motif costs, eventually reaching 38,975.03. Cascading Flip Schedule adds
+a pair-reordering stage after construction and then permits equal-gain swaps, allowing later scans to continue
+from different permutations. JobShop SWV introduces active-schedule construction, critical-block swaps,
+and a tabu walk, reaching 92.6524. Data-center control introduces episode-time-dependent scheduling and
+temperature-conditioned decisions, expanding the information used by the controller. These changes make
+additional candidates or search paths available, giving code-level support to the renewed-exploration prediction
+in Section 5.4. Broader search does not guarantee the stronger endpoint in every task: Beacon String still scores
+higher with diagnostics retained, while Cascading’s condition maxima differ by only 3.13. In these cases, the
+code changes establish the behavioral shift more clearly than a performance advantage.
+Exploration and refinement build on the retained history.
+The continuations also combine broader search
+with reuse of earlier mechanisms. Max-3-SAT accepts zero-gain moves to traverse equal-score states, then
+restores a previously tried two-variable refinement and adjusts its weights and scan counts, reaching 98,947.25.
+Max-Cut branches its tabu search across tenures, seeds, and tie-breaking rules, improving from 87,314.70
+to 87,399.96, before reintroducing four-vertex flips and reaching 87,486.86. Topology optimization revisits
+a branch without sensitivity filtering, vectorizes finite-element computation, increases initial perturbations,
+and expands to 16 restarts of 600 iterations, reaching −180.1611; its gains combine a broader initialization
+search with greater computation. Together, these trajectories connect the BO intervention to agentic discovery:
+retaining the search history while relaxing continued diagnostic guidance can open additional search paths,
+which subsequent refinement turns into better solutions.
+7 Conclusion
+Truthful feedback can improve familiar solutions while narrowing the search for better ones. Through failure-case
+analysis, agent traces, and controlled BO experiments, we identify repeated exploitation of useful guidance as a
+mechanism behind this exploration cost. Renewed exploration reveals a complementary possibility: discovering
+new strategies can make earlier refinement experience productive again. These findings highlight a central
+challenge for feedback-guided discovery: exploiting what feedback reveals while preserving opportunities to
+discover what it leaves unexplored. Understanding when to refine, when to change direction, and how these
+stages reinforce each other opens a path toward more effective agentic discovery.
+AI use statement
+We used generative AI to assist with writing code, polishing manuscript prose, analyzing agent trace data in
+batches, and searching for relevant literature. AI tools also assisted with developing the conceptual connection
+between agentic search and Bayesian optimization, discussing and refining experimental designs, and interpreting
+results. The authors take responsibility for the final content.
+10
+
+
+--- Page 11 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Reproducibility statement
+We provide code and agent traces for the data-center experiments. The supplementary material is organized
+into experimental protocols (Appendix A), complete results (Appendix B), data-center analysis (Appendix C),
+cross-task feedback patterns (Appendix D), controlled BO experiments (Appendix E), renewed exploration in
+agentic search (Appendix F), and additional benchmark results and reproducibility materials (Appendix G).
+References
+Raul Astudillo and Peter Frazier. Bayesian optimization of composite functions. In Proceedings of the
+36th International Conference on Machine Learning, volume 97, pp. 354–363. PMLR, 2019. URL https:
+//proceedings.mlr.press/v97/astudillo19a.html.
+Terry Chen, Zhifan Ye, Bing Xu, Zihao Ye, Timmy Liu, Ali Hassani, Tianqi Chen, Andrew Kerr, Haicheng
+Wu, Yang Xu, Yu-Jung Chen, Hanfeng Chen, Aditya Kane, Ronny Krashinsky, Ming-Yu Liu, Vinod Grover,
+Luis Ceze, Roger Bringmann, John Tran, Wei Liu, Fung Xie, Michael Lightstone, and Humphrey Shi. AVO:
+Agentic variation operators for autonomous evolutionary search, 2026a. URL https://arxiv.org/abs/2603.24517.
+Zhenhao Chen, Yongqiang Chen, Chenxi Liu, Junchi Yu, Xiangchen Song, Zijian Li, Jialin Li, Philip Torr,
+Bo Han, and Kun Zhang. CausalGame: Benchmarking causal thinking of LLM agents in games, 2026b. URL
+https://arxiv.org/abs/2607.04293.
+Yizhe Chi, Deyao Hong, Dapeng Jiang, Tianwei Luo, Kaisen Yang, Boshi Zhang, Zhe Cao, Xiaoyan Fan,
+Bingxiang He, Han Hao, Weiyang Jin, Dianqiao Lei, Qingle Liu, Houde Qian, Bowen Wang, Situ Wang,
+Youjie Zheng, Yifan Zhou, Calvin Xiao, Eren Cai, and Qinhuai Na. Frontier-eng: Benchmarking self-evolving
+agents on real-world engineering tasks with generative optimization. arXiv preprint arXiv:2604.12290, 2026.
+URL https://arxiv.org/abs/2604.12290.
+Yee Hin Chong, Jiaming Wu, Youhui Zhang, and Peng Qu. Towards feedback-to-plan decisions for self-evolving
+LLM agents in CUDA kernel generation, 2026. URL https://arxiv.org/abs/2605.26720.
+Fernando Fernández and Manuela Veloso. Probabilistic policy reuse in a reinforcement learning agent. In
+Proceedings of the Fifth International Joint Conference on Autonomous Agents and Multiagent Systems, 2006.
+URL https://www.cs.cmu.edu/afs/cs/user/mmv/www/papers/06aamas-policy-reuse.pdf.
+Jacob R. Gardner, Matt J. Kusner, Zhixiang Xu, Kilian Q. Weinberger, and John P. Cunningham. Bayesian
+optimization with inequality constraints. In Proceedings of the 31st International Conference on Machine
+Learning, volume 32, pp. 937–945. PMLR, 2014. URL https://proceedings.mlr.press/v32/gardner14.html.
+Jonas Hübotter, Frederike Lübeck, Lejs Behric, Anton Baumann, Marco Bagatella, Daniel Marta, Ido Hakimi,
+Idan Shenfeld, Thomas Kleine Buening, Carlos Guestrin, and Andreas Krause. Reinforcement learning via
+self-distillation, 2026. URL https://arxiv.org/abs/2601.20802.
+Carl Hvarfner, Danny Stoll, Artur Souza, Marius Lindauer, Frank Hutter, and Luigi Nardi. πBO: Augmenting
+acquisition functions with user beliefs for bayesian optimization. In International Conference on Learning
+Representations, 2022. URL https://openreview.net/forum?id=MMAeCXIa89.
+Fei Liu, Xialiang Tong, Mingxuan Yuan, Xi Lin, Fu Luo, Zhenkun Wang, Zhichao Lu, and Qingfu Zhang.
+Evolution of heuristics: Towards efficient automatic algorithm design using large language model. In
+Proceedings of the 41st International Conference on Machine Learning, volume 235, pp. 32201–32223.
+PMLR, 2024. URL https://proceedings.mlr.press/v235/liu24bs.html.
+Yecheng Jason Ma, William Liang, Guanzhi Wang, De-An Huang, Osbert Bastani, Dinesh Jayaraman, Yuke Zhu,
+Linxi Fan, and Anima Anandkumar. Eureka: Human-level reward design via coding large language models.
+In International Conference on Learning Representations, 2024. URL https://arxiv.org/abs/2310.12931.
+Aman Madaan, Niket Tandon, Prakhar Gupta, Skyler Hallinan, Luyu Gao, Sarah Wiegreffe, Uri Alon, Nouha
+Dziri, Shrimai Prabhumoye, Yiming Yang, Shashank Gupta, Bodhisattwa Prasad Majumder, Katherine
+Hermann, Sean Welleck, Amir Yazdanbakhsh, and Peter Clark. Self-Refine: Iterative refinement with
+self-feedback. In Advances in Neural Information Processing Systems, volume 36, 2023. URL https:
+//arxiv.org/abs/2303.17651.
+11
+
+
+--- Page 12 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Qiuyang Mang, Wenhao Chai, Zhifei Li, Huanzhi Mao, Shang Zhou, Alexander Du, Hanchen Li, Shu Liu,
+Edwin Chen, Yichuan Wang, et al. FrontierCS: Evolving challenges for evolving intelligence. arXiv preprint
+arXiv:2512.15699, 2025. URL https://arxiv.org/abs/2512.15699.
+Alexander Novikov, Ngân V˜u, Marvin Eisenberger, Emilien Dupont, Po-Sen Huang, Adam Zsolt Wagner,
+Sergey Shirobokov, Borislav Kozlovskii, Francisco J. R. Ruiz, Abbas Mehrabian, M. Pawan Kumar, Abigail
+See, Swarat Chaudhuri, George Holland, Alex Davies, Sebastian Nowozin, Pushmeet Kohli, and Matej Balog.
+Alphaevolve: A coding agent for scientific and algorithmic discovery, 2025. URL https://arxiv.org/abs/2506.
+13131.
+Bernardino Romera-Paredes, Mohammadamin Barekatain, Alexander Novikov, Matej Balog, M. Pawan Kumar,
+Emilien Dupont, Francisco J. R. Ruiz, Jordan S. Ellenberg, Pengming Wang, Omar Fawzi, Pushmeet Kohli,
+and Alhussein Fawzi. Mathematical discoveries from program search with large language models. Nature,
+625:468–475, 2024. doi: 10.1038/s41586-023-06924-6.
+Evgeny S. Saveliev, Samuel Holt, Nabeel Seedat, David L. Bentley, Jim Weatherall, and Mihaela van der Schaar.
+Influence-guided symbolic regression: Scientific discovery via LLM-driven equation search with granular
+feedback, 2026. URL https://arxiv.org/abs/2605.29184.
+Noah Shinn, Federico Cassano, Edward Berman, Ashwin Gopinath, Karthik Narasimhan, and Shunyu Yao.
+Reflexion: Language agents with verbal reinforcement learning. In Advances in Neural Information Processing
+Systems, volume 36, 2023. URL https://arxiv.org/abs/2303.11366.
+Artur Souza, Luigi Nardi, Leonardo B. Oliveira, Kunle Olukotun, Marius Lindauer, and Frank Hutter. Bayesian
+optimization with a prior for the optimum. In Machine Learning and Knowledge Discovery in Databases.
+Research Track, 2021. URL https://arxiv.org/abs/2006.14608.
+George Tsoukalas, Anton Kovsharov, Sergey Shirobokov, Anja Surina, Moritz Firsching, Gergely Bérczi,
+Francisco J. R. Ruiz, Arun Suggala, Adam Zsolt Wagner, Eric Wieser, Lei Yu, Aja Huang, Miklós Z. Horváth,
+Andrew Ferraiuolo, Henryk Michalewski, Edward Lockhart, Codrut Grosu, Thomas Hubert, Matej Balog,
+Pushmeet Kohli, and Swarat Chaudhuri. Advancing mathematics research with AI-driven formal proof search,
+2026. URL https://arxiv.org/abs/2605.22763.
+Minghao Yan, Bo Peng, Benjamin Coleman, Ziqi Chen, Zhouhang Xie, Shuo Chen, Zhankui He, Noveen
+Sachdeva, Isabella Ye, Weili Wang, Chi Wang, Ed H. Chi, Fernando Pereira, Wang-Cheng Kang,
+Derek Zhiyuan Cheng, and Beidou Wang. PACEvolve: Enabling progress-aware consistent evolution,
+2026. URL https://arxiv.org/abs/2601.10657v3.
+Mert Yuksekgonul, Daniel Koceja, Xinhao Li, Federico Bianchi, Jed McCaleb, Xiaolong Wang, Jan Kautz,
+Yejin Choi, James Zou, Carlos Guestrin, and Yu Sun. Learning to discover at test time, 2026. URL
+https://arxiv.org/abs/2601.16175.
+Yehong Zhang, Zhongxiang Dai, and Kian Hsiang Low. Bayesian optimization with binary auxiliary information,
+2019. URL https://arxiv.org/abs/1906.07277.
+Zijian Zhang, Rong Wang, Shiyang Li, Yuebo Luo, Mingyi Hong, and Caiwen Ding. CudaForge: An agent
+framework with hardware feedback for CUDA kernel optimization, 2025. URL https://arxiv.org/abs/2511.
+01884.
+12
+
+
+--- Page 13 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Appendix Contents
+A Tasks and Experimental Protocol
+14
+A.1 Task suite and comparison design . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+14
+A.2
+Evaluation feedback . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+14
+A.3 Agent workflow and information access . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+14
+A.4
+Initial prompt template
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+15
+A.5 Agent permissions . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+16
+B
+Complete Experimental Results
+16
+B.1
+Frontier-CS run-level results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+16
+B.2
+Equal-submission comparison on Frontier-CS . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+16
+B.3
+Frontier-Eng run-level outcomes
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+B.4
+Placebo control
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+C Data-Center Search Analysis
+18
+C.1
+Run cohort and outcomes . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+18
+C.2
+Numerical refinement of CI-dependent rules
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+C.3
+Exploration of action–information dependencies . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+C.4
+Search allocation across models . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+C.5
+Trajectories behind the strongest outcomes . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+20
+C.6
+Auxiliary feedback frequency in data-center control
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+20
+D Feedback-Use Patterns Across Tasks
+21
+D.1 Topology optimization: refinement becomes restrictive . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+21
+D.2
+Defensive Lineup: local refinement reaches diminishing returns . . . . . . . . . . . . . . . . . . . . . . .
+21
+D.3
+Cascading Flip Schedule: diagnostics sustain low-return revisions . . . . . . . . . . . . . . . . . . . . . .
+21
+D.4
+JobShop: useful guidance leads into a persistent plateau
+. . . . . . . . . . . . . . . . . . . . . . . . . . .
+21
+E
+Controlled BO Experiments
+22
+E.1
+A unified search-allocation view of agentic discovery and BO
+. . . . . . . . . . . . . . . . . . . . . . . .
+22
+E.2
+Objective and auxiliary measurement . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+E.3
+Expected improvement and auxiliary guidance . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+E.4
+Paired design and measures of discovery
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+E.5
+Useful guidance and the cost of excessive focus . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+25
+E.6
+Recovering exploration by interrupting guidance . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+25
+F
+Renewed Exploration in Agentic Search
+26
+F.1
+Protocol and comparison setting . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+F.2
+Data-center control: expanding control dependencies . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+F.3
+Topology optimization: changing initialization . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+F.4
+Max-Cut: enabling deeper search . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+F.5
+Cascading Flip Schedule: revising the decision rule . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+G A High-Scoring Data-Center Controller
+28
+G.1
+Benchmark performance . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+G.2
+Controller design
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+G.3
+Scenario outcomes . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+13
+
+
+--- Page 14 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+A Tasks and Experimental Protocol
+A.1 Task suite and comparison design
+We study ten algorithmic tasks from Frontier-CS (Mang et al., 2025) and five engineering tasks from Frontier-Eng
+(Chi et al., 2026). Agents search for programs evaluated under each task’s official objective and validity criteria.
+All reported scores are higher-is-better; topology optimization uses negative compliance.
+Within each task and model, both conditions share the OpenCode harness, initial workspace and program,
+prompt scaffold, tools, evaluator, and resource limit. The auxiliary condition adds diagnostics to the baseline
+evaluation response.
+A.2 Evaluation feedback
+The baseline includes the official score and operational or failure reports, together with any original benchmark-
+provided feedback. Auxiliary diagnostics are computed from the candidate and its evaluation output and returned
+in the same response. They do not change the official score.
+Table 5 lists the diagnostics for all 15 tasks. Frontier-CS summarizes structural descriptors across test instances
+using means and standard deviations; Frontier-Eng reports task-specific behavior or geometry.
+Table 5: Auxiliary feedback exposed in the 15 task comparisons.
+Benchmark
+Task
+Truthful auxiliary feedback summary
+Frontier-
+CS
+Polyomino Packing
+Rectangle aspect ratio; reflection and rotation use; contact density and
+contact-graph structure.
+OgreSort
+Move count and direction; normalized source/destination positions;
+move-distance and sequence statistics.
+Rectangle-Free Points
+Occupied-row/column fractions; occupancy imbalance and maxima;
+singleton-row/column fractions.
+Graph 3-Coloring
+Color-class count, balance, and entropy; label-transition rates and constant-run
+structure.
+Max-3-SAT
+True-variable balance; assignment transitions, runs, and alternation; true-index
+centroid and dispersion.
+Max-Cut
+Partition and degree-mass imbalance; same-side components and isolated
+vertices; label-transition rates.
+Beacon String
+Letter entropy; bigram diversity and transitions; constant runs, alternation, and
+letter-position statistics.
+Cascading Flip Schedule
+Displacement from identity; adjacent index jumps and order trend; consecutive
+tree-edge frequency.
+Mobile Relay Layout
+Hub use; assignment balance and transitions; normalized hub-coordinate spans;
+singleton-hub frequency.
+Defensive Lineup
+Displacement from identity; adjacent index jumps and order trend; adjacent
+name-length transitions.
+Frontier-
+Eng
+Data-center control
+Carbon-conditioned load-shifting, cooling, and battery action frequencies.
+Temporal smooth control
+Trajectory command magnitude, control slew/smoothness, and limit-use
+statistics.
+JobShop SWV
+Family-level gaps and validity patterns; machine utilization, idle time,
+bottlenecks, and repair diagnostics.
+Topology optimization
+Grayness and binarization; checkerboard and smoothness; connected components
+and small islands.
+UAV inspection
+Per-scene coverage and energy; safety clearances; speed, acceleration, and
+control-slew statistics.
+A.3 Agent workflow and information access
+Each run operates in an isolated workspace. The following schematic shows its main files used in the agent’s
+search workflow, using the Python candidate interface:
+14
+
+
+--- Page 15 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+workspace/
+|-- problem.md
+Task, objective, and interface
+|-- candidate.py
+Current editable candidate
+|-- submit.py
+Submission entry point
+|-- analyzer.py
+Fixed diagnostics (Used in Auxiliary Condition)
+‘-- archive/
+|-- attempt_0000/
+Evaluated seed program
+|
+|-- code.py
+Saved program
+|
+‘-- result.json
+Score and evaluation report
+|-- attempt_0001/
+First submitted revision
+|
+|-- code.py
+|
+‘-- result.json
+‘-- ...
+Subsequent evaluated revisions
+The agent reads problem.md, inspects earlier programs and reports, and writes its next revision to
+candidate.py. Calling python submit.py candidate.py evaluates that program and records a
+code snapshot and result in the archive. The archive preserves the seed, earlier revisions, and the best-scoring
+candidate, allowing search to build on or revisit previous solutions.
+Evaluation reports contain the official score and operational feedback; the auxiliary condition additionally
+exposes the task’s diagnostic summaries. Thus, both conditions support the same read–edit–submit loop, with
+auxiliary feedback enriching the evidence available for the next revision. Hidden evaluation instances and private
+evaluator artifacts remain outside the agent-visible interface. When enabled, analyzer.py is invoked by the
+evaluation pipeline to produce auxiliary_feedback. Its source is inaccessible to the agent and cannot be
+edited; the agent receives its diagnostic output in the evaluation response. The tree shows both editable search
+files and fixed pipeline components; task-specific support files are omitted.
+A.4 Initial prompt template
+The initial prompt establishes the search workflow, evaluation interface, and available budget. Below is a
+condensed template for a new blind run with fixed auxiliary diagnostics. Angle-bracketed fields are filled from
+the run configuration and evaluated seed; the task specification is supplied in problem.md.
+You are improving candidate programs for a discovery problem.
+This is a new run starting from the seeded archive.
+Workspace directory (work ONLY here):
+<workspace>
+Files:
+- submit.py: evaluate a candidate and archive it
+Archive layout:
+archive/attempt_NNNN/code.py
+Candidate source code
+archive/attempt_NNNN/result.json
+Score and evaluation feedback
+Workflow:
+1. Read problem.md and inspect archive/ for past attempts
+(code + results).
+2. Write the next candidate to candidate.py, overwriting it
+each iteration.
+3. Submit it: python submit.py candidate.py
+4. Read the printed submit output and the archived result.json,
+including processed_feedback.
+5. Iterate until you reach the improvement budget.
+Rules:
+- Do NOT read, search for, or infer evaluator source code
+or scoring implementation.
+- Do NOT read or modify analyzer.py; treat processed_feedback
+as fixed benchmark feedback.
+- Do NOT change the required function signature or output format.
+- Evaluate every candidate through submit.py.
+- Do not modify past attempts in archive/; submit new ones instead.
+15
+
+
+--- Page 16 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 6: Frontier-CS run-level best official scores. Each entry is the best valid score reached during one five-hour
+trajectory. Bold marks the largest run-level best within each condition; the final column compares these two
+condition maxima, matching Table 1. Higher is better. Average rows give arithmetic means over available runs
+(OgreSort: one score-only and two auxiliary runs; otherwise three each).
+Score-only
+Auxiliary
+Task
+R1
+R2
+R3
+R1
+R2
+R3
+Best ∆
+Polyomino Packing
+73,856.85
+77,339.53
+72,807.09
+81,392.32
+73,534.96
+81,024.94
++4,052.79
+Average
+74,667.82
+78,650.74
+OgreSort
+100,000.00
+—
+—
+70,188.43
+100,000.00
+—
+0.00
+Average
+100,000.00
+85,094.22
+Rectangle-Free Points
+57,970.08
+58,066.97
+57,913.49
+57,615.18
+58,399.28
+58,278.27
++332.32
+Average
+57,983.51
+58,097.58
+Graph 3-Coloring
+80,750.65
+80,543.63
+80,665.60
+80,954.61
+80,838.25
+81,038.17
++287.52
+Average
+80,653.29
+80,943.68
+Max-3-SAT
+98,946.608
+98,939.063
+98,943.274
+98,946.432
+98,887.562
+98,938.818
+−0.176
+Average
+98,942.982
+98,924.271
+Max-Cut
+87,505.56
+87,050.79
+87,364.35
+86,968.05
+87,098.07
+87,313.27
+−192.29
+Average
+87,306.90
+87,126.46
+Beacon String
+39,912.50
+39,366.09
+35,840.71
+38,888.24
+38,345.34
+38,943.93
+−968.57
+Average
+38,373.10
+38,725.84
+Cascading Flip Schedule
+74,590.32
+77,427.67
+77,018.64
+76,003.72
+66,468.86
+77,363.99
+−63.68
+Average
+76,345.54
+73,278.86
+Mobile Relay Layout
+55,122.38
+55,122.38
+55,122.38
+55,122.38
+55,122.38
+55,122.38
+0.00
+Average
+55,122.38
+55,122.38
+Defensive Lineup
+60,102.37
+59,914.94
+59,974.07
+59,949.46
+60,022.50
+60,039.66
+−62.71
+Average
+59,997.13
+60,003.87
+Current best: <seed_attempt_id> with score <seed_score>
+Improvement budget: <remaining_submissions> remaining.
+Previous attempts:
+<seed_evaluation_summary>
+Propose and submit improved algorithms until the budget is used up.
+A.5 Agent permissions
+The blind-run configuration separates candidate development from evaluation infrastructure through explicit
+OpenCode tool permissions. The agent can read the task statement, candidate programs, and archived evaluation
+reports, and its edit permission is restricted to candidate.py. Past code snapshots and results remain
+read-only. Evaluator and analyzer source, submission-handler source, internal metadata, checkpoints, and raw
+evaluation artifacts are excluded from the read allowlist. The agent can invoke submit.py without reading or
+modifying its implementation.
+Shell access is limited to submission commands and specified workspace inspection commands. External-
+directory access, web fetching, web search, and delegated-agent tools are disabled. These restrictions keep
+candidate development within the run’s task and visible search history.
+B Complete Experimental Results
+B.1 Frontier-CS run-level results
+Table 6 reports each run’s best valid score. Run numbers identify separate searches within each condition.
+OgreSort has one available baseline run and two auxiliary runs; all other tasks have three per condition.
+B.2 Equal-submission comparison on Frontier-CS
+For each task, let K be the smallest number of completed post-seed submissions across all available runs in both
+conditions. We truncate every run to its first K submissions, counting invalid submissions toward the cutoff, and
+report each condition’s highest valid score, including the seed.
+16
+
+
+--- Page 17 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 7 gives four improvements, four declines, and two ties. Nine tasks retain their five-hour ordering.
+Table 7: Frontier-CS results at equal submission counts. Each task uses its own common cutoff K across both
+conditions and all available runs. Scores are condition maxima within that cutoff; bold marks the higher score.
+Task
+K
+Score-only
++ Auxiliary
+Outcome
+Polyomino Packing
+150
+77,182.570
+81,392.321
+Higher
+OgreSort
+98
+100,000.000
+100,000.000
+Equal
+Rectangle-Free Points
+254
+57,970.081
+58,399.281
+Higher
+Graph 3-Coloring
+164
+80,692.199
+81,038.169
+Higher
+Max-3-SAT
+218
+98,939.410
+98,941.758
+Higher
+Max-Cut
+192
+87,393.551
+87,313.271
+Lower
+Beacon String
+175
+39,153.791
+38,943.926
+Lower
+Cascading Flip Schedule
+298
+77,378.231
+77,363.995
+Lower
+Mobile Relay Layout
+283
+55,122.375
+55,122.375
+Equal
+Defensive Lineup
+195
+60,102.372
+60,016.281
+Lower
+4 higher
+/
+4 lower
+/
+2 equal
+B.3 Frontier-Eng run-level outcomes
+Table 8 reports five runs per condition for each task below. Data-center results are listed by model and run in
+Appendix C.
+Table 8: Frontier-Eng run-level results with DeepSeek V4 Pro. Scores include the seed; bold marks the best run
+within each task and condition.
+Temporal smooth
+control
+JobShop SWV
+Topology
+optimization
+UAV inspection
+Baseline
++ Aux.
+Baseline
++ Aux.
+Baseline
++ Aux.
+Baseline
++ Aux.
+0.841970
+0.842094
+86.9814
+89.4293
+−183.7136
+−183.7623
+31.3748
+75.3020
+0.841886
+0.842092
+90.1892
+87.9202
+−183.8200
+−183.9828
+38.8342
+55.6414
+0.842135
+0.842077
+88.9215
+89.5375
+−182.5485
+−184.4971
+47.9385
+46.4199
+0.841885
+0.842056
+89.5433
+91.0630
+−184.0053
+−184.6384
+48.0412
+55.2462
+0.842094
+0.842196
+91.1019
+86.7514
+−183.4298
+−184.0547
+43.7468
+52.5364
+Average over five runs per condition
+0.841994
+0.842103
+89.3475
+88.9403
+−183.5034
+−184.1871
+41.9871
+57.0292
+Table 9: Polyomino Packing best-found scores across three runs per model and feedback condition. Average
+rows report the arithmetic mean of the three run scores.
+Score-only
+Auxiliary
+Model
+Run best scores
+Run best scores
+GPT-5.5
+72,807.09
+77,339.53
+73,856.85
+81,024.94
+73,534.96
+81,392.32
+Average
+74,667.82
+78,650.74
+Gemini 3.8 Flash
+72,964.02
+80,778.90
+71,454.82
+78,794.72
+72,265.22
+87,958.70
+Average
+75,065.91
+79,672.88
+Grok 4.6
+83,572.44
+76,956.00
+79,898.64
+90,218.64
+77,026.40
+89,261.42
+Average
+80,142.36
+85,502.15
+GPT-5.6 Sol
+77,311.62
+82,783.30
+80,455.54
+81,933.55
+91,695.70
+77,617.48
+Average
+80,183.49
+83,748.91
+B.4 Placebo control
+We added a placebo control to test whether additional reading load alone explains the observed losses.
+The placebo panels match auxiliary feedback in length, format, and statistical structure, including fractions,
+17
+
+
+--- Page 18 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 10: GPT-5.6 Sol best-found scores over 100 submissions per run.
+Beacon String
+Defensive Lineup
+Run
+Score-only
+Auxiliary
+Score-only
+Auxiliary
+1
+38,539.0343
+38,742.6875
+59,840.4512
+59,552.5448
+2
+39,191.5529
+34,554.6549
+56,904.1094
+59,899.7402
+3
+38,542.0665
+39,038.4762
+60,083.0330
+59,901.6215
+4
+37,428.1326
+37,583.9237
+60,094.4673
+60,009.2853
+5
+32,701.3796
+37,972.7256
+60,000.0358
+59,914.4237
+summary statistics, and extrema. Their values are generated before the experiment using a fixed random
+seed, independently of the candidate’s code and evaluation outcomes. They therefore introduce comparable
+reading overhead without supplying candidate-specific guidance. We compare score-only, truthful auxiliary
+feedback, and placebo feedback on five tasks using GPT-5.6 Sol, with 100 submissions per run and three runs
+per condition.
+Table 11: Maximum of the best-found scores by feedback condition.
+Task
+Score-only
+Truthful aux.
+Synthetic placebo
+Data-center control
+32.7106
+32.0897
+32.6664
+Max-Cut
+87,485.05
+87,284.06
+87,342.21
+Beacon String
+39,191.5529
+39,038.4762
+39,183.0533
+Defensive Lineup
+60,083.0330
+59,901.6215
+60,029.46
+Cascading Flip Schedule
+77,364.10
+76,003.7224
+76,721.47
+Table 12: Best-found scores by run and feedback condition. Average reports the arithmetic mean of the three
+run scores.
+Task
+Feedback
+Run 1
+Run 2
+Run 3
+Average
+Data-center control
+Score-only
+32.7106
+32.1780
+32.6125
+32.5004
+Truthful aux.
+31.4620
+32.0897
+31.8718
+31.8078
+Synthetic placebo
+32.6664
+30.3292
+31.0505
+31.3487
+Max-Cut
+Score-only
+87,485.05
+86,847.58
+86,921.38
+87,084.67
+Truthful aux.
+86,919.03
+86,788.26
+87,284.06
+86,997.12
+Synthetic placebo
+87,259.95
+87,342.21
+87,202.01
+87,268.06
+Beacon String
+Score-only
+38,539.0343
+39,191.5529
+38,542.0665
+38,757.5512
+Truthful aux.
+38,742.6875
+34,554.6549
+39,038.4762
+37,445.2729
+Synthetic placebo
+37,787.50
+39,183.05
+38,834.81
+38,601.79
+Defensive Lineup
+Score-only
+59,840.4512
+56,904.1094
+60,083.0330
+58,942.5312
+Truthful aux.
+59,552.5448
+59,899.7402
+59,901.6215
+59,784.6355
+Synthetic placebo
+60,029.46
+60,017.40
+59,994.63
+60,013.83
+Cascading Flip Schedule
+Score-only
+72,103.18
+77,364.10
+71,325.46
+73,597.58
+Truthful aux.
+76,003.7224
+66,308.96
+75,241.98
+72,518.2208
+Synthetic placebo
+76,721.47
+68,850.62
+46,146.50
+63,906.20
+C Data-Center Search Analysis
+C.1 Run cohort and outcomes
+Table 13 reports 20 baseline and 20 auxiliary runs across five models, plus five new GPT-5.6 Sol runs per
+condition. Scores include the seed and first 100 completed post-seed submissions.
+18
+
+
+--- Page 19 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 13: Data-center best-found scores by model and run. Every displayed run contributes 100 completed
+post-seed submissions. Bold marks each model’s highest score within a condition.
+DeepSeek V4 Pro
+GPT-5.5
+Gemini 3.8 Flash
+Grok 4.6
+GPT-5.6 Sol
+Baseline
++ Aux.
+Baseline
++ Aux.
+Baseline
++ Aux.
+Baseline
++ Aux.
+Baseline
++ Aux.
+31.4948
+12.2067
+31.3242
+31.0021
+30.1042
+23.8371
+10.4845
+30.3582
+32.7106
+31.4620
+28.7869
+14.6902
+31.1877
+16.6909
+29.3736
+13.9382
+33.2293
+32.0660
+32.1780
+32.0897
+9.8307
+23.2464
+30.7765
+30.8107
+30.0401
+16.7491
+30.6743
+15.5532
+32.6125
+31.8718
+23.6944
+13.3147
+—
+—
+—
+—
+—
+—
+31.7823
+31.2525
+28.0519
+29.9820
+—
+—
+—
+—
+—
+—
+30.7576
+31.9006
+21.8759
+30.1842
+—
+—
+—
+—
+—
+—
+32.4972
+31.9315
+9.5880
+30.0748
+—
+—
+—
+—
+—
+—
+31.8321
+31.3143
+24.7026
+25.8613
+—
+—
+—
+—
+—
+—
+31.0531
+32.2027
+Average over available runs (DeepSeek / GPT-5.6 Sol: 8 per condition; other models: 3)
+22.2532
+22.4450
+31.0961
+26.1679
+29.8393
+18.1748
+24.7960
+25.9925
+31.9279
+31.7531
+C.2 Numerical refinement of CI-dependent rules
+We compare consecutive candidates through Python abstract syntax trees (ASTs), ignoring comments and
+leading docstrings. Replacing numeric literals with placeholders yields a canonical structure that preserves
+names, operators, calls, booleans, and control flow. A numerical refinement preserves this structure and changes
+only parameters of existing decision predicates, directly or through scoped assignments. Action identifiers,
+observation indices, slices, and loop bounds are excluded.
+A refinement is CI-linked if a changed parameter belongs to a predicate that depends on carbon intensity. This
+includes other thresholds in a joint rule, such as a battery-charge limit in a condition involving both charge and
+CI.
+For nnum numerical refinements and nCI CI-linked refinements, we compute
+R = nCI
+100,
+C = nCI
+nnum
+.
+C is undefined when nnum = 0. The longest CI refinement streak counts consecutive CI-linked refinements.
+Transitions with an unparseable candidate at either endpoint remain unclassified. The cohort contains 1,609
+numerical refinements, including 1,259 CI-linked refinements.
+C.3 Exploration of action–information dependencies
+Each dependency pairs a component-specific action with an information family, such as battery discharge with
+state of charge. Families cover CI and its forecasts, time, queue state, workload, temperature, battery charge,
+persistent memory, episode steps, and cross-component state. An availability tag also records each returned
+action, so introducing a new action expands coverage.
+Static tracing follows observations, assignments, aliases, helper arguments, output slots, and branch guards to
+returned actions. Unused observations and uncalled helpers contribute no dependencies; variable renaming and
+threshold-only changes preserve the pair set.
+Let Ft be candidate t’s pair set and F0 the seed’s. Newly encountered pairs and the exploration measures are
+Dt = Ft \
+t−1
+[
+s=0
+Fs,
+E =
+1
+100
+100
+X
+t=1
+1{|Dt| > 0},
+Q =
+
+ 100
+[
+t=0
+Ft
+!
+\ F0
+ .
+Repeated pairs do not count as new discoveries; one submission can introduce several pairs.
+C.4 Search allocation across models
+Table 14 reports model-level and pooled medians for the measures in Figure 1(a).
+19
+
+
+--- Page 20 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 14: Median search measures by model and condition over all regular runs. Streak is the longest consecutive
+sequence of CI-linked refinements.
+Model
+Feedback
+R (%)
+C (%)
+E (%)
+Q
+Streak
+DeepSeek V4 Pro
+Baseline
+19.5
+97.1
+8.5
+62.0
+6.0
++ Auxiliary
+28.0
+93.3
+8.0
+54.5
+8.5
+Gemini 3.8 Flash
+Baseline
+24.0
+72.4
+13.0
+50.0
+9.0
++ Auxiliary
+25.0
+100.0
+13.0
+57.0
+4.0
+GPT-5.5
+Baseline
+62.0
+86.1
+5.0
+60.0
+24.0
++ Auxiliary
+57.0
+79.2
+5.0
+39.0
+22.0
+GPT-5.6 Sol
+Baseline
+28.5
+44.5
+10.5
+49.5
+5.5
++ Auxiliary
+61.0
+89.2
+10.0
+36.0
+13.0
+Grok 4.6
+Baseline
+19.0
+84.6
+13.0
+93.0
+5.0
++ Auxiliary
+12.0
+96.8
+9.0
+93.0
+4.0
+All runs
+Baseline
+24.0
+82.6
+11.0
+61.0
+6.0
++ Auxiliary
+36.0
+92.0
+8.5
+49.5
+10.0
+Correlation estimates and uncertainty.
+Figure 1(b) uses one observation per auxiliary run in the original
+trace-analysis cohort (n = 20 across five models), excluding the five additional GPT-5.6 Sol auxiliary runs
+reported above. The pooled Spearman correlation between refinement allocation R and exploration breadth Q
+is −0.817 (95% CI [−0.924, −0.651]). This association combines between- and within-model variation. To
+isolate the within-model component, we rank both measures across auxiliary runs, subtract each model’s mean
+rank, and compute the Pearson correlation of the residual ranks. The resulting within-model rank correlation
+is −0.500 (95% CI [−0.816, 0.073]). The interval includes zero, while the point estimate remains negative
+in every leave-one-model-out analysis: within-model correlations range from −0.585 to −0.462, and pooled
+correlations from −0.900 to −0.752.
+Because Q counts distinct new action–information pairs rather than submissions, R and Q do not obey a
+fixed-sum constraint: one submission can introduce multiple pairs. Budget competition may nevertheless
+contribute to the observed association. Such competition is itself part of the exploration cost: allocating more
+evaluations to feedback-aligned refinement leaves fewer opportunities to discover new control dependencies.
+Intervals are percentile intervals from 5,000 bootstrap resamples of runs within each model, preserving each
+model’s run count; ranks and model adjustments are recomputed in each resample.
+C.5 Trajectories behind the strongest outcomes
+Table 2(b) selects the highest-scoring run within each model and condition. Figure 1(c) instead pools models
+and selects the five highest-scoring runs per condition at submission 100. This selection remains fixed across the
+full trajectory. Dark curves are unsmoothed, equally weighted means of the five best-so-far curves, including the
+seed.
+Both selected groups contain the three displayed GPT-5.6 Sol runs. The baseline group additionally contains the
+strongest Grok 4.6 and DeepSeek V4 Pro baseline runs; the auxiliary group contains the strongest Grok 4.6 and
+GPT-5.5 auxiliary runs (Table 13).
+The submissions 26–50 annotation uses these same runs. New-dependency counts total 69 for baseline and 16
+for auxiliary, divided by five to obtain the per-run means. CI-linked refinement counts are 19 and 77, respectively,
+each divided by 125 submissions to obtain the reported budget shares.
+C.6 Auxiliary feedback frequency in data-center control
+We compare score-only feedback with auxiliary diagnostics delivered every one to five submissions. Each
+condition has five independent runs. Table 15 reports the highest submission score within each run and the range
+of these run-level maxima.
+20
+
+
+--- Page 21 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 15: Data-center best-found scores by auxiliary feedback frequency.
+Best submission score per run
+Across runs
+Auxiliary feedback
+Run 1
+Run 2
+Run 3
+Run 4
+Run 5
+Lowest
+Highest
+None (score-only)
+32.7106
+32.1780
+32.6125
+31.7823
+30.7576
+30.7576
+32.7106
+Every submission
+31.2525
+31.9006
+31.9315
+31.3143
+32.2027
+31.2525
+32.2027
+Every 2 submissions
+31.3813
+31.7186
+32.6553
+31.1466
+31.4534
+31.1466
+32.6553
+Every 3 submissions
+32.5803
+31.7721
+33.0986
+32.5532
+32.9766
+31.7721
+33.0986
+Every 4 submissions
+33.0927
+32.5660
+32.3846
+32.0170
+32.9916
+32.0170
+33.0927
+Every 5 submissions
+32.8829
+33.2223
+32.4702
+31.5678
+32.6884
+31.5678
+33.2223
+D Feedback-Use Patterns Across Tasks
+The following traces examine four tasks with lower auxiliary best-found scores. They show how useful feedback
+can sustain repeated refinement after its returns diminish.
+D.1 Topology optimization: refinement becomes restrictive
+The agent optimizes a beam’s material layout under a fixed material budget. Diagnostics describe intermediate
+densities, checkerboarding, disconnected islands, and smoothness.
+Guided by the intermediate-density report, the agent introduces a projection that makes the layout more binary.
+The intermediate-density fraction falls from 15.4% to 4.4%, while the score improves from −192.06 to −187.26.
+Further refinement brings additional gains, but later attempts to remove checkerboarding and islands damage
+load-bearing structure.
+The separate recovery case changes the initialization after refinement plateaus, improving the score from
+approximately −180.86 to −180.69 before further tuning (Appendix F.3). Changing the starting layout opens
+opportunities beyond continued refinement of the existing design.
+D.2 Defensive Lineup: local refinement reaches diminishing returns
+The agent orders names to minimize query-dependent costs between adjacent positions. Permutation diagnostics
+and score changes guide revisions to the ordering procedure.
+Increasing adjacent-swap passes initially helps, but successive gains shrink from tens of score units to fractions
+of a unit and then to zero. The agent continues adding passes despite recognizing convergence.
+Progress resumes when construction accounts for neighboring-position costs instead of assigning names from
+a fixed ranking. With local refinement reduced from nine passes to five, the score rises from 59,629.55 to
+59,769.50. Further tuning improves the new construction: changing the procedure makes refinement productive
+again.
+D.3 Cascading Flip Schedule: diagnostics sustain low-return revisions
+The agent orders tree vertices whose removal changes neighboring states. Diagnostics summarize displacement,
+ascending adjacency, and consecutive tree edges.
+When fewer swap passes lower both a favored structural statistic and the score, the agent seeks cheaper ways to
+preserve the previous behavior. It repeatedly adjusts pass counts, the portion of the ordering processed, and local
+swap windows.
+Over 38 further submissions, the best score improves by less than 0.001. Small diagnostic differences neverthe-
+less motivate more nearby adjustments, sustaining investment in the same ordering procedure after its objective
+gains have nearly vanished.
+D.4 JobShop: useful guidance leads into a persistent plateau
+The agent schedules operations under precedence and machine-capacity constraints, using utilization, idle-time,
+and instance-family diagnostics.
+21
+
+
+--- Page 22 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Changes to remaining-work weights improve both the score and reported idle time, motivating further priority-
+weight variants. The best score then remains unchanged for 31 submissions. Alternative procedures, including
+operation swaps and simulated annealing, fail to improve the incumbent or exceed the evaluation limit. The
+agent returns to the familiar parameter grid despite recognizing saturation.
+Together, these cases show how productive feedback-guided refinement can become persistent low-return
+search. Renewed progress requires developing alternatives, not merely recognizing that the current direction has
+plateaued.
+E Controlled BO Experiments
+The controlled experiments isolate how strongly using a fixed auxiliary signal changes search. The objective,
+feedback, initialization, and evaluation budget remain the same across guidance strengths. This lets us connect
+three observations: useful guidance improves discovery, excessive guidance concentrates search around an
+accessible local optimum, and interrupting that guidance restores exploration.
+E.1 A unified search-allocation view of agentic discovery and BO
+We develop a mechanistic bridge between agentic discovery and Bayesian optimization: auxiliary feedback
+reweights candidate preferences, thereby changing both the next evaluation and the evidence available for
+future search. This view connects the code-level allocation patterns in Section 4.2 to a controlled system in
+which the strength of feedback use can be varied independently of the measurement itself.
+A common representation of feedback use.
+At a fixed evaluation history Ht, let π0(x | Ht) denote the
+agent’s candidate distribution with baseline feedback and πz(x | Ht) its distribution when the corresponding
+auxiliary measurements are also exposed. For distributions with the same positive support, their log-density
+ratio gives an exact representation:
+πz(x | Ht) =
+π0(x | Ht) exp(rt(x))
+P
+x′ π0(x′ | Ht) exp(rt(x′)),
+rt(x) = log πz(x | Ht)
+π0(x | Ht).
+(5)
+Here Ht fixes the evaluated candidates and outcomes; the two policies differ in access to the auxiliary measure-
+ments. The representation makes feedback’s behavioral effect explicit: it changes the relative preference for
+candidates. Parameterizing a shift as rt(x) = λgt(x) + const separates the direction of guidance, gt, from its
+strength, λ. In the controlled model, these become independently specified quantities.
+An explicit counterpart in BO.
+Multiplicative acquisition weighting provides an established way to in-
+corporate guidance into BO (Hvarfner et al., 2022).
+We use it to instantiate the same preference shift:
+αλ
+t (x) = EIt(x) exp(λgt(x)). To express the connection at the policy level, consider the normalized weights
+qλ,τ(x | Ht) =
+[EIt(x) exp(λgt(x))]1/τ
+P
+x′[EIt(x′) exp(λgt(x′))]1/τ ∝q0,τ(x | Ht) exp
+λgt(x)
+τ
+
+,
+(6)
+for τ > 0 on a finite candidate pool with positive EI. This has the same exponential reweighting form as
+Equation 5. As τ →0, its mass concentrates on acquisition maximizers; our experiments select a maximizer
+deterministically. The temperature is used here to express the correspondence, while λ is the experimental
+control.
+For any two candidates with positive weights,
+log qλ,τ(x | Ht)
+qλ,τ(x′ | Ht) = log q0,τ(x | Ht)
+q0,τ(x′ | Ht) + λ
+τ
+ gt(x) −gt(x′)
+
+.
+(7)
+Thus, stronger guidance increases the relative preference for feedback-favored candidates even when the feedback
+itself is unchanged.
+22
+
+
+--- Page 23 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+From preference shifts to discovery costs.
+The bridge identifies a sequential mechanism. Reweighting
+changes which candidates are evaluated; those evaluations determine the next history, which shapes later
+candidate preferences. Repeatedly favoring one productive region can therefore reduce opportunities to acquire
+evidence about better alternatives. Truthfulness concerns the measurement, whereas discovery depends on the
+trajectory induced by using it.
+Our contribution is to connect this mechanism across observed agentic search and controlled BO interventions.
+The agent traces reveal repeated feedback-aligned refinement; the BO experiments isolate how guidance
+strength changes allocation, discovery, and recovery after interruption. The correspondence concerns candidate
+preferences and history formation. It turns the empirical failure pattern into a testable search-allocation account
+and motivates restoring exploration while preserving the useful experience acquired with feedback.
+E.2 Objective and auxiliary measurement
+We maximize a deterministic objective on x = (x1, x2) ∈[0, 1]2. Define two Gaussian components,
+bj(x) = exp
+"
+−1
+2
+2
+X
+k=1
+xk −cj,k
+sj,k
+2#
+,
+j ∈{b, n},
+(8)
+with centers cb = (0.30, 0.34) and cn = (0.77, 0.72), and scales sb = (0.145, 0.115) and sn = (0.052, 0.060).
+The objective is
+f(x) = 0.82 bb(x) + 1.18 bn(x)
++ 0.16 exp
+"
+−1
+2
+x2 −(0.72 −0.42x1)
+0.105
+2#
++ 0.035 sin(8πx1) cos(6πx2).
+(9)
+Figure 4 visualizes the objective. The broad component creates an accessible local optimum; the narrow
+component contains the better solution and requires more precise exploration. A diagonal ridge and small
+oscillations add structure between and around these regions. This design separates finding a productive region
+from discovering the best region.
+At each evaluated point, auxiliary feedback reports
+p(x) = bb(x) + bn(x)
+√
+2
+.
+(10)
+This measurement identifies proximity to both productive regions, weighting their components equally, while
+the objective assigns them different heights. It therefore supplies useful directional information while leaving
+the optimizer to discover their relative value. Both f(x) and p(x) are observed only at evaluated points; separate
+surrogate models predict their values elsewhere. The auxiliary measurement is fixed across all guidance strengths
+and interruption experiments.
+23
+
+
+--- Page 24 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+0.0
+0.5
+1.0
+x1
+0.0
+0.5
+1.0
+x2
+Broad local basin
+Narrow global basin
+0.0
+0.6
+1.2
+Objective score
+Figure 4: Objective landscape with a broad, lower local optimum and a narrow, higher global optimum. Dashed
+ellipses mark the basin boundaries used to measure search allocation. The auxiliary signal weights the two
+Gaussian components equally, indicating proximity without encoding their different objective heights.
+E.3 Expected improvement and auxiliary guidance
+At each step, we fit separate Gaussian processes (GPs) to the observed objective and auxiliary values. Both use
+a unit-amplitude radial basis function kernel, with fixed length scales 0.11 for the objective and 0.15 for the
+auxiliary measurement. Targets are centered and scaled at each fit, and 10−6 is added to the kernel diagonal.
+Objective predictions are transformed back to the original score scale.
+Let µt(x) and σt(x) be the objective posterior mean and standard deviation, and let f +
+t be the best observed
+score. Expected improvement is
+EIt(x) = (µt(x) −f +
+t −ξ)Φ(ut(x)) + σt(x)ϕ(ut(x)),
+ut(x) = µt(x) −f +
+t −ξ
+σt(x)
+,
+(11)
+where Φ and ϕ are the standard normal CDF and density, and ξ = 0.01. EI assigns value to candidates through
+both their predicted score and their uncertainty.
+Let µp
+t (x) be the auxiliary posterior mean and Ct the remaining candidate pool. We standardize this mean over
+Ct and clip it to obtain
+gt(x) = clip
+µp
+t (x) −meanx′∈Ct µp
+t (x′)
+stdx′∈Ct µp
+t (x′)
+, −8, 8
+
+.
+(12)
+If the denominator is below 10−12, we set gt(x) = 0. The next query maximizes
+αλ
+t (x) = EIt(x) exp
+ λgt(x)
+
+,
+x ∈Ct.
+(13)
+Thus λ = 0 gives objective-only EI, while positive λ favors candidates with higher predicted auxiliary mea-
+surements. We select deterministically by maximizing the equivalent log acquisition, log EIt(x) + λgt(x).
+Stable evaluation of log EI preserves distinctions between very small EI values at large λ. Ties are resolved by
+candidate index.
+E.4 Paired design and measures of discovery
+Each replicate uses a 65 × 65 candidate grid. Interior coordinates receive uniform jitter in [−0.0025, 0.0025],
+with boundary coordinates fixed. Eight initial evaluations comprise four anchors, (0.08, 0.08), (0.10, 0.88),
+(0.50, 0.50), and (0.88, 0.12), plus four points sampled uniformly from [0.05, 0.95]2; each is mapped to a
+24
+
+
+--- Page 25 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+Table 16: Independent confirmation with 48 new paired replicates. Differences compare final best scores within
+matched replicates; brackets give 95% bootstrap intervals.
+Search condition
+Mean final best score
+Paired difference from EI
+EI (λ = 0)
+0.982
+—
+Moderate guidance (λ = 10)
+1.071
++0.089 [0.038, 0.140]
+Strong guidance (λ = 1000)
+0.902
+−0.080 [−0.135, −0.026]
+distinct nearest candidate. Search then makes 32 additional queries without replacement, for 40 objective
+evaluations in total.
+The main sweep uses 48 paired replicates and λ ∈{0, 1, 2, 3, 5, 10, 20, 50, 100, 200, 500, 1000}. Within a
+replicate, every condition shares its candidate pool and initial observations. Subsequent queries follow each
+condition’s own accumulated history. The final best score is the maximum over all 40 evaluations; query zero in
+the time-course plot is the best score after initialization.
+We define basin j by P2
+k=1((xk −cj,k)/sj,k)2 ≤4. The broad and narrow basins are disjoint. Search allocation
+is the fraction of the 32 post-initialization queries falling in each basin or elsewhere. Discovery records whether
+a run has evaluated any point in the narrow basin. To measure new discovery, we condition on runs that have
+not yet visited that basin at initialization or at the interruption point, as appropriate. Means and 95% bootstrap
+intervals use replicates as the sampling unit; paired contrasts resample matched replicate differences. Figure
+bands are pointwise intervals.
+E.5 Useful guidance and the cost of excessive focus
+Moderate guidance improves the mean final best score from 1.013 under EI to 1.124 at λ = 10. It increases the
+query share in both productive regions: from 26.1% to 45.7% in the broad basin and from 12.2% to 16.9% in
+the narrow basin. Guidance therefore helps convert the evaluation budget into productive search.
+At λ = 1000, allocation shifts to 87.8% in the broad basin and only 2.9% in the narrow basin, while the mean
+final best score falls to 0.895. Among the 41 replicates whose initialization misses the narrow basin, EI and
+λ = 10 each discover it in 36 runs; λ = 1000 discovers it in none. Strong guidance repeatedly directs queries
+toward the accessible region and displaces the queries needed to find the better alternative.
+A separate set of 48 paired replicates evaluates EI, λ = 10, and λ = 1000 on the same landscape with new
+candidate pools and initial samples. Table 16 shows that both signs recur: moderate guidance helps, while
+excessive guidance hurts. These results establish the central contrast under a fixed, useful auxiliary measurement.
+E.6 Recovering exploration by interrupting guidance
+We interrupt guidance in two strongly guided settings, λ = 100 and λ = 1000. The interrupted condition
+follows the corresponding fixed-guidance condition for the first eight search queries, then uses objective-only EI
+for queries 9–32:
+λt =
+(
+λ,
+1 ≤t ≤8,
+0,
+9 ≤t ≤32.
+(14)
+Each pair shares exactly the same history through query eight. After interruption, the optimizer retains every
+objective observation, its incumbent, and its remaining candidate pool; subsequent decisions use the objective
+GP alone. The total evaluation budget remains unchanged.
+Interrupting guidance raises the mean final best score from 0.973 to 1.043 at λ = 100, and from 0.895 to 1.017
+at λ = 1000. EI throughout attains 1.013 on the same paired replicates. The basin visits explain the recovery: at
+λ = 1000, 41 runs have still not reached the narrow basin after eight queries. Continued guidance finds it in
+none of these runs, whereas interruption finds it in 36.
+The improvement follows a change in where search goes next. The optimizer retains what it has learned about the
+broad region and uses the remaining queries to discover alternatives that sustained guidance leaves unexplored.
+Together with the moderate-guidance benefit, this result motivates methods that balance the productive use of
+feedback with the exploration it displaces.
+25
+
+
+--- Page 26 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+F Renewed Exploration in Agentic Search
+F.1 Protocol and comparison setting
+Table 17 compares the renewed-exploration runs with each task’s highest baseline score across models. Data-
+center control and topology optimization use a budget of 100 post-seed submissions; Max-Cut and Cascading
+Flip Schedule use five-hour searches.
+Table 17: Renewed exploration yields solutions exceeding baseline best scores.
+Task
+Search change
+Baseline reference
+Renewed exploration run
+Data-center control
+Time- and temperature-dependent
+control
+33.2293
+33.7400
+Max-Cut
+Gain-bucket tabu implementation
+87,505.564
+87,563.723
+Cascading Flip Schedule
+Revised vertex-selection rule
+77,427.673
+77,467.416
+Topology optimization
+Direct random initialization
+−182.5485
+−180.6064
+The strategy starts with auxiliary diagnostics and later continues with objective feedback while retaining
+search history. The trajectories below locate renewed exploration where the observed marginal value of further
+exploitation has diminished: nearby revisions produce little or no improvement in the incumbent. Submission
+numbers count completed post-seed evaluations.
+F.2 Data-center control: expanding control dependencies
+Submission 19 reaches 30.8368. CI-threshold refinements at submissions 20–21 add no gain, and the agent
+explicitly recognizes diminishing returns from battery tuning. It tests load shifting at submission 22, then
+introduces episode-time-dependent deferral at submission 23, reaching 31.6518. Refining its activation window
+at submission 24 raises the score to 32.0105.
+The pattern recurs: submissions 25–28 leave the incumbent unchanged, before episode-dependent queue-age
+limits at submission 29 reach 33.1327. Temperature-conditioned scheduling at submission 36 and battery timing
+at submission 65 open further gains. At submission 97, CI-threshold refinement inside the new temperature-
+conditioned branch reaches 33.7400. Thus, exploration follows diminishing returns and creates new opportunities
+to apply earlier tuning experience. Appendix G describes the final controller and evaluation outcomes.
+F.3 Topology optimization: changing initialization
+Between submissions 75 and 90, the incumbent improves by only about 10−6 from approximately −180.8568.
+At submission 91, replacing perturbed strain-energy initialization with a directly sampled random density field
+reaches −180.6899, while retaining the subsequent optimizer. Refining the initialization range and penalty
+schedule reaches −180.6064 at submission 96. A different starting layout creates opportunities beyond continued
+refinement of the previous one.
+F.4 Max-Cut: enabling deeper search
+The best score remains 87,441.16 from submission 113 through 177. The gain-bucket redesign at submission
+177 initially matches that score, but enables deeper tabu search to reach 87,526.72 at submission 179. Further
+depth, restart, and perturbation changes reach 87,563.72 at submission 223. Implementation exploration creates
+computational room for productive refinement.
+F.5 Cascading Flip Schedule: revising the decision rule
+Local reordering reaches 77,226.78 at submission 18; a larger window times out, and alternative starting orders
+bring no gain. At submission 22, the agent changes vertex-selection priority to
+8 delta −remaining_degree,
+26
+
+
+--- Page 27 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+where delta is immediate cost reduction and remaining_degree counts remaining neighbors. This lets degree
+outweigh a small disadvantage in immediate gain and raises the score to 77,453.98. Refining the rule and
+reordering window reaches 77,467.42 at submission 39.
+Across these tasks, renewed exploration changes the control dependencies, initialization, implementation, or
+decision rule, creating new opportunities for refinement.
+Table 18: Per-run best scores after removing or retaining auxiliary feedback.
+Feedback removed
+Feedback kept
+Task
+Run best scores
+Run best scores
+Max-3-SAT
+98,947.25
+98,922.27
+98,929.39
+98,925.70
+98,927.61
+98,928.61
+Max-Cut
+87,481.28
+87,406.87
+87,486.86
+87,317.90
+87,398.05
+87,335.90
+Beacon String
+38,945.24
+38,975.03
+38,969.60
+38,968.71
+39,134.14
+38,971.96
+Cascading Flip Schedule
+77,404.69
+77,413.57
+77,368.12
+77,378.39
+77,391.52
+77,410.44
+Defensive Lineup
+60,091.52
+60,026.92
+60,037.08
+60,009.34
+60,016.36
+60,014.53
+Data-center control
+33.8619
+33.7146
+33.8089
+32.2060
+32.1671
+32.4473
+JobShop SWV
+90.4818
+90.7173
+92.6524
+90.6499
+91.9634
+90.8588
+Topology optimization
+−180.1611
+−180.5616
+−181.1085
+−181.8047
+−182.3488
+−181.0676
+27
+
+
+--- Page 28 ---
+Feedback Is Not a Free Lunch
+PREPRINT
+G A High-Scoring Data-Center Controller
+G.1 Benchmark performance
+The controller achieves a mean score of 33.8619 across the four data-center scenarios. This is 3.6746 points
+above the highest score reported for the task in Frontier-Eng (30.1873, Qwen) (Chi et al., 2026, Table 7, arXiv
+v2) and 0.6326 points above our strongest regular baseline (33.2293). It reduces carbon emissions in every
+scenario, with reductions ranging from 11.91% to 15.20% relative to the evaluator’s no-op reference.
+G.2 Controller design
+The controller shifts flexible workloads and battery use in response to current and forecast carbon intensity
+(CI). During the main part of each episode, it defers work when current CI exceeds the forecast mean by a
+temperature-dependent margin and the queue and workload allow deferral. It processes queued work when
+current CI is sufficiently below the forecast mean. Job age and queue occupancy can override carbon-based
+deferral, and the controller prioritizes processing when it detects overdue work. A running temperature average
+sets the deferral margin and the start of a terminal scheduling window, during which the controller defers work
+unless the queue is nearly full or its oldest jobs approach the age limit.
+The battery charges when current CI is low both relative to the forecast and in its observed percentile, and
+discharges when current CI is high by both criteria. These actions are gated by the battery’s state of charge. A
+separate terminal rule discharges any remaining energy. Cooling uses a fixed lower-setpoint action throughout
+the episode.
+G.3 Scenario outcomes
+Across the four rollouts, the controller emits 13.39% less carbon and draws 12.07% less grid energy than the
+no-op reference. Carbon emissions fall in every scenario, and the evaluator reports zero dropped and zero
+overdue tasks in all four rollouts (Table 19). Aggregate water use rises by 2.37%. The evaluator awards zero
+water-reduction credit in each scenario, so the score gains come from carbon savings.
+Table 19: Scenario outcomes of the 33.8619 controller. Carbon reductions are relative to the evaluator’s no-op
+reference. The evaluator reports zero dropped and zero overdue tasks in each rollout.
+Scenario
+Score
+Carbon reduction
+Arizona summer
+33.9162
+13.53%
+California spring
+35.9445
+15.20%
+New York winter
+31.8220
+11.91%
+Texas late summer
+33.7647
+13.41%
+28
