@@ -1,10 +1,45 @@
 # Living Review: LLMs for Algorithm Design
 
-**Last Updated:** 2026-12-22
+**Last Updated:** 2026-12-24
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-24 (4 papers)
+
+### [Feedback Is Not a Free Lunch: The Exploration Cost of Auxiliary Information in Agentic Algorithm Discovery](https://arxiv.org/abs/2612.36306)
+
+**2026-12-22** | Georgia Tech, Microsoft Research, CUHK-Shenzhen | M=7 P=8 I=8 **MUST-READ** *changes-thinking* *discuss*
+
+*Method:* Matched-condition comparison of LLM coding-agent (OpenCode harness) program search with vs. without truthful auxiliary diagnostics, plus auxiliary-guided Bayesian optimization (EI reweighted by exp(lambda*g_t)) as a controlled model | *LLM role:* code_writer
+
+> This paper compares LLM coding-agent search with and without truthful auxiliary diagnostics across 15 Frontier-CS/Frontier-Eng tasks, finding mixed effects: more information improves best scores on some tasks but lowers them on others. The central result is an exploration cost—agents receiving diagnostics spend more effort refining feedback-highlighted rules and fewer submissions exploring new control or action dependencies, and removing diagnostics mid-run improves subsequent discovery on 7 of 8 tasks. Controlled auxiliary-guided Bayesian optimization confirms that moderate feedback guidance helps while strong guidance locks search into an inferior basin. The key transferable idea is to schedule or attenuate feedback rather than always exposing all diagnostics, preserving refinement gains while allowing renewed exploration. This matters for LLM evolutionary search because evaluation/feedback signal design directly shapes search allocation and should be treated as a controlled variable.
+
+### [Program Search Optimizes the Evaluator: Benchmark Scores Must Be Proper Before They Serve as Rewards](https://arxiv.org/abs/2612.35195)
+
+**2026-12-21** | National University of Singapore | M=7 P=7 I=8 **MUST-READ** *changes-thinking* *discuss*
+
+*Method:* Theoretical derivation of the expectation-optimal output of the Open Problems denoising metric (Proposition 1: shrinkage toward zero) plus two proper criteria (U1 count-scale Poisson deviance, U2 rescaled log-MSE); zero-parameter 'depth map' probe; differential-evolution parametric search and minimal AlphaEvolve-style LLM loop with reward swapped between Lprim, U1, U2 | *LLM role:* code_writer
+
+> Huang shows that the Open Problems single-cell denoising metric used as a reward in LLM-guided program search is improper: its expectation is minimized by a shrunk version of the truth, and the reported gains of five program-search systems mostly reproduce this shrinkage and reverse under proper criteria. The results are supported by analytical proofs and preregistered experiments with downsampled ground truth and reward-ablation searches. Key insight: any benchmark score used as an optimization target should first be checked for properness, and four concrete checks (noise-model optimum, zero-parameter probe, independent held-out evidence, negative control) can detect reward hacking before search. This matters for LLM evolutionary search because fixed public evaluators can systematically reward artifacts rather than true scientific or algorithmic targets.
+
+### [EvoPart: An Open, Lightweight, and Strong Hypergraph Partitioner Evolved with LLM Coder](https://arxiv.org/abs/2612.32951)
+
+**2026-12-20** | HKUST, Shanghai Jiao Tong University | M=8 P=5 I=8 *discuss*
+
+*Method:* LLM code evolution (OpenEvolve/AlphaEvolve paradigm) evolving a whole single-file C++ multilevel recursive-bisection hypergraph partitioner, with behavioral MAP-Elites archive (speed and k-profile descriptors), partition fingerprint deduplication, and per-cell cut/time measurement feedback in the prompt | *LLM role:* code_writer
+
+> Zhu et al. use an OpenEvolve-based LLM coding agent to evolve a complete single-file C++ hypergraph partitioner from a round-robin stub, achieving cut quality 5.5% below KaHyPar and 5.1% below hMETIS on ISPD98 and Titan23 at 0.70x KaHyPar's wall time. Results are backed by 3 seeds per cell on standard benchmarks, controlled re-runs, and held-out instance evaluation. The key transferable insight for LLM evolutionary search is to replace textual MAP-Elites descriptors with measured behavioral descriptors such as speed and k-profile, and to deduplicate candidates by their actual output fingerprints; these changes improved over OpenEvolve's defaults in the paper's ablations. The work also demonstrates that a whole solver can be evolved rather than a single heuristic, though the problem domain is outside the immediate application focus.
+
+### [MadEvolve: LLM-Optimized BAO Reconstruction and Cosmological Constraints from DESI DR1](https://arxiv.org/abs/2612.36655)
+
+**2026-12-22** | University of Wisconsin-Madison, MIT, Harvard-Smithsonian CfA, Perimeter Institute, NSF AI Institute for AI and Fundamental Interactions | M=6 P=6 I=6 
+
+*Method:* MadEvolve: LLM-driven evolutionary program search over differentiable JAX reconstruction code, with nested Adam gradient optimization of continuous parameters, MAP-Elites quality-diversity grid, island model, and UCB bandit over an LLM ensemble | *LLM role:* evolutionary_search
+
+> Zang et al. use an LLM-driven evolutionary search framework to discover TWIST, a BAO reconstruction algorithm that improves DESI DR1 cosmological distance constraints. The results are backed by strong validation: 8-11% lower uncertainty on alpha_iso and 10-14% on alpha_AP across independent cutsky mocks, 24-25% on denser cubic simulations, and up to 12-15% on real DESI data. The key transferable idea is pairing differentiable code with nested gradient-based parameter optimization and a physically motivated Fisher-information metric, so LLM-proposed structural changes are scored fairly; evolving on realistic survey mocks also enables robust transfer to real observations. This is a compelling example of LLM-guided scientific algorithm discovery, though it does not advance the search framework itself.
+
 
 #### 2026-12-22 (2 papers)
 

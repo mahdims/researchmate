@@ -1,10 +1,45 @@
 # Living Review: Generative AI for OR
 
-**Last Updated:** 2026-12-22
+**Last Updated:** 2026-12-24
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-24 (4 papers)
+
+### [Evolutionary-Potential-Aware Iterative Preference Learning for LLM-Based Automatic Heuristic Design](https://arxiv.org/abs/2612.37335)
+
+**2026-12-22** | South China University of Technology | M=8 P=8 I=8 **MUST-READ** *discuss*
+
+*Method:* MCTS-guided iterative DPO fine-tuning of a local LLM, using on-policy adjacent-fitness preference pairs plus descendant-induced EPS ranking-reversal preference pairs | *LLM role:* heuristic_generator
+
+> MCTS-EPPL introduces an iterative DPO fine-tuning loop for LLM-based automatic heuristic design, using both immediate on-policy preference pairs and search-feedback pairs derived from descendant-induced reversals in Evolutionary Potential Score rankings. The paper reports strong quantitative results: best LLM-based AHD results in eight of nine ACO task-scale settings and improved TSP-GLS gaps, with ablations showing each preference component contributes. The key insight is that a heuristic's future search value, captured through descendant evidence, can be converted into preference supervision to update the generator, not just guide node selection. This is directly relevant for improving sample efficiency and reward modeling in LLM evolutionary search, though the method is built specifically on MCTS-AHD and adds about 2x runtime versus CALM. The approach is worth extracting and testing in broader evolutionary search frameworks.
+
+### [Cut Generation with Large Language Models and Formal Verification](https://arxiv.org/abs/2612.29783)
+
+**2026-12-17** | Monash University, La Trobe University, RMIT University, Gurobi Optimization | M=7 P=8 I=7 **MUST-READ** *discuss*
+
+*Method:* LLM proposes cut families and separators with Lean 4 proofs; Lean verifies validity and violation, compiles separators to C for Gurobi callbacks | *LLM role:* heuristic_generator
+
+> Sun et al. propose NSCG, where an LLM generates cut families and separation algorithms for MIP problems and Lean 4 formally verifies their validity before Gurobi uses them. Results are substantive: on 22 CVRP training instances the refined exit-charged satellite cuts score 1.539 versus 1.434–1.478 for CVRPSEP separators and 0.840 for default Gurobi, with similar advantages on 35 larger test instances; on MEDP a generated level-parity separator solves all 10 instances versus 7 for the default solver. The key transferable idea is to use a proof assistant as an acceptance gate for LLM-generated cuts, certifying both that cuts are valid for all integer-feasible solutions and that separators return violated cuts for a given LP solution, thereby reducing reliance on finite test sets. The main limitation is that formal validity does not certify cut strength, and compiled Lean separators can be slow, so empirical evaluation and solver feedback remain necessary. For LLM-guided cut generation and vehicle routing research, this is directly relevant and offers a practical route to safely deploying generated cuts in MIP solvers.
+
+### [Co-Evolving Large Language Model with Vehicle Routing Solver: An LLM-Evolved Hybrid Genetic Search](https://arxiv.org/abs/2612.39417)
+
+**2026-12-23** | Institut Polytechnique de Paris, Nanyang Technological University, Eindhoven University of Technology, Delft University of Technology, Hi! PARIS | M=7 P=7 I=7 *discuss*
+
+*Method:* LLM-guided evolutionary search over HGS-PyVRP SREX crossover C++ operator code, with QLoRA SFT initialization and GRPO reinforcement learning co-evolution using solver performance rewards | *LLM role:* code_writer
+
+> EvoHGS co-evolves an LLM policy (Qwen3-8B, SFT then GRPO) with a pool of HGS crossover operators, using full HGS evaluation rewards to generate compileable C++ modifications across six VRP variants. Results are reported with standard deviations and paired Wilcoxon tests; gains over HGS-PyVRP are small but consistent (e.g., -0.16% CVRP at n=100, -0.21% VRPTW), and zero-shot improvements on unseen variants are statistically significant but modest. The key takeaway is that SFT on solver-specific evolved code raises compilability from 25.1% to 85.3% and is the primary enabler of cross-variant transfer before GRPO. This is a useful recipe for LLM evolutionary search over constrained code APIs, though the empirical gains are incremental rather than field-changing.
+
+### [Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs](https://arxiv.org/abs/2612.36606)
+
+**2026-12-22** | Nankai University | M=6 P=7 I=6 *discuss*
+
+*Method:* Training-free three-stage kernel: LLM plans constraint blocks and base skeleton, then incrementally pushes blocks onto a live Gurobi model stack with LP cut-margin, extreme-ray, and IIS diagnostics; event-driven terminal audit with integer-rounding, convexity, and dual-sensitivity checks plus no-regression guard | *LLM role:* code_writer
+
+> Shi et al. introduce OR-KERNEL, a training-free framework that constructs optimization models incrementally in a live solver stack, using LP cut margins, extreme rays, and IIS to detect and localize modeling errors before terminal solving. Across eight benchmarks and six LLMs, it reaches 82.1% Macro Pass@1 at 1.16× output tokens, improving six backbones by +6.0 to +15.9 points and matching a fine-tuned 32B model with a 9B open-weight model; ablations and nine-seed runs support the gains. The key insight is that optimal solver status is insufficient: polyhedral feedback during construction catches silent errors such as Big-M tolerance bleed and non-convex cones that terminal-status repair misses. This is directly relevant to LLM-based optimization modeling and could inform stronger verification and evaluation pipelines, though it does not advance LLM evolutionary search itself.
+
 
 #### 2026-12-22 (2 papers)
 
