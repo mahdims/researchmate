@@ -1,0 +1,2972 @@
+--- Page 1 ---
+Preprint
+EVOLUTIONARY-POTENTIAL-AWARE ITERATIVE
+PREFERENCE LEARNING FOR LLM-BASED
+AUTOMATIC HEURISTIC DESIGN
+Jiawei Xu1, Zhuo-Yong Huang2, Feng-Feng Wei2,∗, Wei-Neng Chen2
+1School of Software Engineering, South China University of Technology
+2School of Computer Science and Engineering, South China University of Technology
+1093178468david@gmail.com, huangzhuoyong2022@163.com
+fengfeng scut@163.com, cschenwn@scut.edu.cn
+ABSTRACT
+Automatic Heuristic Design (AHD) uses large language models (LLMs) to con-
+struct heuristics for complex optimization problems. Existing LLM adaptation
+methods largely learn from the immediate performance of generated heuris-
+tics, overlooking the longer-term evolutionary potential revealed by their descen-
+dants. Search trees naturally preserve parent–descendant relationships and the
+outcomes of subsequent exploration, providing preference supervision. We pro-
+pose an evolutionary-potential-aware iterative preference learning framework for
+LLM-based AHD that converts this information into search-feedback signals. Af-
+ter each MCTS expansion, newly observed descendants update the Evolutionary
+Potential Score (EPS) of their ancestors; pairwise order reversals in local rank-
+ings then yield search-feedback preference pairs. These pairs encode future search
+value and complement adjacent on-policy preferences for the immediate quality of
+newly generated candidates. We use both signals to fine-tune a local LLM through
+direct preference optimization. The updated LLM subsequently guides MCTS ex-
+ploration, closing the iterative search–learning loop. With shared operator weights
+and a quantized 7B model, MCTS-EPPL achieves the best LLM-based AHD re-
+sult in eight of nine ACO task–scale settings and converges rapidly across all four
+tasks. Code is available at https://github.com/xu-0502/MCTS-EPPL.
+1
+INTRODUCTION
+Complex optimization problems arise widely in logistics (Tresca et al., 2022), scheduling (Palacio
+et al., 2022), multimodal transportation (Pereira et al., 2021), and robotics (Tan et al., 2021). Their
+computational complexity and heterogeneous constraints often make practical solutions dependent
+on carefully designed heuristics, whose development requires substantial domain expertise and re-
+peated trial and error. Automatic Heuristic Design (AHD) seeks to automate this process. Although
+genetic-programming-based approaches and hyper-heuristics have achieved notable progress (Burke
+et al., 2009; 2013), their search spaces remain constrained by human-defined primitives and opera-
+tors. Recent advances in code-capable Large Language Models (LLMs) (Chen et al., 2021) offer a
+new opportunity to explore more open-ended heuristic spaces with less manual specification.
+Existing LLM-based AHD methods either improve fixed-model search through evolution, reflec-
+tion, heuristic-set search, or MCTS (Liu et al., 2024; Ye et al., 2024; Liu et al., 2026a; Zheng et al.,
+2025), or adapt local models using reinforcement learning and performance-ranked preferences (Su-
+rina et al., 2025; Huang et al., 2025b; Liu et al., 2025). Related systems such as FunSearch and Al-
+phaEvolve combine LLM generation with evolutionary search and executable evaluation (Romera-
+Paredes et al., 2024; Novikov et al., 2025). Yet model-adaptation methods largely learn from imme-
+diate performance or ranking, leaving descendant evidence in an MCTS tree underused. A complete
+discussion of these directions is provided in Appendix A.
+∗Corresponding author.
+1
+arXiv:2612.37335v1  [cs.AI]  22 Dec 2026
+
+
+--- Page 2 ---
+Immediate performance is an incomplete measure of a heuristic’s search value: a modest parent may
+yield strong descendants, whereas a competitive parent may not. An AHD tree naturally records
+these parent–descendant relationships, so later expansions can retrospectively revise how promising
+earlier heuristics appear. MCTS-DPO (Xie et al., 2024) and SVPO (Chen et al., 2024) show that
+tree-search outcomes can provide model-learning signals. The Evolutionary Potential Score (EPS)
+summarizes observed descendant evidence as a proxy for search potential. While Clade-AHD (Lai
+et al., 2026) uses descendant evidence to guide search selection, MCTS-EPPL uses it to construct
+preference pairs for updating the generator. CALM (Huang et al., 2025b) and EvoTune (Surina et al.,
+2025) also adapt a model during heuristic search. MCTS-EPPL combines immediate-performance
+preferences with descendant-induced EPS ranking reversals for DPO.
+Building on this observation, we propose Monte Carlo Tree Search-Guided Evolutionary-Potential-
+Aware Iterative Preference Learning (MCTS-EPPL), an iterative search–learning framework built
+upon MCTS-AHD. Adjacent on-policy preferences capture the immediate quality of newly gen-
+erated candidates, whereas search-feedback preferences capture an ancestor’s future search value
+through descendant-induced reversals in pairwise EPS order. These complementary signals fine-tune
+a local LLM through DPO, after which the updated model continues MCTS exploration. Experi-
+ments on multiple NP-hard combinatorial optimization tasks show that MCTS-EPPL outperforms
+comparable local-model baselines and representative AHD methods powered by stronger commer-
+cial LLM APIs.
+Our main contributions are summarized as follows: (1) we propose MCTS-EPPL, which integrates
+Monte Carlo tree search with continual preference optimization of a locally trainable LLM; (2)
+we design a preference-oriented expansion strategy that, under a fixed evaluation budget, gener-
+ates multiple comparable candidates under shared operator contexts; (3) we introduce EPS and an
+evolutionary-potential-aware preference mechanism that converts subtree-induced pairwise ranking
+reversals into search-feedback preferences while jointly exploiting adjacent on-policy performance
+preferences.
+2
+PRELIMINARIES
+2.1
+MONTE CARLO TREE SEARCH FOR AUTOMATIC HEURISTIC DESIGN
+Monte Carlo Tree Search (MCTS) incrementally constructs a search tree by balancing the exploita-
+tion of promising nodes and the exploration of insufficiently visited ones. In MCTS-AHD (Zheng
+et al., 2025), the root nr is a virtual node, while each non-root node n stores an executable heuristic
+hn ∈H, its linguistic description, a quality value Q(n), and a visit count N(n). The tree is ini-
+tialized using actions i1 and e1, and then repeatedly performs selection, expansion, simulation, and
+backpropagation until the evaluation budget T is exhausted.
+LLM-based Actions: MCTS-AHD employs six prompt-based actions, each containing the task de-
+scription, predefined algorithmic framework, and key-function specifications; actions other than i1
+additionally use existing heuristics and their descriptions. Action i1 initializes a heuristic; e1 com-
+bines heuristics from different root subtrees; and e2 improves a parent using an elite reference.
+Action m1 modifies mechanisms or structure, whereas m2 refines parameters. Action s1 integrates
+useful designs along the selected root path. Complete prompts are provided in Appendix F.
+Selection: Starting from the root, MCTS-AHD recursively selects the child with the largest Upper
+Confidence Bound for Trees (UCT) value:
+UCT(c) = Q(c) −qmin
+qmax −qmin
++ λt
+√︄
+ln(N(n) + 1)
+N(c)
+,
+(1)
+where c ∈Children(n), and qmax and qmin are the maximum and minimum quality values observed
+during search. The first term favors high-quality nodes, while the second encourages the exploration
+of less frequently visited nodes. The exploration factor decays linearly as
+λt = λ0
+T −t
+T
+,
+(2)
+where t is the number of completed heuristic evaluations and λ0 is the initial exploration factor.
+2
+
+
+--- Page 3 ---
+Progressive Widening: MCTS-AHD allows previously expanded nodes to acquire additional chil-
+dren through progressive widening. A node n can be expanded again when
+⌊N(n)α⌋≥|Children(n)| ,
+(3)
+where α controls how the branching factor grows with the visit count. When this condition is satis-
+fied, e1 is applied to the virtual root and e2 is applied to a non-root node.
+Expansion: For regular expansion, MCTS-AHD applies e2, m1, m2, and s1 to the selected leaf
+node. If each mutation action generates k candidates and e2 and s1 each generate one candidate, the
+expansion produces 2k + 2 new heuristics.
+Simulation: Instead of performing stochastic rollouts, MCTS-AHD directly executes each generated
+heuristic h on a task-specific evaluation dataset D. Its evaluated performance g(h) is assigned to the
+corresponding leaf node nℓ:
+Q(nℓ) ←g(h),
+N(nℓ) ←1.
+(4)
+The evaluation results are also used to update the global quality bounds and the elite heuristic set.
+Backpropagation: After leaf evaluation, quality and visit statistics are propagated toward the root.
+For each node n on the selected ancestor path,
+Q(n) ←
+max
+c∈Children(n) Q(c),
+N(n) ←
+∑︂
+c∈Children(n)
+N(c).
+(5)
+Thus, an internal node records the best quality among its children and the sum of their visit counts.
+2.2
+DIRECT PREFERENCE OPTIMIZATION
+Direct Preference Optimization (DPO) optimizes a language model directly from preference pairs
+without training a separate reward model (Rafailov et al., 2023). In algorithm discovery, evalua-
+tion results collected during search can be converted into preference supervision, as adopted by
+EvoTune (Surina et al., 2025) and Fine-tuning Large Language Model for Automated Algorithm
+Design (Liu et al., 2025). Let πθ(y | x) denote the trainable policy and πref(y | x) a fixed reference
+policy initialized from the base model.
+A preference dataset is represented as
+Dpref =
+{︁(︁
+xi, y+
+i , y−
+i
+)︁}︁M
+i=1 ,
+(6)
+where y+
+i and y−
+i
+are respectively the preferred and rejected algorithms under the same prompt
+xi. In automated algorithm design, their ordering is typically determined by evaluated program
+performance.
+Given preference pairs, the model is optimized using the standard DPO loss:
+LDPO(θ) = −E(x,y+,y−)∼Dpref
+[︃
+log σ
+(︃
+β
+[︃
+log πθ(y+ | x)
+πref(y+ | x) −log πθ(y−| x)
+πref(y−| x)
+]︃)︃]︃
+.
+(7)
+Here, σ(·) is the sigmoid function. Minimizing this loss increases the relative likelihood of the
+preferred algorithm while regularizing the policy with respect to the reference model.
+3
+METHODOLOGY
+3.1
+OVERVIEW
+We propose MCTS-EPPL, an iterative framework that couples MCTS-based heuristic search with
+continual preference optimization of a local LLM. Each expansion yields two complementary learn-
+ing signals: comparisons among co-generated candidates identify immediate quality, while descen-
+dant evidence retrospectively assesses future search value. MCTS statistics separately direct sub-
+sequent node selection. Following MCTS-AHD (Zheng et al., 2025), the root is a virtual node,
+while each non-root node v stores a complete heuristic hv, together with its linguistic description or
+3
+
+
+--- Page 4 ---
+Preference-Oriented MCTS Expansion
+Root
+e1×4
+①Selection
+②Expansion
+③Simulation
+④Dual feedback 
+backpropagation
+f1
+Progressive 
+Widening
+Preference Pair Construction
+On-policy Pairs
+Ind1
+Ind2
+Ind3
+Ind4
+Objective Value: f1<f2<f3<f4
+Individual: Ind1≺Ind2≺Ind3≺Ind4
+≺
+≺
+≺
+Pair1
+Pair2
+Pair3
+≺
+≺
+≺
+Before expansion
+IF ranking
+≺
+≺
+≺
+After expansion
+Search Feedback Preference Pairs
+EPS ranking
+Pair4
+f2
+f3
+f4
+chosen
+rejected
+Tree-Augmented Completion Pairs
+If strict preference unavailable
+…
+Sample from 
+node_set
+Current 
+candidate
+m1×4
+e2×4
+s1×4
+After each parent-node expansion
+Local LLM 
+Heuristic Generator
+Preference Learning
+On-policy Pairs
+……
+Preference Data Pool
+Tree-Augmented Completion Pairs
+……
+prompt
+Update Local LLM
+DPO Fine-tuning
+……
+chosen rejected
+Search Feedback Preference Pairs
+Figure 1: Overview of MCTS-EPPL. The local LLM generates multiple heuristic candidates during
+MCTS expansion. Adjacent candidates in the immediate-fitness ranking form on-policy preference
+pairs, while descendant-induced reversals in pairwise EPS order are converted into search-feedback
+preference pairs. Both types of preferences are used for DPO fine-tuning, after which the updated
+model continues MCTS search on the existing tree. The illustrated rankings follow the minimization
+convention.
+thought, executable implementation, direction-normalized immediate objective value f(hv), MCTS
+quality value Q(v), and visit count N(v). We further associate each node with an Evolutionary
+Potential Score (EPS) that characterizes its potential according to the outcomes of its generated de-
+scendants. The objective f is unchanged for minimization tasks and negated for maximization tasks,
+so smaller values consistently indicate better performance, whereas Q(v) is a separate node-level
+MCTS utility used for selection and backpropagation, with larger values indicating more promising
+nodes.
+As illustrated in Figure 1, MCTS selects a node for expansion, after which the local LLM generates
+multiple candidate heuristics under a shared operator context. Candidate evaluation updates MCTS
+statistics for subsequent node selection and updates the EPS values of affected ancestors. Compar-
+isons of adjacent candidates in the immediate-objective ranking produce on-policy preferences for
+immediate quality, whereas reversals in pairwise EPS order produce search-feedback preferences
+for future search value and DPO fine-tuning.
+3.2
+PREFERENCE-ORIENTED MCTS EXPANSION
+MCTS-EPPL retains the node-selection and progressive-widening mechanisms of MCTS-
+AHD (Zheng et al., 2025), but modifies the expansion stage to produce multiple comparable can-
+didates under the same input context. This controlled context makes preference comparisons at-
+tributable to generated heuristics rather than to prompt variation. For a parent node selected through
+regular MCTS selection, only one operator is applied per expansion. Let
+O = {e2, m1, m2, s1}
+(8)
+be the operator set, and let wo denote the weight of operator o ∈O. Its sampling probability, which
+controls the frequency of each evolutionary direction, is
+P(o) =
+wo
+∑︁
+o′∈O wo′ .
+(9)
+After selecting an operator, the current policy independently samples n candidate heuristics using
+the same parent, operator, and input prompt; for e2, all candidates in the same expansion addition-
+4
+
+
+--- Page 5 ---
+ally share the same reference heuristic. All candidates are evaluated, and at most the ksave valid
+candidates with the smallest f(h) values are inserted into the MCTS tree, where
+1 ≤ksave ≤n.
+(10)
+Other valid candidates do not participate in subsequent MCTS selection, but their generation and
+evaluation records remain available for EPS computation and preference construction.
+When progressive widening is triggered, the operator logic follows MCTS-AHD: e1 is applied to
+the virtual root, whereas e2 is applied to a non-root node. The current policy likewise samples
+n candidate heuristics under the same input context, but only the valid candidate with the small-
+est f(h) is retained, preserving the one-child widening behavior of MCTS-AHD. The remaining
+valid candidates are still used for EPS computation and preference construction. After evaluation,
+dual-feedback backpropagation updates the MCTS statistics Q and N along the ancestor path and
+recomputes the EPS values of affected nodes.
+3.3
+EVOLUTIONARY POTENTIAL SCORE
+The immediate objective value f(h) measures only the current quality of a heuristic and may not
+reflect its ability to generate strong descendants. We therefore define EPS by aggregating descendant
+performance across different generation depths. Let Gt denote all valid candidate records u generated
+up to search step t, including those not retained by the top-ksave rule, where hu denotes the heuristic
+stored in record u. We exclude a candidate from EPS computation if f(hu) is identical to that of its
+parent heuristic or, when generated by e2, identical to that of the reference heuristic.
+For a node v, its remaining descendant records at depth ℓare
+Dt
+ℓ(v) = {u ∈Gt | distgen(v, u) = ℓ} ,
+(11)
+where distgen(v, u) is the distance defined by the recorded generation relationships. EPS therefore
+considers all eligible generated heuristics rather than only formal tree nodes.
+The maximum observed descendant depth is
+Dt(v) = max
+{︁
+ℓ: Dt
+ℓ(v)̸ = ∅
+}︁
+.
+(12)
+At each depth, the best and average descendant objective values are combined:
+St
+ℓ(v) = αEPS
+min
+u∈Dt
+ℓ(v) f(hu) + (1 −αEPS)
+1
+|Dt
+ℓ(v)|
+∑︂
+u∈Dt
+ℓ(v)
+f(hu),
+(13)
+where αEPS ∈[0, 1] balances the best and average descendant objective values at each depth.
+The EPS of node v is defined as
+EPSt(v) =
+⎧
+⎪
+⎨
+⎪
+⎩
+∑︁Dt(v)
+ℓ=1
+β ℓ−1
+EPSSt
+ℓ(v)
+∑︁Dt(v)
+ℓ=1
+β ℓ−1
+EPS
+,
+Dt(v) ≥1,
+f(hv),
+Dt(v) = 0,
+(14)
+where βEPS ∈(0, 1] discounts distant descendants, following the depth-attenuated credit assign-
+ment used in Clade-AHD (Lai et al., 2026). Under the direction-normalized objective convention, a
+smaller EPS indicates stronger evolutionary potential; if no eligible descendant exists, EPS reduces
+to the immediate objective value f(hv) of the heuristic stored at the node. A strong descendant can
+lower an initially weaker ancestor’s EPS below that of a comparable peer, reversing their local rank-
+ing. This reversal signals that new descendant evidence has changed which heuristic we prefer based
+on its estimated evolutionary potential.
+Unlike Q, which backpropagates the best child quality for UCT node selection, EPS combines de-
+scendant evidence across generation depths. Even with αEPS = 1, it aggregates the best value at
+each depth rather than retaining only one best descendant. EPS ranking reversals produce prefer-
+ence pairs for DPO updates of the generator, linking tree feedback to model parameters.
+5
+
+
+--- Page 6 ---
+3.4
+ON-POLICY PREFERENCE PAIR CONSTRUCTION
+On-policy preference pairs are constructed from candidates generated by the current model during
+the same node expansion. Because they share the parent, operator, and input prompt, their objective
+values f(h) are directly comparable. All valid candidates are ranked, including those not retained as
+MCTS nodes. We construct pairs only between adjacent candidates in this ranking, rather than enu-
+merating all pairwise combinations. For each adjacent pair with different f(h) values, the candidate
+with the smaller value is chosen and the other rejected, forming a DPO example with their shared
+prompt. Adjacent ties establish no strict preference, and invalid candidates are excluded.
+Search-Tree-Augmented Completion for On-Policy Candidates.
+For a current on-policy candi-
+date without a strict local preference (invalid or tied), we use it as rejected and retrieve a distinguish-
+able tree response from the elite set node set as chosen. After excluding the parent, current can-
+didate, e2 reference, objective ties, and duplicate code, eligible responses are rank-sampled to favor
+better objective values. Stochastic sampling avoids repeatedly selecting the global best response and
+promotes diverse competitive patterns while retaining a bias toward high-quality heuristics, thereby
+reducing premature concentration on one heuristic family. A strictly better response is preferred;
+otherwise, a different-objective elite response provides a diversity-oriented alternative rather than a
+strict performance preference. The pair uses the current expansion prompt. Appendix E.4 gives the
+complete eligibility and sampling rules.
+3.5
+SEARCH-FEEDBACK PREFERENCE PAIR CONSTRUCTION
+On-policy preferences compare the immediate quality of new candidates. Search-feedback prefer-
+ences use descendants to assess the future search value of existing heuristics. Before expansion,
+we record the EPS ranking of each affected ancestor among nodes sharing its input prompt. After
+evaluating the candidates, we recompute EPS along the ancestor path and update these rankings.
+We construct a preference pair only when two nodes strictly reverse order. We choose the node with
+the lower updated EPS and reject the other. A tie before or after expansion yields no pair, nor does
+a change in rank that preserves the nodes’ relative order. For example, if the pre-expansion order is
+1 ≺2 ≺3 ≺4, the post-expansion order 2 ≺1 ≺3 ≺4 yields only 2 ≺1, whereas 2 ≺3 ≺1 ≺4
+yields 2 ≺1 and 3 ≺1. Such reversals reveal how further exploration revises earlier preferences
+between heuristics. MCTS-EPPL uses these revised preferences in DPO to train the generator to
+favor heuristics whose evolutionary potential becomes apparent as search progresses.
+3.6
+ITERATIVE PREFERENCE LEARNING
+After each parent-node expansion, the system collects the on-policy and search-feedback preference
+pairs generated since the previous model update. When the resulting training set is non-empty, the
+local model is fine-tuned using DPO. To reduce the computational and memory costs of continual
+training, we employ LoRA-based parameter-efficient fine-tuning, keeping the base-model param-
+eters frozen and updating only the LoRA adapter weights, consistent with CALM (Huang et al.,
+2025b).
+After fine-tuning, the updated LoRA weights are loaded into the local heuristic generator. The exist-
+ing MCTS tree is preserved together with its node relationships, candidate records, and descendant
+information. The updated model then continues heuristic generation and tree expansion, forming the
+iterative search–learning process shown in Figure 1.
+4
+EXPERIMENTS
+4.1
+EXPERIMENTAL SETUP
+Optimization Problems.
+We evaluate MCTS-EPPL on four representative NP-hard combinato-
+rial optimization problems: the Orienteering Problem (OP), Capacitated Vehicle Routing Problem
+(CVRP), Multiple Knapsack Problem (MKP), and Traveling Salesman Problem (TSP). OP, CVRP,
+and MKP are evaluated under the Ant Colony Optimization (ACO) framework, where the LLM
+designs task-specific heuristic measures for guiding solution construction (Dorigo et al., 2006; Ye
+6
+
+
+--- Page 7 ---
+Table 1: ACO-based heuristic performance on OP, CVRP, and MKP (mean of three runs). Arrows indicate the
+better direction; gray marks the best LLM-based AHD result and bold the best overall result in each column.
+OP
+CVRP
+MKP
+N = 50
+N = 100
+N = 200
+N = 50
+N = 100
+N = 200
+N = 100
+N = 200
+N = 500
+Methods
+Obj.↑
+Obj.↑
+Obj.↑
+Obj.↓
+Obj.↓
+Obj.↓
+Obj.↑
+Obj.↑
+Obj.↑
+ACO
+14.808
+29.100
+49.402
+11.422
+18.871
+34.855
+22.714
+40.681
+95.486
+DeepACO
+14.438
+29.490
+51.829
+8.899
+14.884
+26.973
+23.086
+41.973
+101.067
+LLM-based AHD: GPT-4o-mini
+EoH
+14.694
+29.921
+52.768
+9.478
+15.721
+28.026
+22.951
+42.097
+102.771
+ReEvo
+14.901
+30.481
+52.944
+9.682
+16.084
+28.593
+22.587
+41.287
+99.962
+MCTS-AHD
+14.436
+29.503
+53.064
+9.811
+15.703
+27.645
+22.907
+41.832
+102.684
+CALM
+14.944
+30.558
+52.821
+9.397
+15.648
+28.244
+23.012
+42.118
+102.743
+LLM-based AHD: Qwen2.5-7B-Instruct-INT4
+EoH
+14.896
+30.478
+55.179
+9.224
+15.812
+28.351
+23.180
+42.126
+102.887
+ReEvo
+14.812
+30.529
+55.217
+10.219
+16.982
+29.503
+22.926
+42.093
+102.996
+MCTS-AHD
+14.716
+30.503
+55.146
+9.231
+15.618
+27.672
+23.067
+42.214
+103.074
+Local-model adaptation (with fine-tuning)
+EvoTune
+14.236
+29.831
+53.417
+9.985
+16.898
+29.551
+22.325
+40.571
+99.720
+CALM
+14.982
+30.641
+55.613
+9.561
+16.164
+28.736
+23.017
+42.024
+102.331
+MCTS-EPPL (Ours)
+15.022
+30.825
+55.763
+9.213
+15.464
+27.161
+23.153
+42.394
+103.530
+et al., 2023). TSP is evaluated under the Guided Local Search (GLS) framework, where the gener-
+ated heuristic constructs the knowledge-guided penalty matrix used by KGLS (Voudouris & Tsang,
+1999; Arnold & S¨orensen, 2019). Detailed task definitions and instance distributions are provided
+in Appendix B.
+Baselines.
+We compare MCTS-EPPL with ACO (Dorigo et al., 2006), DeepACO (Ye et al., 2023),
+EoH (Liu et al., 2024), ReEvo (Ye et al., 2024), MCTS-AHD (Zheng et al., 2025), EvoTune (Surina
+et al., 2025), and CALM (Huang et al., 2025b). EvoTune reports TSP-GLS but not ACO-guided
+heuristics, so we rerun it under our common protocol (Surina et al., 2025). EvoTune uses a budget
+of 22,400 outputs and updates every 400 iterations. Under our 1,000-evaluation budget, we generate
+four candidates per iteration instead of eight, matching CALM and MCTS-EPPL. The search ends
+before iteration 400, so we update EvoTune every iteration for one DPO epoch instead of two.
+For TSP-GLS, we additionally compare VRP-DACT (Ma et al., 2021), NeuOpt (Ma et al., 2023),
+NeuralGLS (Sui et al., 2024), and GNNGLS (Hudson et al., 2022). All LLM-based AHD methods
+use the same seed heuristics, heuristic-evaluation datasets, and task-specific solver configurations;
+the fixed heuristic interfaces and solver settings are detailed in Appendix C.
+Heuristic Selection and Testing.
+Following the single-output evaluation convention of MCTS-
+AHD and CALM (Zheng et al., 2025; Huang et al., 2025b), each independent search run returns
+exactly one heuristic: the best-so-far candidate according to its objective on the fixed heuristic-
+evaluation dataset D. This selection is completed before any test instance is accessed. The returned
+heuristic is then evaluated on each corresponding test set, and results are averaged over the three
+independently returned heuristics.
+Implementation Settings.
+We use an INT4-quantized Qwen2.5-7B-Instruct model as the local
+heuristic generator (Qwen Team, 2024). DPO fine-tuning is performed using the Unsloth frame-
+work (Han et al., 2023) with LoRA adapters (Hu et al., 2022), updating approximately 1.05% of the
+model’s parameters; detailed training and inference settings are provided in Appendix E.
+On all four tasks, we assign weights 1:2:2:1 to e2, m1, m2, and s1, respectively. We sample m1
+and m2 with probability 1/3 each and e2 and s1 with 1/6 each. Each regular expansion uses one
+operator to generate n = 4 candidates and retains up to ksave = 2 of the best valid candidates.
+Progressive widening uses e1 at the virtual root and e2 elsewhere, retaining at most one valid child.
+Appendix I.8 compares alternative weights. We set αEPS = 1.0 and βEPS = 0.8.
+7
+
+
+--- Page 8 ---
+0
+200
+400
+600
+800
+1000
+Heuristic evaluations
+8
+9
+10
+11
+12
+13
+14
+15
+16
+Objective
+(a) CVRP
+650
+700
+750
+8.5
+9.0
+9.5
+0
+200
+400
+600
+800
+1000
+Heuristic evaluations
+22.0
+22.1
+22.2
+22.3
+22.4
+22.5
+22.6
+Objective
+(b) MKP
+650
+700
+750
+22.40
+22.45
+22.50
+0
+200
+400
+600
+800
+1000
+Heuristic evaluations
+12.0
+12.5
+13.0
+13.5
+14.0
+14.5
+15.0
+15.5
+Objective
+(c) OP
+650
+700
+750
+14.6
+14.8
+15.0
+0
+200
+400
+600
+800
+1000
+Heuristic evaluations
+10.58
+10.59
+10.60
+10.61
+10.62
+10.63
+10.64
+10.65
+Objective
+(d) TSP-GLS
+650
+700
+750
+10.586
+10.588
+10.590
+10.592
+10.594
+CALM-gpt-4o-mini
+CALM-Qwen2.5-7B
+EoH
+MCTS-AHD
+ReEvo
+MCTS-EPPL
+Figure 2: Convergence curves over heuristic evaluations for (a) CVRP, (b) MKP, (c) OP, and (d)
+TSP-GLS, averaged over three independent runs. Shaded bands show standard deviations, and insets
+highlight the late-evaluation region. Higher objectives are better for MKP and OP; lower objectives
+are better for CVRP and TSP-GLS.
+Table 2: TSP-GLS mean optimality gaps (%) over
+three independent runs; lower values are better.
+TSP-GLS
+Methods
+N = 100
+N = 200
+N = 500
+Optimal
+0.0000%
+0.0000%
+0.0000%
+KGLS
+0.0034%
+0.2270%
+0.9578%
+NCO methods with the GLS general framework
+VRP-DACT
+1.7943%
+91.9267%
+–
+NeuOpt
+0.2950%
+0.9152%
+–
+NeuralGLS∗
+0.4700%∗3.6220%∗
+–
+GNNGLS∗
+0.7050%∗3.5220%∗
+–
+LLM-based AHD: GPT-4o-mini
+EoH
+0.0065%
+0.2025%
+0.9534%
+ReEvo
+0.0076%
+0.2210%
+0.9993%
+MCTS-AHD
+0.0060%
+0.2106%
+0.9495%
+CALM
+0.0082%
+0.2399%
+0.9132%
+LLM-based AHD: Qwen2.5-7B-Instruct-INT4
+EvoTune
+0.0092%
+0.2575%
+0.9804%
+CALM
+0.0063%
+0.2165%
+0.8956%
+MCTS-EPPL
+0.0055%
+0.2103%
+0.8469%
+∗Values follow the corresponding ReEvo comparison.
+We initialize the virtual root with NI = 4 child
+nodes, each representing one heuristic. We set the
+initial exploration coefficient to λ0 = 0.1 and
+the progressive-widening coefficient to αPW =
+0.25.
+The maximum evaluation time for each heuris-
+tic is 60 seconds. For all problems and all
+LLM-based AHD methods, the total heuristic-
+evaluation budget is fixed to T = 1000.
+4.2
+OVERALL PERFORMANCE
+ACO-Based
+Heuristic
+Design.
+Under
+the
+local-model setting, MCTS-EPPL achieves the
+best overall result in five of the nine task–scale
+settings and the best LLM-based AHD result
+in eight of nine (Table 1). MCTS-EPPL out-
+performs all GPT-4o-mini-based AHD baselines
+across all nine settings. Its best overall results
+cover all OP scales and MKP with N = 200 and
+N = 500. DeepACO remains strongest across
+the three CVRP scales, whereas the Qwen2.5-
+7B-based EoH variant attains the best overall re-
+sult on MKP with N = 100.
+Search Convergence.
+Figure 2 indicates gains
+in both early-search efficiency and late-stage solution quality. MCTS-EPPL improves rapidly early
+in search and continues to improve after most competing methods plateau. By the late stage, it attains
+the lowest mean CVRP objective and the highest mean OP objective. EoH, ReEvo, and MCTS-AHD
+use GPT-4o-mini via API; CALM is evaluated with both GPT-4o-mini and the locally deployed
+Qwen2.5-7B-Instruct-INT4 model, which is also used by MCTS-EPPL. Figure 2 reports the same
+convergence view across all four tasks.
+GLS-Based Heuristic Design.
+Table 2 shows that MCTS-EPPL outperforms CALM and Evo-
+Tune at all three TSP scales. Its gaps are 0.0055%, 0.2103%, and 0.8469%, compared with Evo-
+Tune’s 0.0092%, 0.2575%, and 0.9804%, respectively. MCTS-EPPL achieves the best LLM-based
+result at N = 100 and N = 500, and ranks second at N = 200, behind EoH (0.2025%). At
+N = 500, it also yields the lowest gap among all compared methods except the Optimal reference.
+Search-Feedback Signals.
+Replacing Q with EPS improves mean performance on OP and CVRP
+(Table I.7). Only the feedback signal changes in this comparison. MCTS-EPPL also outperforms
+8
+
+
+--- Page 9 ---
+0
+200
+400
+600
+800
+1000
+Heuristic evaluation
+0
+20
+40
+60
+80
+Pair share within segment (%)
+66.4%
+19.2%
+14.4%
+26.6% of completion pairs:
+chosen performs worse than rejected
+0.5
+0.8
+1
+βEPS
+0
+0.5
+1
+αEPS
+54.4
+54.8
+55.2
+55.6
+56.0
+56.4
+Objective value
+(a)
+(b)
+(c)
+On-policy preference pair
+Tree-augmented completion pair
+Search-feedback preference pair
+Figure 3: Preference-pair composition and EPS sensitivity on OP-ACO. Panels (a) and (b) show
+stage-wise and overall pair composition; panel (c) shows EPS sensitivity. In (b), the darker com-
+pletion slice marks the 26.6% of completion pairs whose chosen heuristic performs worse than the
+rejected heuristic in the immediate evaluation. Results are averaged over three runs.
+MCTS+DPO at comparable preference-pair counts (Table I.8). At the same evaluation budget,
+MCTS-EPPL achieves a better final mean search objective than MCTS+DPO on all four tasks (Fig-
+ure I.2). On CVRP, it improves over CALM with larger Qwen backbones (Figure I.6). Less frequent
+DPO updates shorten CVRP search time at a small cost in solution quality (Figure I.3). Appendix I
+reports ten-run statistical tests, checkpoint comparisons, and training stability diagnostics.
+4.3
+ABLATION STUDY
+We conduct ablation experiments on OP-
+ACO to examine the contributions of the
+preference-learning components, the num-
+ber of retained candidates, and the operator-
+weight configuration (Table 3). All reported
+relative gaps are averaged over five indepen-
+dent runs.
+Learning and Preference Components.
+Among these components, removing DPO
+yields the largest mean gap (2.277%), ex-
+ceeding that of search-only MCTS-AHD
+(1.634%). Removing on-policy pairs, tree-
+augmented completion, and search-feedback
+pairs yields gaps of 1.127%, 0.503%, and
+0.695%, respectively. These results high-
+light the contribution of iterative model
+adaptation and the complementary roles of
+the preference signals. Among completion
+pairs, 26.6% favor a heuristic with worse im-
+mediate performance (Figure 3), providing
+supervision beyond immediate quality.
+Table 3: OP-ACO ablations over five runs. Gap measures
+the mean percentage loss relative to the shared 1:2:2:1 con-
+figuration. SD is the standard deviation of run-level gaps in
+percentage points.
+Ablation
+Setting
+Gap (%)↓
+SD
+Learning and preference components
+MCTS-EPPL (full)
+All components
+0.000% 0.647%
+w/o on-policy pairs
+Removed
+1.127% 1.360%
+w/o tree-augmented completion Removed
+0.503% 1.071%
+w/o search-feedback pairs
+Removed
+0.695% 0.833%
+w/o DPO
+No fine-tuning
+2.277% 1.597%
+MCTS-AHD
+Search-only
+1.634% 1.300%
+Retained candidates
+ksave = 1
+Shared weights
+0.650% 0.958%
+ksave = 2
+Reference
+0.000% 0.647%
+ksave = 4
+Shared weights
+2.355% 2.790%
+Operator weights
+Shared weights
+1 : 2 : 2 : 1
+0.000% 0.647%
+Alternative
+4 : 2 : 1 : 1
+0.193% 0.268%
+Uniform weights
+1 : 1 : 1 : 1
+0.471% 0.655%
+w/o e2
+0 : 2 : 2 : 1
+1.839% 1.397%
+w/o m1
+1 : 0 : 2 : 1
+0.901% 1.067%
+w/o m2
+1 : 2 : 0 : 1
+1.358% 1.408%
+w/o s1
+1 : 2 : 2 : 0
+1.187% 0.873%
+Number of Retained Candidates.
+With the shared weights, ksave = 2 performs best. Retain-
+ing one or four candidates yields gaps of 0.650% and 2.355%; the latter also raises SD to 2.790
+percentage points versus 0.647 for the reference. Two candidates give the lowest mean gap and SD.
+Operator Weights.
+The shared weights 1:2:2:1 follow MCTS-AHD (Zheng et al., 2025). In five
+OP runs, 4:2:1:1 and uniform weights trail by 0.193% and 0.471%. Removing e2 yields the largest
+gap (1.839%), followed by m2 (1.358%), s1 (1.187%) and m1 (0.901%). In Figure I.5(a), shared
+weights lead on MKP and TSP, 4:2:1:1 on OP, and uniform weights on CVRP. The 1:2:2:1 setting
+has the highest mean relative gain across the four tasks.
+9
+
+
+--- Page 10 ---
+Sensitivity to EPS Parameters.
+Figure 3(c) favors αEPS = 1 and βEPS = 0.8. The former selects
+the best descendant instead of averaging descendant objectives; the latter discounts deeper evidence.
+Across tested αEPS values, βEPS = 1 performs worse than smaller values.
+Computational Cost.
+Search takes 1.44 hours for CALM, 3.18 for MCTS-EPPL, and 13.25 for
+EvoTune on the same hardware. Table I.9 in the appendix reports mean/peak incremental fine-tuning
+memory of 2.1/2.5, 2.2/2.7, and 3.9/6.2 GB in the same order.
+5
+CONCLUSION
+MCTS-EPPL uses the search tree to guide exploration and train the heuristic generator. On-policy
+comparisons capture immediate quality, while changes in ancestor rankings reveal which heuristics
+lead to stronger descendants. Across a range of combinatorial optimization tasks and problem sizes,
+MCTS-EPPL finds high-quality solutions and makes rapid gains early in the search. Ablation studies
+further show that combining immediate performance with feedback from descendants helps the
+generator produce more effective heuristics.
+REFERENCES
+Florian Arnold and Kenneth S¨orensen. Knowledge-guided local search for the vehicle routing prob-
+lem. Computers & Operations Research, 105:32–46, 2019. doi: 10.1016/j.cor.2019.01.002.
+Edmund K Burke, Mathew R Hyde, Graham Kendall, Gabriela Ochoa, Ender Ozcan, and John R
+Woodward. Exploring hyper-heuristic methodologies with genetic programming. In Compu-
+tational intelligence: Collaboration, fusion and emergence, pp. 177–201. Springer, 2009. doi:
+10.1007/978-3-642-01799-5 6.
+Edmund K Burke, Michel Gendreau, Matthew Hyde, Graham Kendall, Gabriela Ochoa, Ender
+¨Ozcan, and Rong Qu. Hyper-heuristics: A survey of the state of the art. Journal of the Oper-
+ational Research Society, 64(12):1695–1724, 2013. doi: 10.1057/jors.2013.71.
+Guoxin Chen, Minpeng Liao, Chengxi Li, and Kai Fan.
+Step-level value preference optimiza-
+tion for mathematical reasoning.
+In Findings of the Association for Computational Linguis-
+tics: EMNLP 2024, pp. 7889–7903, 2024.
+doi: 10.18653/v1/2024.findings-emnlp.463.
+URL
+https://aclanthology.org/2024.findings-emnlp.463/.
+Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, Henrique Ponde De Oliveira Pinto, Jared
+Kaplan, Harri Edwards, Yuri Burda, Nicholas Joseph, Greg Brockman, et al. Evaluating large
+language models trained on code. arXiv preprint arXiv:2107.03374, 2021. URL https://arxiv.org/
+abs/2107.03374v2.
+Marco Dorigo, Mauro Birattari, and Thomas Stutzle. Ant colony optimization. IEEE computational
+intelligence magazine, 1(4):28–39, 2006. doi: 10.1109/MCI.2006.329691.
+Daniel Han, Michael Han, and Unsloth Team. Unsloth. https://github.com/unslothai/unsloth, 2023.
+Software repository; accessed 2026-09-03.
+Edward J Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Liang
+Wang, Weizhu Chen, et al. LoRA: Low-rank adaptation of large language models. In Interna-
+tional Conference on Learning Representations, 2022. URL https://openreview.net/forum?id=
+nZeVKeeFYf9.
+Chenyu Huang, Zhengyang Tang, Shixi Hu, Ruoqing Jiang, Xin Zheng, Dongdong Ge, Benyou
+Wang, and Zizhuo Wang. ORLM: A customizable framework in training large models for au-
+tomated optimization modeling. Operations Research, 73(6):2986–3009, 2025a. doi: 10.1287/
+opre.2024.1233.
+Ziyao Huang, Weiwei Wu, Kui Wu, Jianping Wang, and Wei-Bin Lee. CALM: Co-evolution of
+algorithms and language model for automatic heuristic design. arXiv preprint arXiv:2505.12285,
+2025b. URL https://arxiv.org/abs/2505.12285v1.
+10
+
+
+--- Page 11 ---
+Benjamin Hudson, Qingbiao Li, Matthew Malencia, and Amanda Prorok. Graph neural network
+guided local search for the traveling salesperson problem. In International Conference on Learn-
+ing Representations, 2022. URL https://openreview.net/forum?id=ar92oEosBIg.
+Juyong Jiang, Fan Wang, Jiasi Shen, Sungju Kim, and Sunghun Kim. A survey on large language
+models for code generation. ACM Transactions on Software Engineering and Methodology, 35
+(2):1–72, 2026. doi: 10.1145/3747588.
+Kezhao Lai, Yutao Lai, and Hai-Lin Liu. Beyond the node: Clade-level selection for efficient mcts
+in automatic heuristic design. arXiv preprint arXiv:2602.00549, 2026. URL https://arxiv.org/abs/
+2602.00549v2.
+Fei Liu, Xialiang Tong, Mingxuan Yuan, Xi Lin, Fu Luo, Zhenkun Wang, Zhichao Lu, and Qingfu
+Zhang. Evolution of heuristics: Towards efficient automatic algorithm design using large language
+model. arXiv preprint arXiv:2401.02051, 2024. URL https://arxiv.org/abs/2401.02051v3.
+Fei Liu, Rui Zhang, Xi Lin, Zhichao Lu, and Qingfu Zhang. Fine-tuning large language model for
+automated algorithm design. arXiv preprint arXiv:2507.10614, 2025. URL https://arxiv.org/abs/
+2507.10614v2.
+Fei Liu, Yilu Liu, Qingfu Zhang, Tong Xialiang, and Mingxuan Yuan. EoH-S: Evolution of heuristic
+set using LLMs for automated heuristic design. In Proceedings of the AAAI Conference on Arti-
+ficial Intelligence, volume 40, pp. 37090–37098, 2026a. doi: 10.1609/aaai.v40i43.41038. URL
+https://ojs.aaai.org/index.php/AAAI/article/view/41038.
+Fei Liu, Yiming Yao, Ping Guo, Zhiyuan Yang, Xi Lin, Zhe Zhao, Xialiang Tong, Kun Mao, Zhichao
+Lu, Zhenkun Wang, et al. A systematic survey on large language models for algorithm design.
+ACM Computing Surveys, 58(8):1–32, 2026b. doi: 10.1145/3787585.
+Yining Ma, Jingwen Li, Zhiguang Cao, Wen Song, Le Zhang, Zhenghua Chen, and Jing Tang.
+Learning to iteratively solve routing problems with dual-aspect collaborative transformer.
+In
+Advances in Neural Information Processing Systems, volume 34, pp. 11096–11107, 2021. URL
+https://proceedings.neurips.cc/paper/2021/file/5c53292c032b6cb8510041c54274e65f-Paper.pdf.
+Yining Ma, Zhiguang Cao, and Yeow Meng Chee. Learning to search feasible and infeasible regions
+of routing problems with flexible neural k-opt. In Advances in Neural Information Processing
+Systems, volume 36, pp. 49555–49578, 2023. URL https://proceedings.neurips.cc/paper files/
+paper/2023/hash/9bae70d354793a95fa18751888cea07d-Paper-Conference.pdf.
+Alexander Novikov, Ngˆan V˜u, Marvin Eisenberger, Emilien Dupont, Po-Sen Huang, Adam Zsolt
+Wagner, Sergey Shirobokov, Borislav Kozlovskii, Francisco JR Ruiz, Abbas Mehrabian, et al.
+AlphaEvolve: A coding agent for scientific and algorithmic discovery.
+arXiv preprint
+arXiv:2506.13131, 2025. URL https://arxiv.org/abs/2506.13131v1.
+Long Ouyang, Jeff Wu, Xu Jiang, Diogo Almeida, Carroll L Wainwright, Pamela Mishkin,
+Chong Zhang, Sandhini Agarwal, Katarina Slama, Alex Ray, et al.
+Training language mod-
+els to follow instructions with human feedback. In Advances in Neural Information Process-
+ing Systems, volume 35, 2022. URL https://proceedings.neurips.cc/paper files/paper/2022/hash/
+b1efde53be364a73914f58805a001731-Abstract.html.
+Jessica Coto Palacio, Yailen Mart´ınez Jim´enez, Leander Schietgat, Bart Van Doninck, and Ann
+Now´e. A q-learning algorithm for flexible job shop scheduling in a real-world manufacturing
+scenario. Procedia CIRP, 106:227–232, 2022. doi: 10.1016/j.procir.2022.02.183.
+Rafael HM Pereira, Marcus Saraiva, Daniel Herszenhut, Carlos Kaue Vieira Braga, and
+Matthew Wigginton Conway. r5r: Rapid realistic routing on multimodal transport networks with
+R5 in R. Findings, 2021. doi: 10.32866/001c.21262. URL https://doi.org/10.32866/001c.21262.
+Qwen Team. Qwen2.5 Technical Report, 2024. URL https://arxiv.org/abs/2412.15115v2. arXiv
+version 2.
+Rafael Rafailov, Archit Sharma, Eric Mitchell, Christopher D Manning, Stefano Ermon, and
+Chelsea Finn. Direct preference optimization: Your language model is secretly a reward model.
+In Advances in Neural Information Processing Systems, volume 36, pp. 53728–53741, 2023.
+doi: 10.52202/075280-2338.
+URL https://proceedings.neurips.cc/paper files/paper/2023/hash/
+a85b405ed65c6477a4fe8302b5e06ce7-Abstract-Conference.html.
+11
+
+
+--- Page 12 ---
+Bernardino Romera-Paredes, Mohammadamin Barekatain, Alexander Novikov, Matej Balog,
+M Pawan Kumar, Emilien Dupont, Francisco JR Ruiz, Jordan S Ellenberg, Pengming Wang, Omar
+Fawzi, et al. Mathematical discoveries from program search with large language models. Nature,
+625(7995):468–475, 2024. doi: 10.1038/s41586-023-06924-6.
+Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei Zhang,
+Mingchuan Zhang, YK Li, Yang Wu, et al.
+DeepSeekMath: Pushing the limits of mathe-
+matical reasoning in open language models.
+arXiv preprint arXiv:2402.03300, 2024.
+URL
+https://arxiv.org/abs/2402.03300v3.
+Jingyan Sui, Shizhe Ding, Boyang Xia, Ruizhi Liu, and Dongbo Bu. Neuralgls: learning to guide
+local search with graph convolutional network for the traveling salesman problem. Neural Com-
+puting and Applications, 36(17):9687–9706, 2024. doi: 10.1007/s00521-023-09042-6.
+Anja Surina, Amin Mansouri, Lars Quaedvlieg, Amal Seddas, Maryna Viazovska, Emmanuel Abbe,
+and Caglar Gulcehre. Algorithm discovery with llms: Evolutionary search meets reinforcement
+learning. arXiv preprint arXiv:2504.05108, 2025. URL https://arxiv.org/abs/2504.05108v4.
+Chee Sheng Tan, Rosmiwati Mohd-Mokhtar, and Mohd Rizal Arshad. A comprehensive review
+of coverage path planning in robotics using classical and heuristic algorithms. IEEE Access, 9:
+119310–119342, 2021. doi: 10.1109/ACCESS.2021.3108177.
+Giulia Tresca, Graziana Cavone, Raffaele Carli, Antonio Cerviotti, and Mariagrazia Dotoli. Au-
+tomating bin packing: A layer building matheuristics for cost effective logistics. IEEE Transac-
+tions on Automation Science and Engineering, 19(3):1599–1613, 2022. doi: 10.1109/TASE.2022.
+3177422.
+Christos Voudouris and Edward Tsang. Guided local search and its application to the traveling
+salesman problem. European journal of operational research, 113(2):469–499, 1999. doi: 10.
+1016/S0377-2217(98)00099-X.
+Yuxi Xie, Anirudh Goyal, Wenyue Zheng, Min-Yen Kan, Timothy P Lillicrap, Kenji Kawaguchi,
+and Michael Shieh. Monte carlo tree search boosts reasoning via iterative preference learning.
+arXiv preprint arXiv:2405.00451, 2024. URL https://arxiv.org/abs/2405.00451v2.
+Haoran Ye, Jiarui Wang, Zhiguang Cao, Helan Liang, and Yong Li. DeepACO: Neural-enhanced
+ant systems for combinatorial optimization.
+In Advances in Neural Information Processing
+Systems, volume 36, pp. 43706–43728, 2023.
+doi: 10.52202/075280-1895.
+URL https:
+//proceedings.neurips.cc/paper files/paper/2023/hash/883105b282fe15275991b411e6b200c5-
+Abstract-Conference.html.
+Haoran Ye, Jiarui Wang, Zhiguang Cao, Federico Berto, Chuanbo Hua, Haeyeon Kim, Jinkyoo
+Park, and Guojie Song. Reevo: Large language models as hyper-heuristics with reflective evolu-
+tion. Advances in neural information processing systems, 37:43571–43608, 2024. URL https:
+//proceedings.neurips.cc/paper files/paper/2024/hash/4ced59d480e07d290b6f29fc8798f195-
+Abstract-Conference.html.
+Zhi Zheng, Zhuoliang Xie, Zhenkun Wang, and Bryan Hooi. Monte carlo tree search for compre-
+hensive exploration in LLM-based automatic heuristic design. arXiv preprint arXiv:2501.08603,
+2025. URL https://arxiv.org/abs/2501.08603v3.
+12
+
+
+--- Page 13 ---
+Appendix
+A
+RELATED WORK
+This appendix provides the complete related-work discussion. The Introduction summarizes the
+lines most directly connected to our contribution, while the following sections place them in the
+broader contexts of algorithm discovery and preference-based model adaptation.
+A.1
+LLM-BASED AUTOMATIC HEURISTIC DESIGN
+Large language models have recently emerged as flexible generators for automated algorithm and
+heuristic design. A systematic survey reviews this rapidly developing field from the perspectives
+of LLM roles, search strategies, prompting methods, and application domains (Liu et al., 2026b).
+FunSearch combines a pretrained LLM with evolutionary program search and executable evaluation
+to discover high-performing programs (Romera-Paredes et al., 2024). AlphaEvolve further develops
+this direction as a coding agent for scientific and algorithmic discovery (Novikov et al., 2025). EoH
+evolves both heuristic ideas and implementations (Liu et al., 2024), ReEvo incorporates reflective
+feedback into evolutionary search (Ye et al., 2024), and EoH-S extends the search target from indi-
+vidual heuristics to complementary heuristic sets (Liu et al., 2026a). MCTS-AHD organizes gener-
+ated heuristics into a Monte Carlo search tree, preserving parent–descendant relationships to support
+more comprehensive exploration (Zheng et al., 2025). Clade-AHD further aggregates descendant
+evaluations into clade-level Bayesian beliefs and applies Thompson sampling to guide exploration
+under limited evaluation budgets (Lai et al., 2026). These search-centered methods use tree structure
+and descendant evidence primarily to improve search-level selection. In contrast, MCTS-EPPL con-
+verts descendant-induced ranking changes into model-level preference supervision and continually
+updates the local LLM.
+A.2
+TREE-SEARCH-GUIDED PREFERENCE LEARNING
+Beyond AHD, tree search has been used to construct fine-grained preference supervision for LLM
+reasoning. MCTS-DPO uses MCTS look-ahead to decompose outcome rewards into step-level pref-
+erence signals and iteratively updates the policy with DPO (Xie et al., 2024). SVPO likewise em-
+ploys MCTS to annotate step-level preferences for mathematical reasoning and complements pref-
+erence optimization with an explicitly trained value model (Chen et al., 2024). These methods su-
+pervise intermediate reasoning steps using search-derived values. MCTS-EPPL instead targets exe-
+cutable heuristic discovery: it tracks descendant performance in an evolving AHD tree and constructs
+preferences when new descendant evidence changes the relative EPS rankings of existing heuristics.
+A.3
+LEARNING TO ADAPT LLMS FOR AUTOMATIC HEURISTIC DESIGN
+Task-specific adaptation has improved LLM capabilities in code generation and optimization model-
+ing (Jiang et al., 2026; Huang et al., 2025a). More broadly, reinforcement learning from human feed-
+back (RLHF) optimizes language models using preference-derived rewards (Ouyang et al., 2022),
+direct preference optimization (DPO) directly learns from preference pairs without explicitly train-
+ing a reward model (Rafailov et al., 2023), and group relative policy optimization (GRPO) performs
+policy optimization using relative rewards within sampled groups (Shao et al., 2024). In AHD,
+EvoTune alternates evolutionary search with reinforcement-learning-based model updates (Surina
+et al., 2025), CALM co-evolves heuristic search and a locally trainable LLM through performance
+feedback (Huang et al., 2025b), and Fine-tuning Large Language Model for Automated Algorithm
+Design constructs performance-ranked preference pairs for DPO (Liu et al., 2025). These meth-
+ods mainly derive supervision from the observed performance, reward, or ranking of generated
+candidates. In contrast, our method exploits the tree structure accumulated during MCTS: newly
+expanded descendants update the EPS values of existing nodes along the ancestor path, and the
+resulting changes in their local evolutionary-potential rankings are converted into search-feedback
+preference pairs for iterative model optimization.
+13
+
+
+--- Page 14 ---
+B
+OPTIMIZATION TASKS AND INSTANCE DISTRIBUTIONS
+This section defines the optimization tasks and instance distributions used to evaluate generated
+heuristics. OP, CVRP, and MKP are solved within fixed ACO frameworks, whereas TSP is solved
+using KGLS. Across all tasks, the generated program supplies only a task-specific guidance sig-
+nal, while feasibility checks, solution construction, pheromone updates, local-search operations, and
+computational budgets remain controlled by the fixed solver. This interface-level separation follows
+the evaluation protocols commonly adopted in recent LLM-based AHD studies (Ye et al., 2024;
+Zheng et al., 2025; Huang et al., 2025b).
+B.1
+OPTIMIZATION TASKS
+Orienteering Problem (OP).
+An OP instance contains N nodes indexed by V = {0, . . . , N −1},
+where node 0 is the depot. Each non-depot node i has coordinate xi and reward pi, with p0 = 0. OP
+seeks a non-repeating depot-to-depot tour π = (v0, v1, . . . , vk, vk+1), where v0 = vk+1 = 0, that
+maximizes the collected reward under travel budget B:
+max
+π
+k
+∑︂
+t=1
+pvt
+s.t.
+k
+∑︂
+t=0
+d(vt, vt+1) ≤B.
+(B.1)
+Each non-depot node can be visited at most once, and d(i, j) denotes the Euclidean distance between
+nodes i and j.
+Capacitated Vehicle Routing Problem (CVRP).
+CVRP contains a depot 0 and N customers.
+Customer i has demand qi, and each vehicle has capacity C. A solution is a collection of depot-to-
+depot routes R that serves every customer exactly once without exceeding the vehicle capacity:
+min
+R
+∑︂
+r∈R
+∑︂
+(i,j)∈r
+d(i, j)
+s.t.
+∑︂
+i∈r
+qi ≤C,
+∀r ∈R.
+(B.2)
+Multiple Knapsack Problem (MKP).
+For N items with prizes pi and resource consumptions
+wim across M knapsack dimensions, MKP selects a subset of items using binary variables zi:
+max
+z∈{0,1}N
+N
+∑︂
+i=1
+pizi
+s.t.
+N
+∑︂
+i=1
+wimzi ≤1,
+m = 1, . . . , M.
+(B.3)
+We use M = 5 dimensions and normalize the capacity of every dimension to one.
+Traveling Salesman Problem (TSP).
+Given N locations and their Euclidean distance matrix D,
+TSP seeks a Hamiltonian cycle of minimum total length:
+min
+π
+N
+∑︂
+t=1
+d
+(︁
+πt, π(t mod N)+1
+)︁
+,
+(B.4)
+where π is a permutation of all locations. In the KGLS setting, the generated component does not
+directly construct a tour. Instead, it provides edge-level knowledge that guides a fixed local-search
+procedure, following the GLS-based evaluation framework used in prior AHD studies (Ye et al.,
+2024; Zheng et al., 2025).
+B.2
+INSTANCE DISTRIBUTIONS
+The evaluation dataset and test sets are independently sampled from the same task-specific distri-
+butions. This preserves a common problem distribution while ensuring that test instances do not
+contribute to MCTS selection, preference construction, or model optimization.
+OP-ACO.
+The coordinates of all N nodes, including the depot, are sampled independently from
+[0, 1]2. The reward of each non-depot node is determined by its distance to the depot:
+pi = 1 + ⌊99d(i, 0)/ maxj̸=0 d(j, 0)⌋
+100
+,
+i̸ = 0.
+(B.5)
+14
+
+
+--- Page 15 ---
+The travel budget is selected according to the instance size:
+B =
+⎧
+⎪
+⎪
+⎪
+⎪
+⎪
+⎨
+⎪
+⎪
+⎪
+⎪
+⎪
+⎩
+3,
+N ≤50,
+4,
+50 < N ≤100,
+5,
+100 < N ≤200,
+6,
+200 < N ≤300,
+7,
+N > 300.
+(B.6)
+CVRP-ACO.
+The depot is fixed at (0.5, 0.5), while the coordinates of the N customers are sam-
+pled independently from [0, 1]2. Customer demands are independently drawn from {1, . . . , 9}, and
+the vehicle capacity is fixed to C = 50.
+MKP-ACO.
+Item prizes and raw resource consumptions are sampled independently from U(0, 1).
+For each resource dimension, its capacity is sampled uniformly between the largest individual con-
+sumption and the sum of all item consumptions in that dimension. The item consumptions are sub-
+sequently divided by the sampled capacity, yielding the unit-capacity formulation defined in Ap-
+pendix B.
+TSP-GLS.
+The coordinates of the N locations are sampled independently from [0, 1]2, and pair-
+wise Euclidean distances define the TSP instance. The resulting distance matrix is passed unchanged
+to both KGLS and the generated knowledge-matrix function.
+C
+SOLVER FRAMEWORKS AND HEURISTIC INTERFACES
+Each generated program returns only task-specific heuristic scores or penalties through a fixed in-
+terface. The solver enforces task constraints, applies feasibility masks, handles infeasible solutions,
+and controls the stopping criteria and evaluation budget. All other construction and local-search op-
+erations remain fixed. Similar restricted heuristic interfaces are adopted in prior LLM-based AHD
+studies (Ye et al., 2024; Zheng et al., 2025; Huang et al., 2025b).
+C.1
+COMMON ACO FRAMEWORK
+For OP, CVRP, and MKP, the generated function returns non-negative desirability information η. At
+construction state s, the solver samples an action a from the feasible action set A(s) according to
+P(a | s) =
+τ α
+a ηβ
+a
+∑︁
+b∈A(s) τ α
+b ηβ
+b
+,
+a ∈A(s),
+(C.1)
+where τ denotes pheromone information. In OP and CVRP, an action corresponds to a transition
+between nodes, whereas in MKP it corresponds to selecting an item. Infeasible actions are masked
+and assigned zero probability.
+Pheromone values are uniformly initialized and updated after each construction iteration according
+to a fixed task-specific rule. Across the three ACO tasks, the pheromone decay factor is fixed to 0.9,
+with α = β = 1. CVRP deposits pheromone according to the inverse route cost, whereas OP and
+MKP use
+Q =
+1
+∑︁
+i pi
+(C.2)
+as the fixed pheromone-scaling coefficient. These parameters, together with all feasibility and
+solution-construction operations, are inaccessible to the generated heuristic.
+C.2
+TASK-SPECIFIC ACO INTERFACES
+OP-ACO.
+The generated function receives the reward vector, distance matrix, and travel budget
+and returns an N × N edge-desirability matrix. During solution construction, the solver masks
+previously visited nodes and any candidate for which the current traveled distance, the transition to
+that candidate, and the required return to the depot would exceed the travel budget. A dummy node
+terminates the route when no feasible real node remains.
+15
+
+
+--- Page 16 ---
+CVRP-ACO.
+The generated function receives the distance matrix, node coordinates, customer
+demands, and vehicle capacity and returns an edge-desirability matrix over the depot and customer
+nodes. Capacity-infeasible customers are masked by the solver. Returning to the depot closes the
+current route and resets the used vehicle capacity, while one-time customer service is enforced by
+the fixed visit mask.
+MKP-ACO.
+The generated function receives the item-prize vector and the N × M resource-
+consumption matrix and returns one desirability value per item. Any item whose inclusion would
+violate at least one remaining resource capacity is masked. A dummy item terminates construction
+when no feasible real item remains.
+C.3
+KGLS INTERFACE FOR TSP
+For TSP, the generated function receives the Euclidean distance matrix and returns an N ×N knowl-
+edge matrix H. KGLS maintains the current tour, the best tour found so far, and accumulated edge
+penalties Pij. During perturbation, the quantity
+Hij
+1 + Pij
+(C.3)
+determines the relative priority of candidate edges for penalization. The fixed implementation sub-
+sequently applies perturbation, 2-opt, and relocation operations. Large values in H therefore assign
+greater penalization priority to the corresponding edges, while the tour representation and local-
+improvement procedure remain unchanged.
+D
+EVALUATION AND REPORTING PROTOCOL
+D.1
+EVALUATION AND TEST DATASETS
+At the beginning of each independent run, a heuristic-evaluation dataset D is sampled and kept
+fixed throughout heuristic search and model optimization. Every generated candidate is evaluated
+on the same instances, reducing instance-sampling variation in MCTS selection, EPS updates, and
+preference construction. This fixed-dataset protocol follows the controlled evaluation settings used
+in MCTS-AHD and CALM (Zheng et al., 2025; Huang et al., 2025b).
+For the corresponding independent runs, all compared methods use the same evaluation instances
+and test instances. We reserve independently generated test sets for final evaluation after heuristic
+search and model optimization. Table D.1 summarizes the evaluation dataset and test scales.
+D.2
+HEURISTIC-EVALUATION AND TESTING BUDGETS
+Heuristic evaluation and final testing use the same fixed solver implementations. Their computa-
+tional budgets differ for selected tasks, following the evaluation practice used in MCTS-AHD and
+related AHD studies (Ye et al., 2024; Zheng et al., 2025; Huang et al., 2025b). Table D.2 summarizes
+the generated outputs and solver budgets used during heuristic evaluation and testing.
+As described in Appendix C.1, all three ACO tasks use a pheromone decay factor of 0.9 and α =
+β = 1. CVRP deposits pheromone in proportion to the inverse route cost, while OP and MKP use
+Q = 1/ ∑︁
+i pi as the pheromone-scaling coefficient. The LLM cannot modify these parameters, the
+task-specific feasibility masks, or the solution-construction procedures.
+A generated candidate that cannot complete its evaluation on the full dataset D within 60 seconds
+is treated as invalid. The total budget is T = 1000 heuristic evaluations, including valid candidates
+that are evaluated but not retained as MCTS nodes.
+D.3
+UNIFIED TEST PROTOCOL
+All baseline heuristics and the heuristics produced by our method are tested using the same test
+sets, solver implementations, feasibility rules, and computational budgets specified in Tables D.1
+and D.2.
+16
+
+
+--- Page 17 ---
+Table D.1: Evaluation datasets and test sets. Each OP-ACO, CVRP-ACO, and MKP-ACO test set
+contains 64 instances. The TSP-GLS test sets contain 1,000 instances at N ∈{100, 200} and 64
+instances at N = 500.
+Task
+Evaluation dataset D
+Test sets
+OP-ACO
+5 instances at N = 50
+N ∈{50, 100, 200}
+CVRP-ACO
+10 instances at N = 50
+N ∈{50, 100, 200}
+MKP-ACO
+5 instances at N = 100 with M = 5
+N ∈{100, 200, 500} with M = 5
+TSP-GLS
+10 instances at N = 200
+N ∈{100, 200, 500}
+Table D.2: Generated heuristic interfaces and solver budgets used for heuristic evaluation and testing.
+Task
+Generated output
+Heuristic evaluation
+Testing
+OP-ACO
+N × N edge-desirability matrix
+20 ants, 50 iterations
+20 ants, 50 iterations
+CVRP-ACO
+Edge-desirability matrix
+30 ants, 100 iterations
+30 ants, 500 iterations
+MKP-ACO
+N-dimensional item-desirability vector
+10 ants, 50 iterations
+10 ants, 50 iterations
+TSP-GLS
+N × N knowledge matrix
+30 perturbation moves, 1,200 iterations
+30 perturbation moves, 1,200 iterations
+For each LLM-based method, we conduct three independent heuristic-search runs. MCTS-AHD
+formalizes its output as the best code found under the evaluation budget, while CALM returns the
+best-so-far heuristic after its search rounds (Zheng et al., 2025; Huang et al., 2025b). Following
+this single-output protocol, we select the heuristic with the best objective value on the fixed search
+dataset D at the end of each run. We then evaluate each selected heuristic on the full corresponding
+held-out test set and report the mean across all three runs.
+E
+LLM INFERENCE AND DPO FINE-TUNING DETAILS
+Following prior studies that adapt a local LLM during automatic heuristic design (Huang et al.,
+2025b; Surina et al., 2025), this section reports the model quantization, parameter-efficient adap-
+tation, DPO optimization, inference configuration, and computational hardware used in our imple-
+mentation.
+E.1
+QUANTIZED MODEL AND LORA ADAPTATION
+We use Qwen2.5-7B-Instruct as the local heuristic generator and load the model in 4-bit precision
+for both heuristic generation and DPO fine-tuning. The base-model parameters remain frozen, while
+LoRA adapters are applied to the attention projection layers {q proj, k proj, v proj, o proj}
+and the feed-forward projection layers {gate proj, up proj, down proj}. We set the LoRA
+rank to r = 32 and the scaling parameter to αLoRA = 64.
+E.2
+DPO OPTIMIZATION
+We implement DPO fine-tuning using Unsloth and TRL 0.24.0. Each iterative update trains the
+model for one epoch with a per-device batch size of one. Since the number of preference pairs
+varies across updates, the number of gradient-accumulation steps is dynamically set to the number
+of pairs in the current update. The gradients of all available pairs are therefore accumulated before
+the corresponding parameter update.
+We use an 8-bit AdamW optimizer with a learning rate of 5 × 10−5, (β1, β2) = (0.9, 0.99), and
+weight decay 0.1. The learning rate remains constant without warmup, and the maximum gradient
+norm is set to 0.1. We use the standard sigmoid DPO objective with βDPO = 0.1 and no label
+smoothing. The reference log-probabilities are computed through the adapter-disabled reference
+path, without loading a separate reference model.
+The maximum sequence length is 4,096 tokens, with upper bounds of 4,000 tokens for the prompt
+and 1,000 tokens for the completion. For each update, the effective sequence length is adjusted
+according to the actual token lengths of the preference pairs without exceeding these limits. All
+DPO updates are performed using BF16 precision.
+17
+
+
+--- Page 18 ---
+E.3
+DPO PREFERENCE-PAIR REPRESENTATION
+Each DPO training example consists of a shared prompt together with a chosen completion and
+a rejected completion. The prompt is the original operator-specific prompt used to generate the
+corresponding candidates. It is recorded when the child candidates are generated and reused directly
+during DPO data construction without rewriting or replacing it with a global prompt template.
+Depending on the current MCTS action, the prompt contains the task description and function in-
+terface, the parent or reference algorithms selected by the action, the corresponding evolutionary
+instruction, and the common output-format requirements. The complete prompt templates for ac-
+tions i1, e1, e2, m1, m2, and s1 are provided in Appendix F.
+The chosen and rejected completions share the same prompt and follow a common response struc-
+ture. Each completion contains the natural-language description of the candidate algorithm enclosed
+in braces, followed by its complete Python implementation. Whenever available, the original model
+response recorded during generation is retained. Otherwise, the completion is reconstructed from
+the stored algorithm description and code using the same format.
+Prompt:
+{ORIGINAL_OPERATOR_SPECIFIC_PROMPT}
+Chosen:
+{CHOSEN_ALGORITHM_DESCRIPTION}
+[Python code]
+{CHOSEN_ALGORITHM_CODE}
+Rejected:
+{REJECTED_ALGORITHM_DESCRIPTION}
+[Python code]
+{REJECTED_ALGORITHM_CODE}
+The preference-construction rules determine which candidate is assigned as chosen and which is
+assigned as rejected. Standard on-policy pairs are restricted to adjacent candidates in the objective-
+value ranking. Pairing both completions with the identical historical prompt ensures that DPO com-
+pares alternative responses generated under the same task, operator, and reference context. For tree-
+augmented completion, the current on-policy candidate is paired with a retrieved tree response under
+the current expansion prompt; the retrieved response may originate from an earlier generation con-
+text.
+E.4
+RANK-BASED TREE-FALLBACK SAMPLING
+For search-tree-augmented completion for on-policy candidates, the eligible fallback candidates in
+node set are sorted in ascending order of their objective values. Since lower objective values are
+better in our setting, their ranks are r = 0, 1, . . . , N −1, where N is the size of the current fallback
+candidate pool. We assign the candidate at rank r the unnormalized weight
+wr =
+1
+N + r + 1.
+(E.1)
+The chosen response is then sampled according to the normalized rank-based probability
+P(r) =
+wr
+∑︁N−1
+j=0 wj
+=
+1
+N+r+1
+∑︁N−1
+j=0
+1
+N+j+1
+.
+(E.2)
+This distribution assigns higher sampling probability to candidates with better objective values while
+retaining nonzero probability for the other eligible tree nodes.
+18
+
+
+--- Page 19 ---
+E.5
+VLLM INFERENCE
+Heuristic generation is performed using vLLM. The maximum model context length and the max-
+imum number of batched tokens are both set to 4,096. Prefix caching and CUDA graph execution
+are enabled to reduce repeated prompt-processing and generation overhead.
+E.6
+COMPUTATIONAL HARDWARE
+All experiments are conducted on a server equipped with two NVIDIA GeForce RTX 4090 GPUs,
+each with 24 GB of memory, and two Intel Xeon Silver 4216 CPUs. The CPUs provide 32 physical
+cores and 64 hardware threads in total.
+F
+PROMPT TEMPLATES FOR MCTS ACTIONS
+MCTS-AHD employs six distinct actions, i1, e1, e2, m1, m2, and s1, for MCTS initialization and
+expansion (Zheng et al., 2025). The following templates retain the prompts used in the implementa-
+tion, while replacing task-dependent and run-dependent contents with placeholders.
+F.1
+INITIAL ACTION I1
+Prompt for Action i1
+{TASK DESCRIPTION}
+First, describe the design idea and main steps of your algorithm in one sentence. The description must
+be inside a brace outside the code implementation. Next, implement it in Python as a function named
+‘{FUNCTION NAME}’ .
+This
+function
+should
+accept
+{NUMBER OF INPUTS}
+input(s):
+{FUNCTION INPUTS}
+.
+The function should return {NUMBER OF OUTPUTS}
+output(s): {FUNCTION OUTPUTS} .
+{INPUT OUTPUT INFORMATION} {OTHER INFORMATION}
+Do not give additional explanations.
+F.2
+CROSSOVER ACTION E1
+Prompt for Action e1
+{TASK DESCRIPTION}
+I have {NUMBER OF ALGORITHMS} existing algorithms with their codes as follows:
+No.1 algorithm’s description, its corresponding code and its objective value are:
+{ALGORITHM 1 DESCRIPTION}
+{ALGORITHM 1 CODE}
+Objective value: {ALGORITHM 1 OBJECTIVE VALUE}
+· · ·
+No.{NUMBER OF ALGORITHMS} algorithm’s description, its corresponding code and its objective
+value are:
+{ALGORITHM K DESCRIPTION}
+{ALGORITHM K CODE}
+Objective value: {ALGORITHM K OBJECTIVE VALUE}
+Please create a new algorithm that has a totally different form from the given algorithms. Try generating
+codes with different structures, flows or algorithms. The new algorithm should have a relatively low
+objective value.
+19
+
+
+--- Page 20 ---
+First, describe the design idea and main steps of your algorithm in one sentence. The description must
+be inside a brace outside the code implementation. Next, implement it in Python as a function named
+‘{FUNCTION NAME}’ .
+This
+function
+should
+accept
+{NUMBER OF INPUTS}
+input(s):
+{FUNCTION INPUTS}
+.
+The function should return {NUMBER OF OUTPUTS}
+output(s): {FUNCTION OUTPUTS} .
+{INPUT OUTPUT INFORMATION} {OTHER INFORMATION}
+Do not give additional explanations.
+F.3
+CROSSOVER ACTION E2
+Prompt for Action e2
+{TASK DESCRIPTION}
+I have {NUMBER OF ALGORITHMS} existing algorithms with their codes and objective values as fol-
+lows:
+No.1 algorithm’s description, its corresponding code and its objective value are:
+{ALGORITHM 1 DESCRIPTION}
+{ALGORITHM 1 CODE}
+Objective value: {ALGORITHM 1 OBJECTIVE VALUE}
+No.{NUMBER OF ALGORITHMS} algorithm’s description, its corresponding code and its objective
+value are:
+{ALGORITHM K DESCRIPTION}
+{ALGORITHM K CODE}
+Objective value: {ALGORITHM K OBJECTIVE VALUE}
+Please create a new algorithm that has a similar form to the No.{NUMBER OF ALGORITHMS} algorithm
+and is inspired by the No.1 algorithm. The new algorithm should have a objective value lower than both
+algorithms.
+Firstly, list the common ideas in the No.1 algorithm that may give good performances. Secondly, based
+on the common idea, describe the design idea based on the No.{NUMBER OF ALGORITHMS} algorithm
+and main steps of your algorithm in one sentence. The description must be inside a brace. Thirdly,
+implement it in Python as a function named ‘{FUNCTION NAME}’ .
+This
+function
+should
+accept
+{NUMBER OF INPUTS}
+input(s):
+{FUNCTION INPUTS}
+.
+The function should return {NUMBER OF OUTPUTS}
+output(s): {FUNCTION OUTPUTS} .
+{INPUT OUTPUT INFORMATION} {OTHER INFORMATION}
+Do not give additional explanations.
+F.4
+MUTATION ACTION M1
+Prompt for Action m1
+{TASK DESCRIPTION}
+I have one algorithm with its code as follows.
+Algorithm’s description: {PARENT ALGORITHM DESCRIPTION}
+Code:
+{PARENT ALGORITHM CODE}
+Please create a new algorithm that has a different form but can be a modified version of the provided
+algorithm. Attempt to introduce more novel mechanisms and new equations or programme segments.
+First, describe the design idea based on the provided algorithm and main steps of the new algorithm in
+one sentence. The description must be inside a brace outside the code implementation. Next, implement
+it in Python as a function named ‘{FUNCTION NAME}’ .
+20
+
+
+--- Page 21 ---
+This
+function
+should
+accept
+{NUMBER OF INPUTS}
+input(s):
+{FUNCTION INPUTS}
+.
+The function should return {NUMBER OF OUTPUTS}
+output(s): {FUNCTION OUTPUTS} .
+{INPUT OUTPUT INFORMATION} {OTHER INFORMATION}
+Do not give additional explanations.
+F.5
+MUTATION ACTION M2
+Prompt for Action m2
+{TASK DESCRIPTION}
+I have one algorithm with its code as follows.
+Algorithm’s description: {PARENT ALGORITHM DESCRIPTION}
+Code:
+{PARENT ALGORITHM CODE}
+Please identify the main algorithm parameters and help me in creating a new algorithm that has different
+parameter settings to equations compared to the provided algorithm.
+First, describe the design idea based on the provided algorithm and main steps of the new algorithm in
+one sentence. The description must be inside a brace outside the code implementation. Next, implement
+it in Python as a function named ‘{FUNCTION NAME}’ .
+This
+function
+should
+accept
+{NUMBER OF INPUTS}
+input(s):
+{FUNCTION INPUTS}
+.
+{INPUT OUTPUT INFORMATION} {OTHER INFORMATION}
+Do not give additional explanations.
+F.6
+TREE PATH REASONING ACTION S1
+Prompt for Action s1
+{TASK DESCRIPTION}
+I have {NUMBER OF ALGORITHMS} existing algorithms with their codes and objective values as fol-
+lows:
+No.1 algorithm’s description, its corresponding code and its objective value are:
+{ALGORITHM 1 DESCRIPTION}
+{ALGORITHM 1 CODE}
+Objective value: {ALGORITHM 1 OBJECTIVE VALUE}
+· · ·
+No.{NUMBER OF ALGORITHMS} algorithm’s description, its corresponding code and its objective
+value are:
+{ALGORITHM K DESCRIPTION}
+{ALGORITHM K CODE}
+Objective value: {ALGORITHM K OBJECTIVE VALUE}
+Please help me create a new algorithm that is inspired by all the above algorithms with its objective value
+lower than any of them.
+Firstly, list some ideas in the provided algorithms that are clearly helpful to a better algorithm. Sec-
+ondly, based on the listed ideas, describe the design idea and main steps of your new algorithm in one
+sentence. The description must be inside a brace. Thirdly, implement it in Python as a function named
+‘{FUNCTION NAME}’ .
+This
+function
+should
+accept
+{NUMBER OF INPUTS}
+input(s):
+{FUNCTION INPUTS}
+.
+The function should return {NUMBER OF OUTPUTS}
+output(s): {FUNCTION OUTPUTS} .
+{INPUT OUTPUT INFORMATION} {OTHER INFORMATION}
+21
+
+
+--- Page 22 ---
+Do not give additional explanations.
+G
+TASK DESCRIPTIONS AND SEED HEURISTICS
+This section provides the task descriptions inserted into the task-specific prompt configurations
+and the seed heuristics used to initialize the corresponding search spaces. Following MCTS-
+AHD (Zheng et al., 2025), each seed heuristic is a simple task-specific scoring rule compatible
+with the fixed solver interface. All compared LLM-based AHD methods use the same seed heuristic
+for each task to control for differences caused by search initialization.
+G.1
+CVRP-ACO
+Task description.
+We solve the Capacitated Vehicle Routing Problem through stochastic solution
+sampling. The objective is to find a set of shortest routes that visits all customer nodes and returns
+to the depot. Each customer has a demand and each vehicle has a fixed capacity. The cumulative
+demand of each route cannot exceed the vehicle capacity, and the vehicle returns to the depot before
+serving additional customers when necessary.
+Seed heuristic.
+The initial heuristic assigns higher desirability to transitions with shorter dis-
+tances:
+import numpy as np
+def heuristics_v1(distance_matrix, coordinates, demands, capacity):
+return 1 / distance_matrix
+G.2
+OP-ACO
+Task description.
+We solve the Orienteering Problem through stochastic solution sampling. Start-
+ing from the depot, the objective is to visit a subset of prize-bearing nodes and return to the depot
+within a prescribed maximum travel length, while maximizing the total collected prize.
+Seed heuristic.
+The initial heuristic prioritizes destination nodes with larger prizes and shorter
+transition distances:
+import numpy as np
+def heuristics_v1(prize, distance, maxlen):
+return prize[np.newaxis, :] / distance
+G.3
+MKP-ACO
+Task description.
+We solve the Multiple Knapsack Problem through stochastic solution sampling
+guided by the generated heuristic. The objective is to select a subset of items that maximizes the
+total prize while satisfying the maximum-weight constraint in every resource dimension.
+Seed heuristic.
+The initial heuristic scores each item according to its prize divided by its total
+resource consumption across all dimensions:
+import numpy as np
+def heuristics_v1(prize, weight):
+return prize / np.sum(weight, axis=1)
+22
+
+
+--- Page 23 ---
+G.4
+TSP-GLS
+Task description.
+We solve the Traveling Salesman Problem using Guided Local Search. The
+objective is to find the shortest tour that visits every node exactly once and returns to the starting
+node.
+Seed heuristic.
+The initial knowledge matrix is directly given by the pairwise distance matrix:
+import numpy as np
+def heuristics_v1(distance_matrix):
+return distance_matrix
+H
+BEST DISCOVERED HEURISTICS
+Following prior AHD studies that report the implementations of discovered heuristics (Zheng et al.,
+2025; Huang et al., 2025b), this section presents the best-performing heuristic obtained by our
+method for each optimization task. Each listing contains the complete task-specific scoring func-
+tion used by the corresponding fixed solver.
+H.1
+CVRP-ACO
+The best heuristic discovered for CVRP-ACO generates an edge-desirability matrix by jointly con-
+sidering transition distance, customer demands, capacity-related compatibility, geometric proximity,
+and angular information.
+Listing 1: Best heuristic discovered for CVRP-ACO.
+import numpy as np
+def heuristics_v2(distance_matrix, coordinates, demands, capacity):
+n = len(demands)
+heuristic_matrix = np.zeros((n, n))
+for i in range(n):
+for j in range(n):
+if i != j:
+euclidean_distance = np.linalg.norm(coordinates[i] -
+coordinates[j])
+distance_ratio = 1.0 / (euclidean_distance ** 4 + 1e-9)
+demand_compatibility = np.sqrt(demands[i] * demands[j])
+/ (distance_matrix[i][j] ** 8 + 1e-9)
+load_penalty = max(demands[i] - demands[j], 0) /
+capacity
+proximity = 1.0 / (1 + euclidean_distance)
+depot_distance = np.linalg.norm(coordinates[0] -
+coordinates[i]) / (1 + np.linalg.norm(coordinates[0]))
+demand_variance = np.var(demands)
+demand_balance_factor = np.sqrt(demands[j] /
+demand_variance)
+route_balance = np.sqrt(i * j / n)
+balance_factor = 0.8
+depot_to_i = coordinates[i] - coordinates[0]
+edge_vector = coordinates[j] - coordinates[i]
+angle = np.arccos(np.dot(depot_to_i, edge_vector) / (np.
+linalg.norm(depot_to_i) * np.linalg.norm(edge_vector))) / np.pi
+angle_penalty = np.exp(-angle * 15)
+23
+
+
+--- Page 24 ---
+std_compatibility = (demands[i] + demands[j]) / (2 *
+demand_variance)
+distance_compatibility = 1 / (distance_matrix[i][j] ** 5
++ 1e-9)
+load_balance_penalty = np.sqrt(demands[i] / (
+demand_variance * demands[j])) * load_penalty
+heuristic_value = (distance_ratio * demand_compatibility
+* proximity * std_compatibility * distance_compatibility * (1 -
+load_balance_penalty + 0.6 * demand_balance_factor * route_balance))
+* (1 - balance_factor * load_balance_penalty) * angle_penalty
+heuristic_matrix[i][j] = heuristic_value
+return heuristic_matrix
+H.2
+OP-ACO
+The best heuristic discovered for OP-ACO assigns transition desirability according to node prize,
+the remaining travel budget, transition distance, and proximity to the depot.
+Listing 2: Best heuristic discovered for OP-ACO.
+import numpy as np
+def heuristics_v2(prize, distance, maxlen):
+n = len(prize)
+heuristics_matrix = np.zeros((n, n))
+for i in range(1, n):
+for j in range(1, n):
+if distance[0][j] <= maxlen:
+distance_to_depot = distance[0][j]
+remaining_distance = maxlen - distance_to_depot
+if remaining_distance > 0:
+# Adjusted quartic and cubic penalties
+distance_penalty = (distance[i][j] / (maxlen *
+distance_to_depot)) ** 4.2
+travel_time_penalty = (distance[i][j] / (maxlen *
+distance_to_depot)) ** 3.4
+# Weighted benefit score
+benefit_score = (prize[j] * distance_to_depot *
+remaining_distance) / (distance_penalty * travel_time_penalty)
+# Node importance with a quadratic threshold
+node_importance = np.exp(-distance[i][j]**2 / (
+maxlen * 0.18))
+# Quadratic decay
+heuristics_matrix[i][j] = benefit_score *
+node_importance
+# Integrated score
+return heuristics_matrix
+H.3
+MKP-ACO
+The best heuristic discovered for MKP-ACO combines prize-to-consumption ratios with the magni-
+tude, dispersion, similarity, and density of the multi-dimensional resource-consumption vectors.
+Listing 3: Best heuristic discovered for MKP-ACO.
+import numpy as np
+def heuristics_v2(prize, weight):
+n, m = weight.shape
+norm_weights = np.linalg.norm(weight, axis=1)
+total_weight = weight.sum(axis=1)
+24
+
+
+--- Page 25 ---
+# Incorporate prize-to-weight ratio normalization
+normalized_ratio = prize / (np.linalg.norm(weight, ord=2, axis=1) +
+1e-6) * prize / (np.std(weight, axis=1) + 1e-6)
+# Introduce a new dimension for the squared sum of weights
+squared_sum = np.sum((weight - total_weight[:, None] / m)**2, axis
+=1)
+# Adjust the heuristic score based on item-to-item similarity
+item_similarity = 1 - np.abs(weight[:, :, None] - weight[:, None,
+:]).mean(axis=1).mean(axis=1)
+similarity_factor = 1 / (1 + np.exp(-item_similarity * 10))
+# Introduce a penalty term to ensure weights don’t cluster too
+tightly
+density_penalty = 1 / (1 + np.sqrt(np.sum(weight**2, axis=1)**2))
+heuristics_matrix = (prize / norm_weights) * normalized_ratio / np.
+log(norm_weights + 1) * (1 + total_weight + squared_sum) *
+similarity_factor * density_penalty
+return heuristics_matrix
+H.4
+TSP-GLS
+The best heuristic discovered for TSP-GLS constructs an edge-level knowledge matrix using nor-
+malized pairwise distances together with node-level average-distance and distance-variance infor-
+mation.
+Listing 4: Best heuristic discovered for TSP-GLS.
+import numpy as np
+def heuristics(distance_matrix):
+# Calculate the average distance to all other nodes for the
+reciprocal of the geometric mean
+average_distances = distance_matrix.sum(axis=0) / (distance_matrix.
+shape[0] - 1)
+reciprocal_geometric_mean = 1 / (average_distances ** 0.5)
+# Calculate the standard deviation of normalized distances to adjust
+edge importance
+mean_distances = distance_matrix.sum(axis=1) / distance_matrix.shape
+[0]
+variances = (distance_matrix - mean_distances[:, None]) ** 2
+variance_mean = variances.mean(axis=1)
+variance_std = variances.std(axis=1)
+variance_adjustment = variance_std + 1
+# Adding 1 to avoid division
+by zero
+# Apply weighting factor considering the reciprocal of the geometric
+mean of distances and variance adjustment
+weighting_factor = reciprocal_geometric_mean * variance_adjustment
+[:, None]
+# Combine normalized distances and weighting factor
+heuristics_matrix = distance_matrix / distance_matrix.sum(axis=1)[:,
+None] * weighting_factor
+return heuristics_matrix
+25
+
+
+--- Page 26 ---
+I
+ADDITIONAL EXPERIMENTS
+I.1
+INDEPENDENT SEARCHES AT THE LARGEST TEST SCALES
+We compare CALM, MCTS+DPO and MCTS-EPPL at the largest test scale of each task. MCTS-
+EPPL uses 1:2:2:1 and ksave = 2 throughout this comparison. MCTS+DPO retains on-policy pairs
+but omits EPS feedback and tree-augmented completion.
+Each run returns the heuristic with the best objective on the search evaluation set. We then score
+that heuristic on the 64 test instances at the specified scale (Appendix D). Each observation is the
+resulting test objective for one search. For TSP we report the objective itself, whereas Table 2 reports
+the gap to the optimum.
+Table I.1: Comparison of CALM, MCTS+DPO, and MCTS-EPPL at the largest evaluated scale of
+each task. Entries show the mean ± sample SD over ten independent runs. Bold marks the best mean
+in each row. Arrows indicate the preferred direction. MKP uses ksave = 2.
+Task
+CALM
+MCTS+DPO
+MCTS-EPPL
+OP (N = 200) ↑
+51.66746 ± 3.59137
+55.27941 ± 0.57495
+55.60161 ± 0.87145
+CVRP (N = 200) ↓
+28.57729 ± 1.08823
+28.11797 ± 1.03423
+27.39406 ± 0.60676
+MKP (N = 500) ↑
+100.97564 ± 2.63189 101.91803 ± 0.34840 103.15732 ± 0.52166
+TSP (N = 500) ↓
+16.66272 ± 0.00343
+16.67911 ± 0.03110
+16.65528 ± 0.00696
+The ten-run results in Table I.1 quantify variation across searches. The main comparisons in Tables 1
+and 2 average three searches, and the OP ablations in Table 3 use five.
+CALM
+MCTS+DPO
+MCTS-EPPL
+44
+48
+52
+56
+(a) OP↑
+CALM
+MCTS+DPO
+MCTS-EPPL
+27.0
+28.5
+30.0
+31.5
+(b) CVRP↓
+CALM
+MCTS+DPO
+MCTS-EPPL
+96
+98
+100
+102
+104
+(c) MKP↑
+CALM
+MCTS+DPO
+MCTS-EPPL
+16.650
+16.675
+16.700
+16.725
+(d) TSP↓
+Figure I.1: Test objectives for ten searches per method. Horizontal bars mark means. Horizontal
+jitter separates observations. Arrows indicate the preferred direction.
+26
+
+
+--- Page 27 ---
+Variation across searches.
+MCTS-EPPL has the best mean on all four tasks (Figure I.1). Two
+CALM runs on OP fall below 48. All ten MCTS-EPPL runs exceed 54, with a minimum of 54.03308.
+MCTS+DPO has lower sample SD on OP and MKP, and CALM has lower SD on TSP.
+Statistical comparisons.
+We compare MCTS-EPPL with each baseline using a one-sided Welch
+test on the ten run-level objectives per method. The alternative is a higher mean for OP and MKP
+and a lower mean for CVRP and TSP. The tests allow unequal variances. Table I.2 gives individual
+p-values without a multiple-comparison adjustment.
+Table I.2: One-sided Welch tests comparing MCTS-EPPL with CALM and MCTS+DPO, using ten
+independent runs per method.
+Task
+vs. CALM
+vs. MCTS+DPO
+OP
+0.003555
+0.172006
+CVRP
+0.004715
+0.038090
+MKP
+0.014224
+0.000006
+TSP
+0.004734
+0.019921
+At the individual 0.05 threshold, all four comparisons with CALM and three with MCTS+DPO
+favor MCTS-EPPL. For OP, the mean exceeds that of MCTS+DPO by 0.322, but the test does not
+reach this threshold (p = 0.172006).
+Individual test objectives.
+Tables I.3–I.6 give the values plotted in Figure I.1. Within each method
+the first row lists observations 1–5 and the second lists observations 6–10. Column positions do not
+identify matched seeds or a time sequence.
+Table I.3: OP test objectives at N = 200.
+Method
+Runs
+1
+2
+3
+4
+5
+CALM
+1–5
+54.44772
+54.59988
+53.59441
+54.34182
+52.15021
+6–10
+43.59363
+47.94428
+49.86107
+51.97452
+54.16704
+MCTS+DPO
+1–5
+55.54411
+56.28461
+54.04452
+55.60247
+55.05448
+6–10
+55.21720
+55.08231
+55.20359
+55.11035
+55.65047
+MCTS-EPPL
+1–5
+54.48506
+56.65320
+56.26052
+56.12718
+55.55019
+6–10
+55.71733
+55.46979
+56.61646
+54.03308
+55.10329
+Table I.4: CVRP test objectives at N = 200.
+Method
+Runs
+1
+2
+3
+4
+5
+CALM
+1–5
+27.84025
+27.96224
+31.16661
+27.71116
+28.26850
+6–10
+27.99002
+29.00602
+29.49254
+27.67542
+28.66012
+MCTS+DPO
+1–5
+28.91798
+27.82624
+30.28263
+28.48927
+27.21138
+6–10
+28.21809
+27.18898
+28.75395
+27.35479
+26.93643
+MCTS-EPPL
+1–5
+27.41849
+26.96157
+27.22394
+26.61337
+28.33860
+6–10
+27.35456
+28.15754
+27.69906
+27.69041
+26.48306
+Table I.5: MKP test objectives at N = 500.
+Method
+Runs
+1
+2
+3
+4
+5
+CALM
+1–5
+101.48182
+101.95821
+103.38716
+101.93507
+96.11593
+6–10
+98.00681
+101.87057
+98.04127
+103.46718
+103.49236
+MCTS+DPO
+1–5
+101.70050
+102.19832
+101.90743
+102.17386
+101.67529
+6–10
+102.40078
+101.43281
+101.40105
+102.18469
+102.10561
+MCTS-EPPL
+1–5
+102.63846
+103.94934
+103.61348
+102.89243
+103.68929
+6–10
+102.60040
+102.40153
+103.48742
+103.17233
+103.12852
+27
+
+
+--- Page 28 ---
+Table I.6: TSP test objectives at N = 500.
+Method
+Runs
+1
+2
+3
+4
+5
+CALM
+1–5
+16.66185
+16.66090
+16.66412
+16.65818
+16.67034
+6–10
+16.66279
+16.66203
+16.66591
+16.66127
+16.65984
+MCTS+DPO
+1–5
+16.65013
+16.65918
+16.64273
+16.69837
+16.64199
+6–10
+16.72449
+16.66666
+16.68491
+16.71723
+16.70542
+MCTS-EPPL
+1–5
+16.65657
+16.65037
+16.66028
+16.66375
+16.64623
+6–10
+16.65491
+16.65987
+16.64682
+16.66513
+16.64885
+I.2
+SEARCH FEEDBACK AND BUDGET CONTROLS
+Does the choice of feedback signal matter?
+We compare EPS with the backpropagated Q value
+as the search-feedback signal under the same 1:2:2:1 operator weights. EPS increases the mean OP
+objective by 0.44142 (0.80%) and reduces mean CVRP cost by 0.42199 (1.52%) (Table I.7).
+Table I.7: Comparison of EPS and Q as search-feedback preference signals on OP and CVRP at
+N = 200. Entries report means ± sample SD. Arrows indicate the preferred direction.
+Task
+EPS
+Q
+OP (N = 200) ↑
+55.60161 ± 0.87145
+55.16019 ± 0.74938
+CVRP (N = 200) ↓
+27.39406 ± 0.60676
+27.81605 ± 0.63446
+How much preference data is needed?
+For each task we computed the mean number of pref-
+erence pairs generated by MCTS+DPO. We stopped MCTS-EPPL after its cumulative pair count
+first exceeded this threshold. An expansion can add multiple pairs, so the final count can exceed the
+threshold.
+Table I.8: Comparison with MCTS+DPO at comparable preference-pair counts on OP and CVRP.
+MCTS-EPPL stops after exceeding the baseline mean pair count; evaluations are averaged across
+runs and objectives are reported as mean ± standard deviation. Arrows indicate the preferred direc-
+tion.
+Task
+Pair threshold
+Evaluations
+MCTS+DPO
+MCTS-EPPL
+OP ↑
+534.4
+694.4
+55.27941 ± 0.57495
+55.5418 ± 0.55059
+CVRP ↓
+550
+729.8
+28.11797 ± 1.03423
+27.8870 ± 0.92602
+Compared with MCTS+DPO, MCTS-EPPL raised the mean OP objective by 0.26239 (0.47%) and
+lowered mean CVRP cost by 0.23097 (0.82%) after 694.4 and 729.8 evaluations on average, respec-
+tively. Generation and training times could vary.
+Continuing from the same search state.
+We saved the tree and LoRA weights near 250, 500 and
+750 evaluations in five MCTS+DPO searches per task on OP and CVRP. From each checkpoint we
+either continued MCTS+DPO or switched to MCTS-EPPL for approximately 250 more evaluations.
+We selected each branch’s heuristic by its search objective and evaluated it on 64 test instances at
+N = 200.
+Switching to MCTS-EPPL yielded the better test objective in 27 of 30 comparisons. Sharing the
+starting state reduces the influence of early search differences.
+28
+
+
+--- Page 29 ---
+I.3
+SEARCH CONVERGENCE OF MCTS-EPPL AND MCTS+DPO
+Figure I.2 compares MCTS-EPPL with MCTS+DPO across four tasks. MCTS+DPO retains on-
+policy preference pairs but omits both EPS-based search-feedback pairs and tree-augmented com-
+pletion pairs. The curves therefore show the joint contribution of these two components.
+At 1,000 evaluations, MCTS-EPPL leads on all four tasks, with a 1.97% lower mean CVRP cost
+(8.9129 vs. 9.0924).
+0
+200
+400
+600
+800
+1000
+Heuristic evaluations
+8
+9
+10
+11
+12
+13
+14
+15
+16
+Objective
+(a) CVRP
+650
+700
+750
+8.75
+9.00
+9.25
+9.50
+0
+200
+400
+600
+800
+1000
+Heuristic evaluations
+20.5
+21.0
+21.5
+22.0
+22.5
+23.0
+Objective
+(b) MKP
+650
+700
+750
+22.490
+22.495
+22.500
+0
+200
+400
+600
+800
+1000
+Heuristic evaluations
+12.0
+12.5
+13.0
+13.5
+14.0
+14.5
+15.0
+15.5
+Objective
+(c) OP
+650
+700
+750
+14.8
+14.9
+15.0
+0
+200
+400
+600
+800
+1000
+Heuristic evaluations
+10.58
+10.59
+10.60
+10.61
+10.62
+10.63
+10.64
+10.65
+Objective
+(d) TSP-GLS
+650
+700
+750
+10.59
+10.60
+MCTS+DPO
+MCTS-EPPL
+Figure I.2: Convergence curves over heuristic evaluations for (a) CVRP, (b) MKP, (c) OP, and (d)
+TSP-GLS. Shaded bands show standard deviations, and insets highlight the late-evaluation region.
+Higher objectives are better for MKP and OP; lower objectives are better for CVRP and TSP-GLS.
+I.4
+UPDATE FREQUENCY AND COMPLETION PAIRS
+Update frequency.
+We varied the number K of node expansions between DPO updates on CVRP.
+For each setting we averaged search time and test cost over ten runs. The horizontal axis in Fig-
+ure I.3(a) gives the percentage reduction in mean time relative to updating after every expansion.
+0
+4
+8
+12
+Search time saved (%)
+27.0
+27.5
+28.0
+CVRP objective ↓
+K = 1
+K = 2
+K = 3
+(a) Update frequency
+OP
+CVRP
+MKP
+TSP
+0
+5
+10
+15
+20
+25
+Rollout frequency (%)
+(b) All invalid or all valid and tied
+MCTS-EPPL
+w/o completion
+Figure I.3: (a) CVRP cost versus time saved. Error bars show one sample standard deviation. (b)
+Mean fraction of four-candidate rollouts with all candidates invalid or all valid and tied. Each setting
+uses ten runs.
+Figure I.3(a) shows the lowest mean CVRP cost at K = 1. Compared with updating after every
+expansion, updating every two or three expansions reduced mean search time by 8.4% and 12.0%,
+respectively, and increased mean cost by 0.18% and 0.52%.
+Rollouts without a strict comparison.
+For each run we counted four-candidate rollouts in which
+either all candidates were invalid or all four were valid and had identical objectives after rounding
+29
+
+
+--- Page 30 ---
+to five decimal places. We divided this count by the number of four-candidate rollouts and averaged
+the proportions across runs.
+Removing tree-augmented completion increased this fraction on all four tasks (Figure I.3(b)). The
+largest change occurred on TSP, from 4.08% to 21.73%. The latter estimate varied considerably
+across runs (SD 18.84 percentage points).
+Completion pairs with lower immediate quality.
+At N = 200, the full method achieved
+55.60161 ± 0.87145 on OP. Removing only completion pairs whose preferred heuristic had a worse
+immediate objective yielded 55.50716 ± 0.77357. The full method achieved a 0.17% higher mean
+with a slightly larger sample standard deviation.
+I.5
+COMPUTATIONAL COST AND CANDIDATE VALIDITY
+Table I.9 compares search time and additional GPU memory for the three fine-tuned methods on the
+same hardware.
+Table I.9: Computational cost under the common 1,000-heuristic-evaluation budget. Search time
+is the mean wall-clock time per run across CVRP-ACO, OP-ACO, TSP-GLS, and MKP-ACO.
+Fine-tuning GPU memory is the incremental usage of all method-owned processes relative to that
+method’s inference-only baseline, reported as the mean and peak during fine-tuning. All methods
+use the same 24-GB RTX 4090 hardware.
+Method
+Search time (h)↓
+Mean memory
+increase (GB)
+Peak memory
+increase (GB)
+CALM (local)
+1.44
+2.1
+2.5
+EvoTune (budget-matched)
+13.25
+3.9
+6.2
+MCTS-EPPL (ours)
+3.18
+2.2
+2.7
+The evaluation budget counts heuristic evaluations. Two methods can reach that budget with different
+prompt lengths, completion lengths and numbers of auxiliary requests. Figure I.4(a) separates the
+input tokens used for main generation and description processing from the output tokens generated
+per run.
+CALM
+MCTS-EPPL
+0
+200
+400
+600
+800
+1000
+Tokens per run (thousands)
+153
+149
+922
+421
+(a) Generation workload
+Main input
+Description input
+Output
+0
+10
+20
+30
+40
+Invalid candidates (%)
+10.3
+37.1
+CALM
+9.9
+25
+MCTS+DPO
+7.7
+22.9
+MCTS-EPPL
+(b) Invalid candidate rates
+Qwen2.5-7B
+Llama 3.1-8B
+Figure I.4: (a) Recorded input and output tokens per run, in thousands. (b) Invalid candidates as a
+percentage of generated candidates for each method and INT4 backbone.
+Token accounting.
+The main generation request averaged 1,098 input tokens for MCTS-EPPL
+and 610 for CALM. Description processing contributed about 70% of MCTS-EPPL’s generation-
+30
+
+
+--- Page 31 ---
+related input tokens. CALM had no separate description-processing entry. Completions averaged
+354 and 149 tokens per candidate, respectively.
+Candidate generation and DPO updates accounted for 46.7% and 36.5% of recorded MCTS-EPPL
+time. Together these stages occupied 83.2% of the run.
+Candidate validity.
+Figure I.4(b) counts invalid outputs among generated candidates. Recorded
+failures included syntax errors, missing code and missing target functions. All three methods had
+higher invalid rates with Llama than with Qwen. MCTS-EPPL had the lowest rate under each back-
+bone.
+I.6
+BACKBONE COMPARISON AND TRAINING DIAGNOSTICS
+Backbone comparison.
+We evaluated CALM, MCTS+DPO and MCTS-EPPL with Llama 3.1-
+8B-Instruct INT4 on OP and CVRP. Table I.10 shows that MCTS-EPPL retained its mean advantage
+over MCTS+DPO on both tasks, raising the mean OP objective by 2.16% and lowering mean CVRP
+cost by 2.85%.
+Table I.10: Llama 3.1-8B-Instruct INT4 test objectives at N = 200 (mean ± SD).
+Task
+CALM
+MCTS+DPO
+MCTS-EPPL
+OP (N = 200) ↑
+52.72902 ± 2.95210 54.43187 ± 1.54590 55.60828 ± 0.49956
+CVRP (N = 200) ↓29.29916 ± 1.56523 28.58208 ± 2.05145 27.76610 ± 0.70142
+Training diagnostics.
+We examined candidate validity alongside gradient norms and DPO loss to
+check whether better test objectives coincided with changes in the optimization process. Table I.11
+summarizes the recorded norms before clipping, using the median for typical updates and the 99th
+percentile for large updates.
+Table I.11: Candidate validity, pre-clipping gradient norms and DPO loss.
+Metric
+MCTS-EPPL
+MCTS+DPO
+EvoTune
+Valid candidates
+92.3%
+90.1%
+45.65%
+Gradient norm: median / P99
+4.90 / 18.13
+6.59 / 25.42
+313.35 / 938.18
+DPO loss: mean ± SD
+0.720 ± 0.304
+0.745 ± 0.251
+0.6931 ± 0.0000
+MCTS-EPPL produced 2.2 percentage points more valid candidates than MCTS+DPO. Its median
+and upper-tail gradient norms were also lower.
+I.7
+WHAT DO RANKING REVERSALS CAPTURE?
+The feedback comparison in Table I.7 measures final test performance. To examine what a reversal
+means locally, we compared the ordering of two siblings with the ordering of their best first-layer
+descendants in five independent searches each on OP and CVRP.
+Event selection.
+Whenever expanding sibling A reversed the EPS order and generated a prefer-
+ence pair, we saved the tree, LoRA state and node scores. From this state we expanded sibling B
+with the same operator and reference individual, requesting the same number of candidates. We
+ranked the two branches by the best search-set objective among their immediate descendants and
+restored the saved search state and continued the search.
+Table I.12: Mean reversal counts and ranking agreement per search on OP and CVRP.
+Measure
+Average per run
+Ranking-reversal events
+72
+Post-reversal EPS ordering agrees
+56/72 (77.8%)
+Immediate objective ordering agrees
+16/72 (22.2%)
+31
+
+
+--- Page 32 ---
+Interpretation.
+After observing the expansion of sibling A, the updated EPS ranking agreed with
+the ordering of the best first-layer descendants in 77.8% of the selected reversal events, compared
+with 22.2% for the immediate objective (Table I.12).
+I.8
+OPERATOR WEIGHTS AND REFERENCE POLICY
+Shared weights and comparison baselines.
+The common reference is 1:2:2:1 in the order
+e2, m1, m2, s1, with ksave = 2. For a tested mean m and the shared mean m0, Figure I.5(a) reports
+100(m −m0)/|m0| for maximization and the negative for minimization. Positive values indicate
+improvement.
+1:1:1:1
+1:2:2:1
+4:2:1:1
+OP
+CVRP
+MKP
+TSP
+-0.315
+0
++0.166
++0.145
+0
+-2.644
+-0.507
+0
+-0.038
+-0.069
+0
+-0.032
+(a) Operator weights
+Relative gain (%)
+Fixed 1
+5
+25
+50
+26
+27
+28
+29
+(b) Sync interval
+CVRP↓
+Fixed 1
+5
+25
+50
+100
+102
+104
+(c) Sync interval
+MKP↑
+Figure I.5: (a) Gains relative to the shared default (bold zeros). The middle column shows the shared
+weights. Colors use a symmetric logarithmic scale. (b,c) Mean objectives with one standard devia-
+tion. Numeric intervals count DPO updates between reference synchronizations.
+Relative to the shared weights, 4:2:1:1 improves OP by 0.166% but raises CVRP cost by 2.644%.
+Uniform weights lower CVRP cost by 0.145%. The shared setting gives the best mean on MKP and
+TSP.
+Retained candidates.
+On MKP at N = 500, the ten-run mean was 103.15732 ± 0.52166 for
+ksave = 2 and 102.91066±1.52750 for ksave = 4. Retaining two candidates yielded a 0.24% higher
+mean and a smaller sample standard deviation.
+Reference policy.
+By default, we compute reference probabilities with the LoRA adapter disabled
+on the initial Qwen2.5-7B-Instruct model. Only the policy adapter receives updates. We compared
+this fixed reference with alternatives that synchronize the reference to the current policy after a
+specified number of DPO updates.
+The fixed reference has the best mean on both tasks. Synchronizing every update comes closest, with
+0.06% higher mean CVRP cost and a 0.16% lower mean MKP objective.
+32
+
+
+--- Page 33 ---
+I.9
+MODEL SIZE AND SEARCH TIME
+We compared CALM and MCTS-EPPL on CVRP using the 7B, 14B and 32B Qwen2.5-Instruct
+backbones with INT4 quantization. For each size we compared mean test costs within that backbone.
+We normalized mean search time by the corresponding 7B time to show the computational cost of
+increasing model size.
+7B
+14B
+32B
+27
+28
+29
+30
+CVRP objective ↓
+(a) Qwen2.5 performance
+CALM
+MCTS-EPPL
+7B
+14B
+32B
+0
+1
+2
+3
+4
+Relative mean search time
+1×
+1.6×
+3.4×
+(b) Runtime relative to 7B
+Figure I.6: (a) Mean CVRP cost with one standard deviation across runs. (b) Mean search time
+relative to the 7B backbone.
+MCTS-EPPL achieved a lower mean cost than CALM at every size (Figure I.6). Both methods
+improved from 14B to 32B. For MCTS-EPPL the 32B mean still exceeded the 7B mean by 0.38%,
+while mean search time reached 3.4× the 7B time. The 7B model thus combined the lowest observed
+mean cost for MCTS-EPPL with the shortest search time in this comparison.
+J
+MCTS-EPPL PSEUDOCODE
+Algorithms J.1 and J.2 give an implementation of MCTS-EPPL. In regular expansions, the shared
+weights in Section 4.1 give sampling probabilities (1/6, 1/3, 1/3, 1/6) for (e2, m1, m2, s1) by
+Eq. equation 9. Initialization and progressive widening follow separate rules. Here, Ch(v) denotes
+the children of v, xv is the prompt that generated node v, P is the fixed prompt template, and R
+denotes rank-biased sampling from a finite set.
+33
+
+
+--- Page 34 ---
+Algorithm J.1: MCTS-EPPL: selection, progressive widening, expansion, and MCTS backup.
+Require: πθ, πref, r, T, n, ksave, λ0, αPW, αEPS, βEPS, O = {e2, m1, m2, s1}, {wo}o∈O
+Ensure: πθ, T
+1: (T , G0, node set) ←(i1, e1); t ←|G0|; B ←∅
+2: while t < T do
+3:
+v ←r
+4:
+while Ch(v)̸ = ∅∧⌊N(v)αPW⌋< |Ch(v)| do
+5:
+λt ←λ0(T −t)/T
+6:
+v ←arg max
+c∈Ch(v)
+{︄
+Q(c) −qmin
+qmax −qmin
++ λt
+√︄
+ln(N(v) + 1)
+N(c)
+}︄
+7:
+end while
+8:
+P ←path(r, v); A ←P \ {r}; V ←⋃︁
+a∈A{z ∈T \ {r} : xz = xa}
+9:
+ρ−
+t−1(z) ←1 + ∑︁
+u∈V 1[xu = xz ∧EPSt−1(u) < EPSt−1(z)], ∀z ∈V
+10:
+if ⌊N(v)αPW⌋≥|Ch(v)| then
+11:
+(o, k) ←(e1, 1) if v = r; otherwise (o, k) ←(e2, 1)
+12:
+else
+13:
+Pr(o) = wo/ ∑︁
+o′∈O wo′, o ∈O; k ←ksave
+14:
+end if
+15:
+ξ ←∅; if o = e2, ξ ←R(node set); x ←P(v, o, ξ)
+16:
+for i = 1, . . . , n do
+17:
+yi ∼πθ(· | x); hi ←yi; ci ←(v, ξ, o, x, hi, f(hi))
+18:
+end for
+19:
+C ←{c1, . . . , cn}; Cval ←{c ∈C : f(hc) < +∞}; Gt ←Gt−1 ∪Cval
+20:
+Csave ←{c(j)}min(k,|Cval|)
+j=1
+, where f(hc(1)) ≤· · · ≤f(hc(|Cval|))
+21:
+T ←T ∪{(v, c) : c ∈Csave}; node set ←node set ∪Csave
+22:
+for all c ∈Csave do
+23:
+Q(c) ←g(hc); N(c) ←1
+24:
+end for
+25:
+qmin ←minz∈T \{r} Q(z); qmax ←maxz∈T \{r} Q(z)
+26:
+for all a ∈P, from v to r do
+27:
+Q(a) ←maxc∈Ch(a) Q(c); N(a) ←∑︁
+c∈Ch(a) N(c)
+28:
+end for
+29:
+({EPSt(a)}a∈A, Bon, Bsf) ←Algorithm J.2(A, V, Gt, C, v, o, x, ξ, node set, ρ−
+t−1)
+30:
+B ←B ∪Bon ∪Bsf; t ←t + |C|
+31:
+if B̸ = ∅then
+32:
+∆θ(x, y) ←log πθ(y|x)
+πref(y|x)
+33:
+θ ←arg min
+θLoRA
+⎧
+⎨
+⎩−1
+|B|
+∑︂
+(x,y+,y−)∈B
+log σ
+(︁
+β[∆θ(x, y+) −∆θ(x, y−)]
+)︁
+⎫
+⎬
+⎭
+34:
+B ←∅
+35:
+end if
+36: end while
+37: return πθ, T
+34
+
+
+--- Page 35 ---
+Algorithm J.2: EPS recomputation and evolutionary-potential-aware preference construction.
+Require: A, V, Gt, C, v, o, x, ξ, node set, ρ−
+t−1, αEPS, βEPS
+Ensure: {EPSt(a)}a∈A, Bon, Bsf
+1: Cval ←{c ∈C : f(hc) < +∞}
+2: for all a ∈A do
+3:
+Dt
+ℓ(a) ←{u ∈Gt : distgen(a, u) = ℓ, f(hu)̸ = f(hpar(u)), [ou̸ = e2 ∨f(hu)̸ =
+f(href(u))]}
+4:
+if Dt
+ℓ(a) = ∅for every ℓ≥1 then
+5:
+EPSt(a) ←f(ha)
+6:
+else
+7:
+Dt(a) ←max{ℓ: Dt
+ℓ(a)̸ = ∅}
+8:
+for ℓ= 1, . . . , Dt(a) do
+9:
+St
+ℓ(a) ←αEPS minu∈Dt
+ℓ(a) f(hu) + 1−αEPS
+|Dt
+ℓ(a)|
+∑︁
+u∈Dt
+ℓ(a) f(hu)
+10:
+end for
+11:
+EPSt(a) ←
+∑︁Dt(a)
+ℓ=1
+βℓ−1
+EPSSt
+ℓ(a)
+∑︁Dt(a)
+ℓ=1
+βℓ−1
+EPS
+12:
+end if
+13: end for
+14: EPSt(z) ←EPSt(z) if z ∈A; otherwise EPSt(z) ←EPSt−1(z)
+15: ρ+
+t (z) ←1 + ∑︁
+u∈V 1[xu = xz ∧EPSt(u) < EPSt(z)], ∀z ∈V
+16: (c[1], . . . , c[m]) ←sort(Cval; f(hc) ↑)
+17: Bon ←{(x, hc[j], hc[j+1]) : 1 ≤j < m, f(hc[j]) < f(hc[j+1])}
+18: C0 ←{c ∈C : c /∈Cval ∨f(hc) = f(hv) ∨[o = e2 ∧f(hc) = f(hξ)] ∨∀c′ ∈Cval, f(hc′) =
+f(hc)}
+19: for all c ∈C0 do
+20:
+E(c) ←{z ∈node set : z /∈{v, ξ, c}, hz̸ = hc, f(hz) /∈{f(hc), f(hv)}}
+21:
+if {z ∈E(c) : f(hz) < f(hc)}̸ = ∅then
+22:
+z+ ←R({z ∈E(c) : f(hz) < f(hc)})
+23:
+else if E(c)̸ = ∅then
+24:
+z+ ←R(E(c))
+25:
+end if
+26:
+Bon ←Bon ∪{(x, hz+, hc)} if z+ exists
+27: end for
+28: Bsf ←{(xab, ha, hb) : a, b ∈V, a̸ = b, xa = xb, [ρ−
+t−1(a) −ρ−
+t−1(b)][ρ+
+t (a) −ρ+
+t (b)] <
+0, EPSt(a) < EPSt(b)}
+29: return {EPSt(a)}a∈A, Bon, Bsf
+35

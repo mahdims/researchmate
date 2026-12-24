@@ -1,0 +1,2107 @@
+--- Page 1 ---
+ISL-OR-Agent: Autonomous Optimization
+Modeling for Traffic Engineering in LEO Satellite
+Networks
+Pengcheng Luo and Bowen Zhang
+Abstract—Low Earth orbit satellite networks such as Starlink
+can relay traffic across satellites to multiple ground gateways,
+helping sustain broadband service during congestion or outages.
+Meeting bandwidth and delay guarantees in these networks
+requires coordinating flow admission, gateway selection, and per-
+path rates. Most satellite traffic engineering methods assume
+a predefined formulation, leaving operators to translate new
+service rules into optimization constraints and solver code. We
+propose ISL-OR-Agent, a framework that automates mathe-
+matical modeling and solving for multi-gateway satellite traffic
+engineering. A large language model (LLM) agent maps service
+rules to constraints and uses executable rule checks to refine
+the model and solver code, yielding a reusable program that
+produces independently verifiable allocations. In simulations of
+256- and 512-satellite networks based on Starlink orbital data,
+ISL-OR-Agent achieves the highest mean weighted admission for
+guaranteed traffic among the evaluated state-of-the-art methods
+under both candidate-path settings. A single generated program
+also finds optimal allocations in under one second on each of
+54 scalability instances, with up to 384 concurrent flows. These
+results show how automated modeling can help satellite networks
+accommodate new service rules while maintaining high-quality
+allocations as the number of flows grows.
+Index
+Terms—Inter-satellite
+links,
+large
+language
+model
+agents, low Earth orbit networks, mathematical optimization,
+traffic engineering.
+I. INTRODUCTION
+A. Background and Motivation
+L
+OW Earth orbit (LEO) satellite networks extend broad-
+band coverage to areas with limited terrestrial infras-
+tructure and can provide an alternative when terrestrial links
+fail [1]. A user terminal sends traffic to a satellite, which
+forwards it to the Internet through a ground gateway. A
+gateway outage can therefore interrupt service for users whose
+satellite links remain available. In Starlink, laser inter-satellite
+links (ISLs) allow traffic to cross the constellation and return
+to Earth through an operating gateway elsewhere. During the
+April 2025 blackout in Spain and Portugal, Starlink reports
+This work was supported by the National Science and Technology Major
+Project of China under Grant 2025ZD1602400. (Corresponding author:
+Bowen Zhang.)
+Pengcheng Luo and Bowen Zhang are with Ningbo Artificial Intelligence
+Institute, Shanghai Jiao Tong University, Ningbo 315000, China, and also
+with the School of Automation and Intelligent Sensing, Shanghai Jiao Tong
+University, Shanghai 200240, China, and the Key Laboratory of System
+Control and Information Processing, Ministry of Education of China, Shanghai
+200240, China (e-mail: luopeng69131@sjtu.edu.cn; bwz96sco@sjtu.edu.cn).
+The source code will be made available at https://github.com/luopeng69131/
+ISL-OR-Agent.
+Fig. 1. Rerouting an emergency video flow through an alternative gateway
+after a local outage.
+that it rerouted traffic over these links to gateways in Italy
+after Spanish ground stations lost power [2], [3].
+Fig. 1 uses an emergency video call to illustrate this detour.
+To keep the call going, the new route must provide enough
+bandwidth for the video and keep latency low enough for
+conversation [4]. Paths to an operating gateway can differ in
+propagation delay depending on the ISLs they traverse [5]. If
+no path within the call’s delay limit has enough bandwidth
+on its own, splitting the stream across several eligible paths
+to the same gateway can meet its required rate. As other
+flows are diverted from the failed gateway, they may share
+those ISLs or the same downlink. The bandwidth available
+to the call then depends on where the other flows leave the
+constellation and how their traffic is split. This makes flow
+admission, gateway selection, and per-path rate allocation a
+joint traffic engineering (TE) problem.
+Prior work has studied routing and traffic splitting under
+link capacity constraints [6]. SaTE allocates traffic across
+precomputed paths [7], and Dou et al. use load-aware gate-
+way assignment to relieve downlink congestion [8]. IntentOpt
+shows that network intents and topology sketches can be
+translated into optimization code [9]. In multi-gateway satellite
+TE, a new service guarantee can change the allocation problem
+1
+arXiv:2612.34426v1  [eess.SY]  21 Dec 2026
+
+
+--- Page 2 ---
+itself. If admitted video flows must retain their minimum rates
+after any single gateway outage, for example, admission in
+normal operation depends on the routes and capacity available
+in each outage scenario. A remaining challenge is to turn such
+guarantees into constraints on admission, gateway selection,
+and path rates, and generate a program that enforces them.
+An engineering specification can state which flows must
+retain service after an outage, while network data describe the
+paths and capacity available in each case. Tool-using large
+language model (LLM) agents such as Codex can read these
+inputs, write solver code, and refine it using execution feed-
+back. Prior work has applied this approach to mathematical
+optimization modeling [10], [11]. For gateway outage protec-
+tion, an agent can link normal-operation admission decisions to
+minimum-rate constraints in each outage scenario and invoke a
+solver to allocate capacity. Development checks with sufficient
+and insufficient backup capacity can then test whether the
+generated program enforces the guarantee.
+We propose ISL-OR-Agent, which uses an LLM agent to
+translate service specifications into mathematical optimization
+models and executable solver programs. The generated pro-
+gram invokes an optimization solver to decide which flows
+to admit, which gateways to use, and how much bandwidth
+to allocate to each path. Operators can thus obtain verifiable
+allocations under a new service specification and recompute
+them as network conditions and demand change.
+B. Contributions
+We make three contributions to autonomous optimization
+for multi-gateway satellite TE.
+• We formulate multi-gateway TE as a joint optimization of
+guaranteed-flow admission, egress gateway selection, and
+per-path rates under propagation delay limits and shared
+capacity constraints. The formulation captures multipath
+routing to a common gateway, shared quotas, and gateway
+outage protection that links admission in normal operation
+to backup capacity.
+• We develop ISL-OR-Agent, which links each service rule
+to the sets, variables, or constraints that enforce it and
+translates solver outputs into per-flow allocation records.
+Its LLM agent runs executable positive and negative
+checks derived from the specification and uses the results
+to refine the model and code before freezing the program.
+• In simulations of 256- and 512-satellite networks built
+from Starlink orbital elements, ISL-OR-Agent outper-
+forms all evaluated state-of-the-art TE methods in mean
+weighted guaranteed admission under both candidate-set
+settings. The same generated program also delivers an
+optimal allocation in under one second for each of the 54
+scalability instances, with up to 384 concurrent flows.
+C. Organization
+Section II reviews satellite TE and LLM-assisted optimiza-
+tion modeling. Section III formulates the multi-gateway traffic
+allocation problem. Section IV presents the design of ISL-
+OR-Agent. Section V evaluates communication performance,
+solver program reuse, and modeling under new service speci-
+fications. Section VI concludes the paper.
+II. RELATED WORK
+We review TE in LEO satellite networks and LLM-assisted
+optimization modeling for networks. The former establishes
+how gateway selection and service requirements shape traffic
+allocation. The latter studies how those requirements can
+be translated into executable optimization programs. Table I
+compares how representative methods obtain their models,
+what they return, and how they evaluate the results.
+A. Traffic Engineering in LEO Satellite Networks
+Orbital motion changes which satellites can communicate
+and which gateways they can reach. Hypatia models how
+these changes affect end-to-end routes and latencies [15],
+and Bhattacherjee and Singla show how the design of inter-
+satellite connectivity shapes path latency and capacity [16].
+Measurements of the operational Starlink network further
+show that the service available to concurrent flows varies with
+access-link reconfiguration and demand [17]. When several
+gateways are reachable, routing can shift demand between
+downlinks. Chen et al. combine gateway assignment with
+distributed congestion-aware routing [18]. Dou et al. use load-
+aware gateway assignment (LAGA) to reduce peak down-
+link utilization while bounding the additional propagation
+delay [8]. The choice of gateway thus determines both where
+a flow consumes downlink capacity and which ISLs it shares
+with other traffic.
+Once several routes are available, the question is how to
+allocate their capacity among concurrent flows. Guo et al.
+find high-capacity routes within a delay bound [19], and
+Grislain et al. use sequential randomized rounding (SRR) to
+select one route per flow from the solution of a continuous
+relaxation [20]. SaTE uses a learned model to allocate traffic
+across precomputed paths at low computational latency [7].
+For traffic with different quality of service (QoS) requirements,
+SQ-ROQ coordinates routing, bandwidth allocation, and queue
+management [21], while HAPS uses aggregate quotas to
+guide the packing of flows at different priority levels [22].
+Under shared capacity, admitting a guaranteed flow commits
+bandwidth along its paths and at its destination gateway. These
+commitments tie admission to both path rates and egress
+selection.
+Service protection extends this coupling across operat-
+ing conditions. TeaVaR allocates wide-area network capacity
+subject to an availability target [23]. In satellite networks,
+Guo et al. examine how satellite failures affect inter-satellite
+connectivity and how rerouting helps restore service [24].
+Bhosale et al. assess the capacity a LEO network could offer
+when terrestrial submarine cables fail [25]. A gateway-outage
+guarantee, for example, makes admission in normal operation
+depend on the capacity available at surviving gateways.
+These studies show how gateway selection, traffic alloca-
+tion, and service protection can be optimized under specified
+operating policies. When an operator revises the policy itself,
+a further question is how the new requirements should enter
+the formulation. A change in permitted egresses, for example,
+can alter which flows can be served even on the same network.
+2
+
+
+--- Page 3 ---
+TABLE I
+MODEL FORMULATION AND VALIDATION IN TRAFFIC ENGINEERING AND OPTIMIZATION AGENTS.
+Method
+How the model is obtained
+Output
+What is validated
+LEO TE
+LAGA [8]
+Prespecified gateway assignment model
+Gateway assignments
+Peak downlink utilization and added delay
+SaTE [7]
+Prespecified TE objective
+Path rates
+Allocation quality and runtime
+Automatic optimization modeling
+OR-LLM-Agent [11]
+Formulation generated from a problem
+description
+Formulation and solver code
+Benchmark solve results
+NEMO [12]
+Formulation generated from a problem
+description
+Optimizer and simulator
+Execution cross-checks and benchmark results
+Network intent and control
+IntentOpt [9]
+Formulation generated from text and
+network sketches
+Solver code and testbed rules
+Benchmark solves and testbed checks
+STR-Agent [13]
+Routing tools selected from service intent
+Routes
+Intent accuracy and simulated delay
+Zhang et al. [14]
+LLM-generated satellite-to-ground
+transmission model
+Transmission decisions
+Simulated transmission performance
+ISL-OR-Agent
+Formulation generated from satellite
+service rules and network data
+Reusable solver program and
+per-flow allocations
+Rule checks and independent verification of
+allocations from frozen programs on unseen
+instances
+The revised rule must therefore be reflected in the constraints
+that link flow admission, gateway choice, and path rates.
+B. LLM-Assisted Optimization Modeling for Networks
+Automatic formulation seeks to recover the decisions,
+objectives, and constraints implied by a problem descrip-
+tion. ORLM trains models for optimization formulation with
+domain-specific data [26], and LLMOPT uses instruction
+tuning to learn both problem formulation and solver code
+generation [27]. Astorga et al. search over candidate for-
+mulations [28], and OptiTree retrieves modeling guidance
+from a hierarchy of problem types [29]. These approaches
+establish ways to express requirements in a form that can be
+implemented and tested with a solver.
+Execution feedback can help check whether a formula-
+tion has been implemented as intended. Chain-of-Experts
+coordinates specialist roles to tackle complex operations re-
+search problems [30]. OptiMUS and OR-LLM-Agent connect
+formulation and code generation with solver execution and
+debugging [10], [11]. OR-R1 uses execution outcomes to guide
+test-time adaptation [31], while NEMO uses discrepancies
+between an independently generated optimizer and simulator
+to guide repair [12]. These workflows use the behavior of an
+executable program to test and refine the formulation.
+In network operations, the output also has to be expressed
+in a form that can be checked against the intended behav-
+ior. NetComplete completes partial device configurations to
+satisfy specified routing policies [32]. NetConfEval evaluates
+LLMs on translating requirements into formal specifications,
+configurations, and routing logic [33], while Net-Copilot uses
+protocol knowledge and search for network configuration
+synthesis [34]. For intents that require optimization, IntentOpt
+generates solver code from text and network sketches [9].
+Its testbed example converts a minimum-cost flow solution
+into OpenFlow rules and checks their behavior. This connects
+the solver’s output to concrete network decisions that can be
+verified.
+For TE, those decisions determine how network resources
+are shared. LMTE uses a language model to compute path-
+splitting ratios for a specified wide-area TE objective [35].
+STR-Agent interprets service requests and selects routing tools
+in response to service requirements and congestion in a LEO
+network [13]. For satellite-to-ground transmission, Zhang et
+al. use an LLM to formulate the optimization problem and
+a mixture-of-experts policy to solve it [14]. In multi-gateway
+satellite TE, a formulation also has to capture how individual
+service requirements interact through shared ISL and downlink
+capacity.
+Work on automatic formulation and network intent provides
+tools for generating optimization code and checking the de-
+cisions it produces. For satellite TE, a complementary test is
+whether the generated program continues to honor the service
+specification as the network and traffic inputs change. When
+the specification itself changes, the corresponding question is
+whether a newly generated program can implement the revised
+rules and produce gateway, path, and rate allocations that can
+be checked independently.
+III. MULTI-GATEWAY TRAFFIC ENGINEERING MODEL
+A LEO satellite network can deliver a flow through a nearby
+ground gateway or relay it across the constellation to another
+gateway. The available routes differ in latency and capacity.
+An admitted guaranteed flow must receive its agreed minimum
+rate over paths that meet any specified latency limit. We
+formulate the joint admission and allocation problem for a
+network snapshot and show how service rules change the set
+of feasible allocations.
+A. Network Snapshot, Candidate Paths, and Service Require-
+ments
+A path starts at a flow’s ingress satellite and reaches the
+ground through a gateway. Its traffic uses capacity on every
+hop, and the propagation delay includes the final downlink.
+3
+
+
+--- Page 4 ---
+A directed graph G = (V, A) represents the links available
+in a network snapshot. Its nodes comprise the satellites and
+a common ground sink. Each gateway 𝑒∈E has a distinct
+downlink arc 𝑎𝑒from its serving satellite to the sink. Arc 𝑎
+has available capacity 𝑐𝑎and one-way propagation delay 𝛿𝑎.
+An admitted guaranteed flow must receive at least its
+minimum rate. Best-effort flows may receive partial service
+as capacity permits. Let F be the set of flows and Fg its
+guaranteed subset. Each flow 𝑓requests rate 𝑑𝑓. A guaranteed
+flow also has a minimum rate 𝑚𝑓satisfying 0 < 𝑚𝑓≤𝑑𝑓and
+an admission weight 𝑤𝑓.
+Let P0
+𝑓𝑒denote the candidate paths from the ingress of flow
+𝑓to gateway 𝑒. For a flow with a propagation delay limit 𝐷𝑓,
+a path is eligible only if the sum of the delays of all its links
+meets that limit.
+ℓ𝑝=
+∑︁
+𝑎∈𝑝
+𝛿𝑎,
+P𝑓𝑒= {𝑝∈P0
+𝑓𝑒: ℓ𝑝≤𝐷𝑓}.
+(1)
+If a flow has no delay limit, all its candidate paths are eligible.
+A gateway is eligible for flow 𝑓whenever it has at least one
+eligible path, giving E 𝑓= {𝑒∈E : P𝑓𝑒≠∅}.
+B. Admission, Gateway Selection, and Path Rates
+Several paths can carry a guaranteed flow together even
+when each alone falls short of its minimum rate. Under
+the single-egress specification, each served flow chooses one
+gateway and may split its rate among paths to that gateway.
+The binary variables 𝑧𝑓and 𝑦𝑓𝑒indicate whether guaran-
+teed flow 𝑓is admitted and whether flow 𝑓uses gateway 𝑒,
+respectively. The continuous variable 𝑥𝑓𝑝≥0 denotes the rate
+assigned to path 𝑝. Summing the rates on paths to the same
+gateway gives 𝑡𝑓𝑒= ∑︁
+𝑝∈P𝑓𝑒𝑥𝑓𝑝. The total rate delivered to
+flow 𝑓is 𝑟𝑓= ∑︁
+𝑒∈E 𝑓𝑡𝑓𝑒.
+For 𝑒∉E 𝑓, set 𝑦𝑓𝑒= 𝑡𝑓𝑒= 0. At each eligible gateway,
+𝑈𝑓𝑒= min{𝑑𝑓, 𝑐𝑎𝑒} bounds a flow’s rate by its demand
+and the gateway’s downlink capacity. Admission, gateway
+selection, and rates are linked by
+∑︁
+𝑒∈E 𝑓
+𝑦𝑓𝑒= 𝑧𝑓,
+𝑓∈Fg,
+∑︁
+𝑒∈E 𝑓
+𝑦𝑓𝑒≤1,
+𝑓∈F \ Fg,
+𝑡𝑓𝑒≤𝑈𝑓𝑒𝑦𝑓𝑒,
+𝑓∈F , 𝑒∈E 𝑓,
+𝑟𝑓≤𝑑𝑓,
+𝑓∈F ,
+𝑟𝑓≥𝑚𝑓𝑧𝑓,
+𝑓∈Fg.
+(2)
+The rate bound on 𝑡𝑓𝑒permits traffic only on paths to the
+selected gateway. An admitted guaranteed flow must reach its
+minimum rate through that gateway, and a rejected guaranteed
+flow receives zero. Best-effort flows can use at most one
+gateway and receive any rate up to their demand, subject to
+available capacity.
+Paths to different gateways can share ISLs. Flows using the
+same gateway also compete for its downlink capacity. For each
+arc 𝑎, the sum of the rates assigned to all paths that traverse
+it must satisfy∑︁
+𝑓∈F
+∑︁
+𝑒∈E 𝑓
+∑︁
+𝑝∈P𝑓𝑒
+𝑎∈𝑝
+𝑥𝑓𝑝≤𝑐𝑎,
+𝑎∈A.
+(3)
+TABLE II
+OPERATING SPECIFICATIONS AND THEIR EFFECTS ON THE FORMULATION.
+Operating specification
+Model constraints
+Eligible egresses and
+best-effort caps
+Per-flow egress lists and aggregate
+best-effort limits per egress
+Dual egress with shared
+quotas
+Required egress count, minimum share per
+selected egress, and group quotas
+Single-gateway outage
+protection
+Normal admissions and primary egresses
+coupled to scenario-specific allocations
+As a result, guaranteed flows that are feasible individually may
+compete for service on a shared bottleneck.
+C. Guaranteed Admission and Delivered Rate
+Under congestion, giving more bandwidth to best-effort
+traffic can increase total delivery at the expense of a guaran-
+teed flow’s minimum rate. We therefore prioritize guaranteed
+admission, then seek the highest total delivered rate at that
+level of service.
+Let 𝑊denote the sum of the weights of admitted guar-
+anteed flows and 𝑇the total rate delivered to all flows. The
+lexicographic objective is
+lex max𝑧,𝑦,𝑥(𝑊,𝑇),
+𝑊=
+∑︁
+𝑓∈Fg
+𝑤𝑓𝑧𝑓,
+𝑇=
+∑︁
+𝑓∈F
+𝑟𝑓.
+(4)
+We maximize 𝑊over feasible allocations to obtain 𝑊★, then
+fix 𝑊= 𝑊★and maximize 𝑇. The second stage can change
+which guaranteed flows are served as long as their combined
+weight stays at 𝑊★. Equations (1)–(4) describe the mixed-
+integer linear formulation for selectable single-egress service.
+The same objective order applies to the service specifications
+below.
+D. Formulations for Additional Service Rules
+An operator can restrict where traffic leaves the constel-
+lation, require two gateways to share a flow, or guarantee a
+minimum rate after a gateway outage. Each policy changes
+the feasible allocations even on the same network snapshot.
+Table II summarizes the constraints introduced by these poli-
+cies.
+An egress list limits each flow to gateways permitted by the
+operator. In this case, E 𝑓is restricted to gateways on the list
+that have at least one latency-eligible path. An operator can
+also limit aggregate best-effort traffic at a gateway to leave
+capacity for guaranteed flows. With a best-effort cap 𝐵be
+𝑒, the
+rates of such flows must satisfy
+∑︁
+𝑓∈F\Fg
+𝑡𝑓𝑒≤𝐵be
+𝑒,
+𝑒∈E.
+(5)
+Both traffic classes still count toward the physical downlink
+capacity in (3).
+For some guaranteed flows, the operator may require two
+distinct gateways and a minimum share at each. Let 𝑘𝑓∈
+{1, 2} be the required gateway count for admitted guaranteed
+4
+
+
+--- Page 5 ---
+Fig. 2. ISL-OR-Agent workflow for generating and reusing a solver program.
+flow 𝑓. When 𝑘𝑓= 2, each selected gateway must deliver at
+least one quarter of the flow’s actual total rate. If flows also
+share a quota, let Fℎbe the set of flows in group ℎand let 𝐵ℎ𝑒
+be that group’s rate limit at gateway 𝑒. The model enforces
+these requirements through
+∑︁
+𝑒∈E 𝑓
+𝑦𝑓𝑒= 𝑘𝑓𝑧𝑓,
+𝑡𝑓𝑒≥1
+4
+(︁𝑟𝑓−𝑑𝑓(1 −𝑦𝑓𝑒))︁,
+∑︁
+𝑓∈Fℎ
+𝑡𝑓𝑒≤𝐵ℎ𝑒.
+(6)
+The first constraint replaces the single-gateway admission
+condition for guaranteed flows. The second applies to each
+eligible gateway of a dual-egress guaranteed flow. When
+𝑦𝑓𝑒= 1, it requires that gateway to carry at least 𝑟𝑓/4. The
+last constraint applies to each specified group and gateway
+pair. For a two-gateway flow, the rate at each gateway counts
+toward its own group quota, while the flow contributes to the
+admission objective once. A group can reach its quota even
+when the gateway still has spare capacity.
+Gateway outage protection makes normal admission depend
+on what the surviving network can support. A guaranteed flow
+whose primary gateway fails may have to move to a backup
+gateway. Flows whose primaries remain available continue to
+use those gateways, and their traffic still consumes capacity in
+the outage scenario.
+In the normal plan, each served flow uses one permitted
+primary gateway. Let Ω be the set of single-gateway outages
+to protect against, and let 𝑒𝜔be the unavailable gateway
+in scenario 𝜔. The scenario capacities 𝑐𝜔
+𝑎are the original
+capacities with the downlink at 𝑒𝜔set to zero. Let 𝑧0
+𝑓and
+𝑦0
+𝑓𝑒denote normal admission and gateway selection. In each
+outage scenario, 𝑦𝜔
+𝑓𝑒, 𝑥𝜔
+𝑓𝑝, and 𝑟𝜔
+𝑓denote gateway selection,
+path rates, and the total delivered rate, respectively. For every
+𝜔∈Ω, the allocation satisfies
+∑︁
+𝑒∈E 𝑓
+𝑦𝜔
+𝑓𝑒= 𝑧0
+𝑓,
+𝑚𝑓𝑧0
+𝑓≤𝑟𝜔
+𝑓≤𝑑𝑓𝑧0
+𝑓,
+𝑦𝜔
+𝑓𝑒≥𝑦0
+𝑓𝑒,
+∑︁
+𝑓∈F
+∑︁
+𝑒∈E 𝑓
+∑︁
+𝑝∈P 𝑓𝑒
+𝑎∈𝑝
+𝑥𝜔
+𝑓𝑝≤𝑐𝜔
+𝑎.
+(7)
+The first two constraints apply to guaranteed flows. The third
+applies to those flows at eligible gateways 𝑒≠𝑒𝜔, preserving
+the primary gateway whenever it survives. The last constraint
+applies to every arc 𝑎∈A. Path eligibility follows (1), and
+the gateway-rate bound in (2) uses the scenario capacities.
+Best-effort flows receive zero rate in outage scenarios. If the
+specification supplies a recovery list R 𝑓, we impose 𝑦𝜔
+𝑓𝑒≤𝑦0
+𝑓𝑒
+for eligible gateways 𝑒∉R 𝑓, so a flow may move only to a
+permitted recovery gateway.
+Flows rerouted in the same outage share the available
+backup capacity. Flows that reroute in separate outage sce-
+narios can use the same capacity in their respective scenarios.
+Because both objectives in (4) are evaluated on the normal
+allocation, the capacity available after an outage can limit
+which flows are admitted in normal operation.
+A new network snapshot updates the paths and capacity
+available for allocation under a given specification. A new
+service rule can also change the relationships that the model
+must enforce, such as tying several flows to a shared quota or
+coupling normal admissions to backup allocations.
+IV. ISL-OR-AGENT DESIGN
+An engineering specification may allow a flow to split across
+several paths as long as they lead to the same gateway. To
+enforce this rule, the solver needs constraints that link the rate
+on each path to the gateway chosen for the flow. ISL-OR-
+Agent uses an LLM agent to derive these relationships from
+5
+
+
+--- Page 6 ---
+the specification, implement them in a solver program, and
+check the resulting allocations. The generated program can
+then serve new network and traffic instances under the same
+specification.
+A. Framework and Interfaces
+Changes in satellite positions and traffic load can alter the
+gateways and rates available to the same service. ISL-OR-
+Agent encodes the service rules in a reusable solver program
+and supplies the current network and traffic data at solve time.
+Fig. 2 shows how the program is generated and reused.
+The upper row of Fig. 2 starts with an engineering specifi-
+cation and a development instance. The specification defines
+the service requirements, and the instance supplies candidate
+paths, link capacities, and traffic demands. Within the dashed
+box, the LLM agent formulates the mathematical model, writes
+the solver code, and runs it on the development instance and
+targeted rule checks. Execution feedback guides revisions to
+the model or code. Once the development checks pass, the
+agent freezes the program for reuse.
+The frozen program connects the two rows of Fig. 2. For
+a new instance under the same specification, it constructs the
+variables and constraints, invokes a mathematical optimization
+solver, and exports each flow’s admission status, selected
+paths, and allocated rates. An independent verifier uses the
+instance data and candidate allocation to recompute delivered
+rates and link loads, then checks the network constraints
+and service rules. The allocation is delivered once it passes
+verification.
+Both stages use the same data contract C, which defines the
+instance fields and the allocation format. Given the operating
+specification 𝜎and development instance 𝐼0, the modeling
+stage produces
+(M𝜎, Π𝜎,𝑌0) = Agent(C, 𝜎, 𝐼0; T).
+(8)
+Here Agent denotes the LLM agent used in the modeling stage,
+with tools T for reading and writing files and running code.
+Its outputs are the documented formulation M𝜎, the frozen
+solver program Π𝜎, and the allocation 𝑌0 for the development
+instance. Subsequent instances 𝐼are passed to Π𝜎through the
+same data contract.
+B. From Engineering Specifications to Solver Programs
+A single-egress rule applies to the flow as a whole. To
+enforce it, the LLM agent must determine which path rates
+can be combined. Fig. 3 traces this step from the stated rule
+to an executable check for one guaranteed flow.
+Following a tool-assisted optimization modeling work-
+flow [11], the agent reads the engineering specification and
+public development instance with file tools and inspects the
+reported gateways, delays, and capacities. The flow in Fig. 3
+has a delay limit of 4 ms, so (1) excludes a 5 ms path to
+gateway 𝐵. The agent groups the remaining paths by gateway
+and associates one binary selector with each group. Let 𝑝𝐴be
+the remaining path to 𝐴, and 𝑝𝐵1 and 𝑝𝐵2 the paths to 𝐵. The
+model uses
+𝑡𝑓𝐴= 𝑥𝑓𝑝𝐴,
+𝑡𝑓𝐵= 𝑥𝑓𝑝𝐵1 + 𝑥𝑓𝑝𝐵2,
+𝑦𝑓𝐴+ 𝑦𝑓𝐵≤1,
+𝑚𝑓𝑦𝑓𝑒≤𝑡𝑓𝑒≤𝑈𝑓𝑒𝑦𝑓𝑒,
+(9)
+Fig. 3. Model generation and development checks for the single-egress rule.
+where the rate bounds apply to 𝑒∈{𝐴, 𝐵}. In this implemen-
+tation, selecting a gateway admits the guaranteed flow. The
+paths to that gateway must collectively meet the minimum
+rate, and the rate through the other gateway is zero.
+The agent documents how the rule maps to the variables
+and constraints, then implements the formulation in code. The
+program accounts for shared link capacity according to (3).
+After solving, it writes each positive path rate with its original
+path identifier.
+For the two checks on the right of Fig. 3, the agent runs the
+same code and varies only the minimum rate. At 5 Mbit/s, the
+path to 𝐴can provide at most 4 Mbit/s, so the program selects
+𝐵and delivers 6 Mbit/s across its two paths. This confirms that
+paths to the same gateway can carry the flow together. The
+two gateway groups can deliver 10 Mbit/s in aggregate. With
+a 7 Mbit/s minimum, the program rejects the flow because
+neither gateway can meet the requirement on its own. If a
+check fails, the agent inspects the solver status and exported
+path rates, revises the model or code, and reruns the checks.
+Prompt 1 summarizes the instructions for mapping rules to
+model elements, designing executable checks, and delivering
+a program with an allocation for the development instance.
+Prompt 1. Model Generation
+LLM Agent
+Read the engineering specification and the public
+development instance. Map each operating rule to
+the variables, constraints, or sets that enforce
+it. Write a reusable program that calls an
+optimization solver, solves the objectives in
+order, and exports the selected paths and their
+rates.
+Design and run executable positive and negative
+checks derived from the public specification. Use
+the results to check or revise the model and
+program.
+Deliver the formulation, the program, and the
+allocation computed for the development instance.
+C. Time-Bounded Optimization and Allocation Verification
+The throughput stage can reach its time limit before improv-
+ing the allocation found in the admission stage. The generated
+single-egress program therefore saves a checked allocation
+after optimizing admission and retains it while optimizing
+delivered rate. Algorithm 1 shows how the program selects
+which allocation to return.
+The weight 𝑊1 comes from the saved allocation. The
+solver’s status and bounds can establish whether it equals the
+optimum 𝑊★in (4). Once the first-stage optimum is certified,
+6
+
+
+--- Page 7 ---
+Algorithm 1 Two-Stage Optimization
+1: Input: instance 𝐼, operating specification 𝜎, and solver
+time limits.
+2: Instantiate the optimization model for 𝐼under 𝜎.
+3: Maximize the guaranteed admission weight 𝑊within the
+first-stage time limit.
+4: Save a checked feasible allocation 𝑌1, using the zero
+allocation as a fallback.
+5: Set 𝑊1 to the admission weight of 𝑌1.
+6: Fix 𝑊= 𝑊1 and maximize the total delivered rate 𝑇within
+the second-stage time limit.
+7: if a second-stage candidate 𝑌2 is available then
+8:
+Check 𝑌2 for feasibility and compute its objective
+values.
+9:
+if 𝑌2 is feasible, has weight 𝑊1, and delivers at least as
+much as 𝑌1 then
+10:
+𝑌1 ←𝑌2.
+11:
+end if
+12: end if
+13: Output: saved allocation 𝑌1, solver status, and available
+objective bounds.
+the second-stage bound can establish whether the allocation is
+lexicographically optimal.
+The independent verifier uses the exported path identifiers to
+recover the corresponding links from the input. For each flow
+𝑓, let U𝑓denote its output pairs (𝑝, 𝑣) of path and allocated
+rate. The verifier recomputes the delivered rate ˆ︁𝑟𝑓and the load
+ˆ︁𝐿𝑎on link 𝑎as
+ˆ︁𝑟𝑓=
+∑︁
+( 𝑝,𝑣)∈U𝑓
+𝑣,
+ˆ︁𝐿𝑎=
+∑︁
+𝑓∈F
+∑︁
+( 𝑝,𝑣)∈U𝑓
+𝑎∈𝑝
+𝑣.
+(10)
+It checks link capacities, guaranteed minimum rates, gate-
+way selection, and per-path delays. For outage protection, it
+checks the normal and contingency allocations and confirms
+that admitted guaranteed flows retain service as specified. It
+also recomputes the guaranteed admission weight and total
+delivered rate from the allocation for comparing verified plans.
+D. Program Reuse and Modeling for New Specifications
+A decrease in link capacity may force a flow to use another
+gateway under the existing single-egress rule. A requirement
+to use two gateways changes the service policy itself. Fig. 4
+uses these changes to illustrate when ISL-OR-Agent reuses a
+program and when it builds a new one.
+In the upper branch of Fig. 4, a link loses capacity and
+the service remains single-egress. The frozen program Π𝜎
+constructs the model for the updated instance 𝐼′ and solves
+for 𝑌′ = Π𝜎(𝐼′). The resulting allocation uses only gateway
+𝐵. The same program can handle changes in candidate paths,
+gateway counts, and traffic load under the same specification.
+In the lower branch, an admitted dual-egress flow must use
+two gateways, each carrying at least a quarter of its actual
+delivered rate. The LLM agent reads the new specification
+and development instance and generates a model and solver
+program for this policy. In the illustrated case, the generated
+Fig. 4.
+Program reuse and model generation after network and service
+changes.
+program enforces the gateway count and minimum shares
+through
+∑︁
+𝑒∈E 𝑓
+𝑦𝑓𝑒= 2𝑧𝑓,
+4𝑡𝑓𝑒≥𝑟𝑓−𝑑𝑓(𝑧𝑓−𝑦𝑓𝑒),
+𝑒∈E 𝑓.
+(11)
+For an admitted flow and a selected gateway, 𝑧𝑓= 𝑦𝑓𝑒= 1,
+so that gateway must carry at least 𝑟𝑓/4. Increasing delivery
+at one gateway raises the minimum rate required at the other
+because the share is based on total actual delivery.
+The agent checks this dependence in a dual-egress devel-
+opment case. In the allocation at the lower right of Fig. 4,
+gateways 𝐴and 𝐵deliver 12 and 4 Mbit/s, respectively,
+placing 𝐵exactly at its required share. The agent then changes
+the exported rate at 𝐴to 13 Mbit/s while keeping 𝐵’s rate
+at 4 Mbit/s. The checker recomputes the minimum at 𝐵as
+4.25 Mbit/s and rejects the modified allocation.
+After the development checks pass, the new program can
+be frozen and reused on later instances under the new spec-
+ification. Algorithm 2 brings the two branches together. The
+availability of a frozen program for 𝜎determines whether a
+new modeling session is needed. In either branch, the alloca-
+tion is checked independently against the current instance and
+service rules before delivery.
+V. EVALUATION
+A. Experimental Setup
+We evaluate how traffic already in the constellation is
+admitted, routed, and downlinked within a planning window.
+Satellite positions determine ground visibility, inter-satellite
+connectivity, and propagation delay. We use public orbital
+data to construct regional network snapshots [15], [36]. Each
+instance pairs a fixed topology and precomputed candidate
+paths with a generated traffic matrix [7]. Varying capacity,
+demand, or the service specification allows us to examine how
+these changes affect feasible allocations.
+1) Satellite Network and Link Construction: We select
+operational V2 Mini satellites from Starlink orbital elements
+and the associated catalog, then propagate their positions to
+the selected times using Simplified General Perturbations 4
+(SGP4) [36]. For each region, we choose the satellites closest
+in angular distance to its anchor. Among potential ISLs that
+meet the range and Earth-clearance requirements, we prioritize
+shorter links to connect the subnet and then add links subject to
+7
+
+
+--- Page 8 ---
+Algorithm 2 ISL-OR-Agent Workflow
+1: Input: data contract C, specification 𝜎, target instance 𝐼,
+time budgets, and either frozen Π𝜎or development inputs
+(𝐼0, T).
+2: if no frozen program is available for 𝜎then
+3:
+Generate M𝜎, Π𝜎, and positive and negative rule
+checks from the specification.
+4:
+Solve 𝐼0 and run the checks, revising the model or code
+with execution feedback within the generation budget.
+5:
+if the development run and rule checks do not both pass
+then
+6:
+return generation failure.
+7:
+end if
+8:
+Save 𝑌0 and freeze Π𝜎.
+9: end if
+10: Set 𝑌
+←𝑌0 if 𝑌0 was computed for 𝐼in this run.
+Otherwise, run Π𝜎on 𝐼within the solve budget to obtain
+𝑌.
+11: if 𝑌is missing or fails independent verification against 𝜎
+and 𝐼then
+12:
+return no verified allocation.
+13: end if
+14: Output: verified 𝑌and (M𝜎, Π𝜎,𝑌0) if newly generated.
+TABLE III
+SATELLITE AND GATEWAY NETWORK SETTINGS.
+Network setting
+Configuration
+Orbital data
+Starlink orbital elements and satellite catalog
+Altitude and inclination
+460–490 km, 52.7◦–53.6◦
+Regional anchors
+Western North America, Western Europe,
+East Asia
+Snapshots (UTC)
+March 6, 2026, at 03:00, 03:27, and 04:00
+ISL eligibility
+Range ≤1,250 km, Earth clearance
+≥80 km
+ISL degree
+At most 3 active links per satellite
+Gateway access
+3 sites with distinct access satellites, each
+with ≥2 ISLs and elevation ≥30◦
+ISL capacity (Mbit/s)
+240, 280, 320, 360, or 400 per directed link
+Downlink capacity (Mbit/s)
+340, 390, and 450 across the three gateways
+Generated subnets
+256 satellites
+512 satellites
+Network snapshots
+9
+9
+Physical ISLs
+374–379
+749–759
+Shortest-path propagation delay (ms)
+Median
+8.65
+9.54
+95th percentile
+20.39
+29.70
+the terminal limit. Each satellite can maintain up to three active
+ISLs, consistent with the reported number of laser terminals
+on V2 Mini satellites [2].
+We assign each representative ground site to the closest
+eligible access satellite, with a distinct satellite for each site.
+Table III lists the effective bandwidth available on ISLs and
+downlinks. We compute each path’s one-way propagation
+delay from the distances of its ISLs and its final downlink
+at the speed of light.
+All 18 subnets are connected. The delay statistics in Ta-
+ble III are computed over the shortest propagation paths from
+TABLE IV
+TRAFFIC CLASSES AND LOAD SETTINGS.
+Traffic class
+Guaranteed
+Best effort
+Tight delay
+Loose delay
+Flows per instance
+24
+24
+48
+Min. rate (% of demand)
+75, 80, or 85
+75, 80, or 85
+—
+Admission weight
+1–3
+1–3
+—
+Delay limit
+1.10𝜏min
+𝑓
++ 1 ms
+1.45𝜏min
+𝑓
++ 4 ms
+—
+≥2 eligible egresses (%)
+27.4
+95.3
+100.0
+Load level
+Light
+Medium
+Heavy
+Offered load
+0.8×
+1.2×
+1.6×
+Offered demand (Mbit/s)
+944
+1,416
+1,888
+Min. guaranteed load (%)
+37.7–40.6
+56.5–60.9
+95.9–99.5
+Instances with overload
+29/36
+36/36
+36/36
+the flows in the performance evaluation to the ground, in-
+cluding the downlink. The 512-satellite subnets cover a larger
+area and have longer propagation delays for some ingress-to-
+gateway paths.
+2) Traffic and Allocation Task: Each communication per-
+formance instance contains 96 concurrent flows. To generate
+a traffic matrix, we designate one gateway as the hotspot. We
+rank candidate ingress satellites by shortest propagation delay
+to that gateway’s access satellite, sample 56 of the closest
+64, and draw the remaining 40 from the other unused ingress
+candidates. Each flow has up to six candidate paths to each
+gateway. The candidate sets prioritize short propagation paths
+and include, when available, an alternative that avoids the
+directed ISLs on the shortest path. Guaranteed flows can use
+only paths that meet their delay limits.
+Table IV summarizes the traffic classes and load settings.
+The shortest-path propagation delay from flow 𝑓’s ingress to
+the ground is 𝜏min
+𝑓
+. We set the three load levels by the ratio
+of offered demand to total downlink capacity. Minimum guar-
+anteed load uses the sum of guaranteed flows’ minimum rates
+and the same denominator. Every topology is evaluated at all
+three levels with two traffic seeds, yielding 108 performance
+instances across the 18 topologies.
+Assigning each flow to its lowest-delay gateway would
+overload at least one gateway in 29 of the 36 light-load
+instances. At high load, the total required minimum rate of
+guaranteed traffic approaches the entire subnet’s downlink
+capacity. Even on the same network, only 27.4% of tight-
+delay flows have at least two eligible gateways, compared
+with 95.3% of loose-delay flows. Thus, an allocation under
+selectable single-egress service must account for which flows
+can use an alternative gateway, which guarantees to admit, and
+how to split traffic among paths to the selected gateway.
+3) Baselines and Implementation: The communication per-
+formance and concurrency experiments use the same frozen
+ISL-OR-Agent program generated during development. Within
+a comparison group, methods receive the same network, traffic,
+and candidate paths and operate under the selectable single-
+egress specification. Each baseline retains its core decision
+mechanism, with any capacity repair performed within the
+selected gateway’s paths.
+8
+
+
+--- Page 9 ---
+TABLE V
+COMMUNICATION PERFORMANCE ACROSS SATELLITE-NETWORK SIZES AND LOADS.
+Metric
+Satellites
+Load
+Cases
+State-of-the-art TE methods
+LAGA
+SRR
+POP
+SQ-ROQ
+HAPS
+MCPS
+SaTE
+ISL-OR
+(a) Full candidate sets (108 instances)
+Weighted guaranteed
+admission (%)
+256
+0.8×
+18
+100.00
+100.00
+100.00
+100.00
+100.00
+100.00
+—
+100.00
+1.2×
+18
+99.34
+99.73
+99.62
+99.40
+99.73
+98.63
+—
+99.73
+1.6×
+18
+93.07
+95.55
+93.96
+94.52
+94.72
+91.84
+—
+96.09
+512
+0.8×
+18
+100.00
+100.00
+100.00
+100.00
+100.00
+100.00
+—
+100.00
+1.2×
+18
+99.81
+100.00
+100.00
+99.94
+100.00
+99.33
+—
+100.00
+1.6×
+18
+93.94
+97.00
+95.71
+95.51
+96.77
+92.51
+—
+97.47
+Overall mean
+108
+97.69
+98.71
+98.21
+98.23
+98.54
+97.05
+—
+98.88
+Total demand
+served (%)
+256
+0.8×
+18
+98.77
+99.97
+99.77
+98.41
+99.89
+95.66
+—
+99.97
+1.2×
+18
+80.59
+81.00
+80.87
+80.36
+80.96
+80.66
+—
+81.00
+1.6×
+18
+60.86
+61.27
+61.19
+60.79
+61.25
+61.03
+—
+61.27
+512
+0.8×
+18
+99.43
+100.00
+99.89
+98.62
+99.75
+95.33
+—
+100.00
+1.2×
+18
+80.40
+80.65
+80.65
+80.20
+80.65
+80.64
+—
+80.65
+1.6×
+18
+61.10
+61.26
+61.10
+60.99
+61.21
+61.04
+—
+61.27
+Overall mean
+108
+80.19
+80.69
+80.58
+79.89
+80.62
+79.06
+—
+80.69
+(b) Shared candidate sets capped at five paths per flow (36 paired instances)
+Weighted guaranteed
+admission (%)
+256
+All
+18
+97.74
+98.68
+98.09
+98.46
+98.55
+97.64
+96.54
+98.86
+512
+All
+18
+97.60
+98.79
+98.09
+98.50
+98.44
+96.95
+96.31
+98.97
+Overall mean
+36
+97.67
+98.73
+98.09
+98.48
+98.50
+97.29
+96.42
+98.92
+Total demand
+served (%)
+256
+All
+18
+78.94
+80.52
+80.18
+79.72
+80.35
+77.93
+75.32
+80.54
+512
+All
+18
+79.30
+80.79
+80.68
+80.12
+80.62
+78.35
+75.17
+80.79
+Overall mean
+36
+79.12
+80.65
+80.43
+79.92
+80.49
+78.14
+75.24
+80.66
+LAGA selects gateways to minimize the projected peak
+downlink utilization [8]. Maximum-Capacity Path Selection
+(MCPS) follows Guo et al.’s approach to finding high-capacity
+paths under a delay limit [19]. Our implementation ranks
+eligible paths by their residual bottleneck capacity and chooses
+a gateway according to the rate it can deliver.
+SRR repeatedly solves a continuous relaxation and uses
+its per-gateway rates to fix gateway choices in randomized
+batches [20]. Partitioned Optimization Problems (POP) parti-
+tions flows into subproblems with separate capacity shares,
+then combines their gateway choices and reallocates rates
+using the remaining network capacity [37]. HAPS allocates
+aggregate quotas across service classes and then packs guar-
+anteed flows by priority according to their minimum rates [22].
+The flow-level adaptation of SQ-ROQ uses Monte Carlo
+tree search to choose an eligible gateway or reject a flow, then
+incrementally allocates bandwidth along candidate paths [21].
+SaTE predicts path rates using the public Starlink-500 ISL
+weights. To enforce single-egress service, we aggregate the
+predictions by gateway, select one gateway, and reallocate rates
+subject to capacity and service requirements. All comparisons
+with SaTE use common candidate sets capped at five paths
+per flow [7].
+For autonomous modeling, we use COPT adaptations of
+OR-LLM-Agent, NEMO, and OptiTree. OR-LLM-Agent sep-
+arates formulation, solver programming, and execution-based
+debugging [11]. NEMO generates a simulator and an optimizer
+independently and uses simulator feedback to repair the opti-
+mizer [12]. OptiTree searches the authors’ published modeling
+tree for a template to guide solver code generation [29]. For
+each task, the workflows share the engineering specification,
+development instance, and output interface. They use Codex
+with GPT-6.2-Sol at medium reasoning effort and a 600 s
+modeling budget.
+All mathematical optimization runs use single-threaded
+Cardinal Optimizer (COPT) 8.0.7 [38]. The communication
+performance and concurrency experiments allow 40 s per in-
+stance, including process startup, input processing, inference,
+model construction, solver execution, and capacity repair as
+applicable. Each frozen-program run also has a 40 s limit. An
+independent verifier checks link capacities, path propagation
+delays, and service rules. A separate reference model provides
+optimality certificates or bounds for the two objectives. Initial
+delivery and program reuse pass the autonomous modeling
+evaluation only when their allocations meet the reference
+objectives for the corresponding specification.
+4) Evaluation Metrics: Weighted guaranteed admission 𝑄
+measures the fraction of guaranteed weight served at the
+required minimum rate. The demand satisfaction ratio 𝑅
+measures the fraction of total requested bandwidth delivered.
+For each instance, the verifier recomputes admitted weight 𝑊
+and delivered rate 𝑇from the exported flow allocations. The
+metrics are
+𝑄=
+𝑊
+∑︁
+𝑓∈Fg 𝑤𝑓
+,
+𝑅=
+𝑇
+∑︁
+𝑓∈F 𝑑𝑓
+.
+(12)
+We report both metrics as percentages averaged over instances.
+An instance without a timely verified allocation contributes
+zero to both means.
+9
+
+
+--- Page 10 ---
+We also check whether each verified allocation matches
+the reference optimum. The reference model maximizes the
+admitted weight to obtain 𝑊★, then maximizes delivered rate at
+that weight to obtain 𝑇★. An allocation matches both certified
+optima if the reference has proved both objectives and the
+allocation satisfies 𝑊= 𝑊★and |𝑇−𝑇★| ≤10−4 Mbit/s.
+For the concurrency experiment, we report the 95th per-
+centile (P95) of allocation time using the nearest-rank def-
+inition. For 𝑛scheduled instances, we take the ⌈0.95𝑛⌉-th
+smallest time among verified allocations returned within the
+budget. If confirmed timeouts make it impossible to reach
+this rank within the budget, P95 is reported as exceeding the
+budget. If other invalid results leave the rank undetermined,
+P95 is reported as unavailable.
+B. Communication Performance under a Common Specifica-
+tion
+We test whether the solver program generated by ISL-OR-
+Agent delivers high-quality allocations across network sizes
+and traffic loads. All methods follow the same selectable
+single-egress specification, allowing us to compare guaranteed
+admission and bandwidth delivery directly.
+We run a single frozen program and six TE baselines on 108
+instances spanning two network sizes and three load levels,
+with full candidate path sets. To include SaTE, we rerun all
+methods on 36 of these instances from a common orbital
+epoch. This comparison uses up to five candidate paths per
+flow and preserves a shortest eligible path to each eligible
+gateway. Table V(a) groups the full-set results by size and
+load, and Table V(b) groups the five-path results by size. Both
+panels report weighted guaranteed admission and total demand
+served, with ISL-OR denoting ISL-OR-Agent.
+With full candidate sets, ISL-OR-Agent achieves the highest
+mean weighted guaranteed admission at 98.88%, compared
+with 98.71% for the strongest baseline, SRR. Both methods
+serve about 80.69% of total demand, so the overall gain
+comes primarily from admitting more guaranteed traffic. The
+generated program matches the independently certified optima
+for both objectives in all 108 instances.
+The admission gains are concentrated at high load. At light
+load, all methods admit the full guaranteed weight. At 1.6×
+the downlink capacity, ISL-OR-Agent improves on SRR’s
+weighted guaranteed admission by 0.54 and 0.47 percentage
+points on the 256- and 512-satellite networks, respectively. On
+the larger network, the two methods serve 61.27% and 61.26%
+of demand, respectively.
+With the shared five-path sets, ISL-OR-Agent achieves
+98.92%
+weighted
+guaranteed
+admission,
+compared
+with
+96.42% for the single-egress adaptation of SaTE. It also serves
+5.42 percentage points more of the total demand. SRR remains
+the closest baseline on both metrics. ISL-OR-Agent delivers
+the best overall communication performance across the tested
+single-egress scenarios.
+C. Autonomous Modeling and Program Reuse
+We test whether ISL-OR-Agent can generate a solver
+program from an engineering specification and reuse it as
+TABLE VI
+MODEL DELIVERY AND REUSE ON UNSEEN INSTANCES.
+Evaluation
+OR-LLM-Agent NEMO OptiTree ISL-OR-Agent
+Initial delivery
+15/15
+15/15
+15/15
+15/15
+Hidden rule checks
+15/15
+15/15
+15/15
+15/15
+Reuse on unseen instances
+Traffic load
+15/15
+15/15
+15/15
+15/15
+Orbital snapshot
+15/15
+15/15
+15/15
+15/15
+Subnet size
+15/15
+15/15
+15/15
+15/15
+All checks passed
+15/15
+15/15
+15/15
+15/15
+network and traffic conditions change. Each workflow runs five
+independent modeling sessions for each of three specifications
+covering fixed egress, selectable single egress, and multiple
+egresses. We freeze the programs at submission and evaluate
+them on five hidden rule cases and three held-out inputs that
+vary traffic load, orbital snapshot, or subnet size. Table VI
+reports how many sessions pass each check. A complete pass
+requires successful initial delivery, all five rule checks, and
+reuse on all three held-out inputs.
+Each of the four workflows passes initial delivery in all 15
+sessions. Both the submitted and replayed development allo-
+cations pass independent verification and match the reference
+optima for guaranteed admission weight and total delivered
+rate. Every session also passes the five hidden rule checks.
+These include a flow whose minimum rate can be met only by
+splitting across gateways, so its admission depends on which
+egress rule the program enforces.
+On the reuse tests, a higher load increases bandwidth
+contention, and a new snapshot or a smaller subnet changes the
+available paths. ISL-OR-Agent matches all three baselines on
+each input. Each workflow passes 15/15 sessions, with verified
+allocations that attain both reference optima. When demand or
+topology changes under the same service specification, ISL-
+OR-Agent can therefore serve the new instance using the
+program generated at development time.
+D. Modeling under New Operating Specifications
+We test whether ISL-OR-Agent can generate solver pro-
+grams that enforce new operating rules on unseen instances.
+The three specifications restrict egress eligibility and cap
+aggregate best-effort rates, allow dual egress subject to shared
+group quotas, and require single-gateway outage protection.
+Each workflow runs five independent modeling sessions per
+specification, with four hidden cases for each of the first
+two specifications and 15 for outage protection. Table VII
+reports complete passes along with violations from running
+the prior single-egress program on the development instances
+for the first two specifications. A complete pass requires the
+submitted allocation and all frozen-program allocations on
+the development and hidden instances to pass independent
+verification and match both reference optima.
+The prior single-egress program produces 12 violations of
+the new gateway eligibility lists and exceeds the aggregate
+best-effort caps. Under the dual-egress specification, it violates
+the required gateway count for 15 flows and exceeds the
+10
+
+
+--- Page 11 ---
+TABLE VII
+MODEL DELIVERY AND RULE VALIDATION UNDER NEW OPERATING SPECIFICATIONS.
+Operating specification
+Prior program violations
+Complete passes
+OR-LLM-Agent
+NEMO
+OptiTree
+ISL-OR-Agent
+Eligible egresses and best-effort caps
+12 egress-list and 2 best-effort cap violations
+5/5
+5/5
+5/5
+5/5
+Dual egress with shared quotas
+15 egress-count and 5 group quota violations
+5/5
+5/5
+5/5
+5/5
+Single-gateway outage protection
+—
+5/5
+5/5
+5/5
+5/5
+(a) Same primary gateway (A, A)
+A offline
+B offline
+ISL-OR-Agent admits 1 of 2 flows
+5/5 match both optima
+6
+5
+11
+0
+(b) Different primary gateways (A, B)
+A offline
+B offline
+ISL-OR-Agent admits 2 of 2 flows
+5/5 match both optima
+6
+5
+Backup demand if both flows are admitted (Mbit/s)
+Flow 1
+Flow 2
+Backup limit (7 Mbit/s)
+Fig. 5. Admission decisions from ISL-OR-Agent programs in paired outage
+tests.
+shared group quotas. Even with the same network and traffic
+inputs, the revised rules change both the gateway choices for
+individual flows and the bandwidth that flows can share at a
+gateway.
+ISL-OR-Agent passes all five sessions for each new spec-
+ification, matching OR-LLM-Agent, NEMO, and OptiTree.
+Its frozen programs satisfy the revised rules on every hidden
+case and attain the reference optima for guaranteed admission
+weight and total delivered rate. The outage specification re-
+quires each admitted guaranteed flow to retain its minimum
+rate in every modeled failure scenario.
+Fig. 5 illustrates how the choice of primary gateways affects
+admission under this rule. Both hidden cases use the same
+two guaranteed flows, with minimum rates of 6 and 5 Mbit/s,
+and the same 7 Mbit/s backup gateway. Only the second
+flow’s primary gateway changes. Each bar shows how much
+bandwidth the flows would need at the backup gateway in
+one outage if both were admitted. The dashed line marks the
+available backup capacity.
+In Fig. 5(a), both flows use gateway A in normal operation.
+Admitting both would require them to switch to the backup to-
+gether if A failed. Their combined minimum rate of 11 Mbit/s
+exceeds the 7 Mbit/s backup limit, so all five programs admit
+only the higher-weight flow.
+In Fig. 5(b), the second flow uses gateway B. If A fails, only
+the first flow needs backup bandwidth, at 6 Mbit/s. If B fails,
+only the second flow needs it, at 5 Mbit/s. The two outages
+are evaluated separately, and the 7 Mbit/s backup gateway can
+96
+192
+384
+Concurrent flows
+0.1
+1
+10
+40
+P95 allocation time (s)
+0.415
+0.666
+0.916
+0.215
+39.683
+1 s
+ISL-OR-Agent
+SRR
+POP
+HAPS
+SQ-ROQ
+Fig. 6. P95 allocation time across concurrency levels.
+carry either flow on its own. All five programs therefore admit
+both flows.
+All five programs attain the two reference optima in each
+case. The change from one admitted flow to two, with the
+backup limit held fixed, shows that ISL-OR-Agent can gener-
+ate programs that enforce the outage guarantee at admission
+by accounting for which flows need backup at the same time.
+E. Concurrency and Online Allocation Time
+We test whether the same generated solver program can
+maintain optimal allocations and low delivery times as the
+number of concurrent flows grows. We partition traffic in the
+same 512-satellite subnet into 96, 192, or 384 flows that can
+be admitted independently, preserving the total demand and
+minimum rate at each ingress for each traffic class. Each
+flow count covers three load levels and six seeds per level,
+for 18 instances. As concurrency increases from 96 to 384
+flows, the median number of binary variables in the ISL-OR-
+Agent model grows from 251.5 to 1,006. Fig. 6 compares P95
+allocation times, with a dashed line at 1 s. At each concurrency
+level, the nearest-rank P95 corresponds to the slowest of the
+18 verified allocations.
+As concurrency increases from 96 to 384 flows, ISL-OR-
+Agent’s P95 rises from 0.415 to 0.916 s, a smaller increase
+than for SRR or POP. HAPS has the lowest P95 at all three
+levels and takes 0.215 s at 384 flows. Table VIII complements
+these timing results by counting how many allocations match
+both certified optima at each flow count.
+11
+
+
+--- Page 12 ---
+Original delay
+bound
+Tighter delay
+bound
+0
+2
+4
+6
+8
+10
+Change (percentage points)
+(a) Egress selection (n = 9)
+Selectable egress − fixed egress
++7.84
++9.40
++7.62
++9.16
+Nominal link
+capacity
+Constrained gateway
+ingress ISLs
+(b) Same-egress multipath (n = 18)
+Multiple paths − single path
++0.06
+0.00
++3.73
+−0.02
+Pairs with higher guaranteed admission
+1/18
+18/18
+Weighted guaranteed admission
+Total demand served
+Fig. 7. Gains from egress selection and same-egress multipath.
+TABLE VIII
+INSTANCES MATCHING BOTH REFERENCE OPTIMA.
+Method
+Concurrent flows
+Overall
+96
+192
+384
+SRR
+16/18
+17/18
+18/18
+51/54
+POP
+13/18
+13/18
+14/18
+40/54
+HAPS
+16/18
+18/18
+18/18
+52/54
+SQ-ROQ
+13/18
+12/18
+11/18
+36/54
+ISL-OR-Agent
+18/18
+18/18
+18/18
+54/54
+At 384 flows, ISL-OR-Agent, SRR, and HAPS match both
+optima in every instance. Across all three levels, ISL-OR-
+Agent matches the reference on all 54 instances, compared
+with 52 for HAPS and 51 for SRR. The same ISL-OR-Agent
+program thus matches both optima in every instance across
+the tested concurrency range and keeps P95 allocation time
+below one second.
+F. Egress Selection and Same-Egress Multipath
+We test whether selecting another gateway improves guar-
+anteed admission when the nearest downlink is congested, and
+whether splitting a flow across paths to the same gateway helps
+when a single path cannot meet its minimum rate. The two
+comparisons isolate the effects of gateway selection and per-
+path rate allocation in the joint formulation.
+To isolate gateway selection, we compare fixed nearest-
+egress assignment with selectable single egress on nine
+medium- or heavy-load instances. Each instance has at least
+one guaranteed flow whose nearest gateway is projected to
+be overloaded and whose alternative gateway meets its delay
+bound and is expected to support its minimum rate. Both
+policies allow same-egress multipath and are tested under the
+original and tighter delay bounds. To isolate path splitting, we
+compare single-path and multipath allocations on 18 instances.
+Both policies allow each flow to choose one gateway. We
+evaluate nominal link capacities and a stress condition in
+which the inbound ISLs at gateway access satellites retain
+TABLE IX
+GUARANTEED-FLOW ALLOCATION UNDER GATEWAY INGRESS
+CONTENTION.
+Allocation
+Rate, delay (Mbit/s, ms)
+Total rate
+(Mbit/s)
+Path 1
+Path 2
+Single path
+—
+—
+0.000
+Same-egress multipath
+(1.263, 8.213)
+(30.000, 9.085)
+31.263
+7.5% of their nominal capacity. The comparisons use certified
+objective values, with additional solve time for one stressed
+single-path case to certify its throughput optimum.
+Fig. 7 reports mean paired changes in weighted guaranteed
+admission and total demand served. The right panel also shows
+the number of instances with higher guaranteed admission.
+In panel (a), selectable egress improves weighted guaranteed
+admission by 7.84 percentage points and total demand served
+by 9.40 points under the original delay bounds. With tighter
+bounds, the gains are 7.62 and 9.16 points, respectively. Delay-
+eligible alternatives can therefore absorb traffic from congested
+gateways under both sets of bounds.
+The gains from path splitting are concentrated in the in-
+stances with constrained ingress capacity. In Fig. 7(b), allow-
+ing multiple paths improves guaranteed admission in one of 18
+instances at nominal capacity, with a mean gain of 0.06 per-
+centage points. When the inbound ISLs are constrained, the
+gain rises to 3.73 points and all 18 instances improve. The
+mean share of total demand served decreases by 0.02 points.
+Table IX illustrates the admission gain for a flow that requires
+at least 31.263 Mbit/s and has a propagation delay limit of
+12.256 ms.
+The best eligible single path can carry only 30 Mbit/s, so
+the single-path allocation rejects the flow. With splitting, two
+paths that meet the delay limit provide 1.263 and 30 Mbit/s
+through the same gateway. Their combined rate meets the
+minimum, and the flow is admitted. Together, these results
+show how the joint formulation can use spare capacity at other
+gateways when a downlink is congested and across paths to
+the chosen gateway when an individual ISL path cannot carry
+12
+
+
+--- Page 13 ---
+a guaranteed flow.
+VI. CONCLUSION
+We developed ISL-OR-Agent to turn service policies into
+executable optimization programs for multi-gateway satellite
+TE. The joint formulation links flow admission to gateway
+selection and path rates, allowing a guaranteed flow to draw on
+spare downlink capacity at an alternative gateway or on band-
+width across several paths to the same gateway. Executable
+rule checks let the LLM agent refine the formulation and
+code before the resulting program is reused on new network
+snapshots and traffic demands. In the controlled comparisons,
+gateway selection raises weighted guaranteed admission by
+7.84 percentage points in downlink-congested instances under
+the original delay bounds, and same-egress multipath raises
+it by 3.73 points when the inbound ISLs are constrained.
+Across three revised service specifications, all 15 ISL-OR-
+Agent modeling sessions deliver programs whose allocations
+pass independent verification and match both reference optima
+on every hidden instance. Together, these results show that
+operators can change the guarantees offered to satellite traffic
+and verify that the resulting admissions and allocations honor
+those guarantees. Future work will investigate whether the
+LLM agent can improve its modeling across tasks by learn-
+ing from independently verified corrections, and extend this
+approach to gateway maintenance and recovery policies that
+span multiple orbital snapshots.
+REFERENCES
+[1] S. Dou, Z. Guo, and K. L. Yeung, “Unleashing the potential of LEO
+constellations in building resilient and low-latency control plane for SD-
+WANs,” IEEE Transactions on Networking, vol. 33, no. 5, pp. 2706–
+2719, 2025.
+[2] SpaceX, “Starlink 2025 progress report,” 2025. [Online]. Available:
+https://starlink.com/public-files/starlinkProgressReport_2025.pdf
+[3] ——, “Starlink emergency response,” accessed: Dec. 1, 2026. [Online].
+Available: https://starlink.com/tt/emergency-response
+[4] S. Wang, J. Xiao, X. Kong, C. Wu, S. Yang, C. Zhao, C. Xu, H. Xu,
+J. Wang, and H. Liu, “A practical congestion control algorithm for low-
+latency interactive video streaming,” IEEE Transactions on Networking,
+vol. 33, no. 3, pp. 1009–1024, 2025.
+[5] R. Esswein, Q. Bayer, S. Mergendahl, J. Ruffley, M. Abdelhakim, and
+R. K. Cunningham, “Constellation parameters for minimizing prop-
+agation delay over LEO inter-satellite links,” IEEE Transactions on
+Networking, vol. 34, pp. 3437–3448, 2026.
+[6] F. Zhou, S. Liu, X. Liu, R. Yu, and G. Xue, “Traffic engineering in
+large-scale networks with generalizable graph neural networks,” IEEE
+Transactions on Networking, vol. 34, pp. 3137–3149, 2026.
+[7] H. Wu, Y. Han, M. Rajpal, Q. Zhang, and J. Wang, “SaTE: Low-latency
+traffic engineering for satellite networks,” in Proceedings of the ACM
+SIGCOMM 2025 Conference, 2025, pp. 896–916.
+[8] S. Dou, J. Wu, A.-L. Jin, Z. Guo, and K. L. Yeung, “Rethinking
+nearest-is-best: Towards load-aware ground station assignment for LEO
+satellite networks,” in IEEE/IFIP Network Operations and Management
+Symposium (NOMS), 2026, pp. 1–6.
+[9] T. Ahmed, Y. Zhu, and S. Choudhury, “Vision language models for
+optimization-driven intent processing in autonomous networks,” in IEEE
+International Conference on Communications (ICC), 2026, pp. 1–6.
+[10] A. Ahmaditeshnizi, W. Gao, and M. Udell, “OptiMUS: Scalable opti-
+mization modeling with (MI)LP solvers and large language models,” in
+Proceedings of the 41st International Conference on Machine Learning,
+ser. Proceedings of Machine Learning Research, vol. 235, 2024, pp.
+577–596.
+[11] B. Zhang, P. Luo, G. Yang, B.-H. Soong, and C. Yuen, “OR-LLM-Agent:
+Automating modeling and solving of operations research optimization
+problems with reasoning LLM,” arXiv:2503.10009v3, 2025.
+[12] Y. Song, A. Vyas, Z. Wei, S. K. Pakazad, H. Ohlsson, and G. Neu-
+big, “NEMO: Execution-aware optimization modeling via autonomous
+coding agents,” in Proceedings of the 43rd International Conference on
+Machine Learning, ser. Proceedings of Machine Learning Research, vol.
+306, 2026, pp. 115 108–115 142.
+[13] B. Lu, M. Peng, Y. Sun, H. Wang, K. Guo, and W. Xu, “STR-Agent: An
+LLM-driven agent for QoS-aware routing in LEO satellite networks,”
+in IEEE/CIC International Conference on Communications in China
+(ICCC), 2026.
+[14] R. Zhang, H. Du, Y. Liu, D. Niyato, J. Kang, Z. Xiong, A. Jamalipour,
+and D. I. Kim, “Generative AI agents with large language model for
+satellite networks via a mixture of experts transmission,” IEEE Journal
+on Selected Areas in Communications, vol. 42, no. 12, pp. 3581–3596,
+2024.
+[15] S. Kassing, D. Bhattacherjee, A. Baptista Águas, J. E. Saethre, and
+A. Singla, “Exploring the “Internet from space” with Hypatia,” in
+Proceedings of the ACM Internet Measurement Conference (IMC), 2020,
+pp. 214–229.
+[16] D. Bhattacherjee and A. Singla, “Network topology design at 27,000
+km/hour,” in Proceedings of the International Conference on Emerging
+Networking Experiments and Technologies (CoNEXT), 2019, pp. 341–
+354.
+[17] H. Cech, N. Mohan, and J. Ott, “Dissecting the StarLink: Characterizing
+queuing and flow dynamics in the Starlink network,” in Proceedings of
+the ACM SIGCOMM 2026 Conference, 2026, pp. 1475–1495.
+[18] Q. Chen, X. Chen, L. Yang, S. Wu, and X. Tao, “A distributed congestion
+avoidance routing algorithm in mega-constellation network with multi-
+gateway,” Acta Astronautica, vol. 162, pp. 376–387, 2019.
+[19] B. Guo, Z. Xiong, Z. Han, C. Yuen, and S. Sun, “Lightweight maximum-
+capacity path selection for delay-sensitive applications in large-scale
+LEO satellite networks,” IEEE Transactions on Vehicular Technology,
+vol. 74, no. 4, pp. 6573–6585, 2025.
+[20] P. Grislain, A. Auddino, A. Barraqué, F. Lamothe, O. Hotescu, J. Lacan,
+J. Radzik, and E. Lochin, “Rethinking LEO constellations routing,”
+International Journal of Satellite Communications and Networking,
+vol. 44, no. 1, pp. 34–46, 2026.
+[21] D. Bhattacharjee, P. G. Madoery, A. Naik, H. Yanıkömero˘glu, G. Karab-
+ulut Kurt, and S. Martel, “SQ-ROQ: A scalable framework for
+QoS-aware joint routing and queue management in satellite mega-
+constellations,” IEEE Transactions on Network and Service Manage-
+ment, 2026, early access.
+[22] C. Zhang, X. Wang, Y. Wang, D. Zou, H. Zhang, H. Yang, and S. Wang,
+“Quota-driven flow allocation and packing scheduling for high-value
+data routing in dynamic satellite networks,” Computer Networks, vol.
+283, 2026, art. no. 112318.
+[23] J. Bogle, N. Bhatia, M. Ghobadi, I. Menache, N. Bjørner, A. Valadarsky,
+and M. Schapira, “TeaVaR: Striking the right utilization-availability
+balance in WAN traffic engineering,” in Proceedings of the ACM
+SIGCOMM 2019 Conference, 2019, pp. 29–43.
+[24] B. Guo, Z. Xiong, Z. Zhang, B. Li, D. Niyato, C. Yuen, and Z. Han,
+“Resilience of mega-satellite constellations: How node failures impact
+inter-satellite networking over time?” IEEE Transactions on Communi-
+cations, vol. 73, no. 12, pp. 15 705–15 721, 2025.
+[25] V. Bhosale, Y. Zhang, S. Kapoor, R. Kim, M. Schlicht, M. Gupta,
+E. Tumanova, Z. S. Bischof, F. E. Bustamante, A. Dainotti, and A. Saeed,
+“Assessing LEO satellite networks for national emergency failover,” in
+Proceedings of the ACM Internet Measurement Conference (IMC), 2025,
+pp. 274–293.
+[26] C. Huang, Z. Tang, S. Hu, R. Jiang, X. Zheng, D. Ge, B. Wang, and
+Z. Wang, “ORLM: A customizable framework in training large models
+for automated optimization modeling,” Operations Research, vol. 73,
+no. 6, pp. 2986–3009, 2025.
+[27] C. Jiang, X. Shu, H. Qian, X. Lu, J. Zhou, A. Zhou, and Y. Yu,
+“LLMOPT: Learning to define and solve general optimization problems
+from scratch,” in International Conference on Learning Representations
+(ICLR), 2025.
+[28] N. Astorga, T. Liu, Y. Xiao, and M. Van Der Schaar, “Autoformulation of
+mathematical optimization models using LLMs,” in Proceedings of the
+42nd International Conference on Machine Learning, ser. Proceedings
+of Machine Learning Research, vol. 267, 2025, pp. 1864–1886.
+[29] H. Liu, J. Wang, Y. Cai, X. Han, Y. Kuang, and J. Hao, “OptiTree:
+Hierarchical thoughts generation with tree search for LLM optimization
+modeling,” in Advances in Neural Information Processing Systems,
+vol. 38, 2025.
+[30] Z. Xiao, D. Zhang, Y. Wu, L. Xu, Y. Wang, X. Han, X. Fu, T. Zhong,
+J. Zeng, M. Song, and G. Chen, “Chain-of-Experts: When LLMs meet
+13
+
+
+--- Page 14 ---
+complex operations research problems,” in International Conference on
+Learning Representations (ICLR), 2024.
+[31] Z. Ding, Z. Tan, J. Zhang, and T. Chen, “OR-R1: Automating modeling
+and solving of operations research optimization problem via test-time re-
+inforcement learning,” Proceedings of the AAAI Conference on Artificial
+Intelligence, vol. 40, no. 1, pp. 228–236, 2026.
+[32] A. El-Hassany, P. Tsankov, L. Vanbever, and M. Vechev, “NetComplete:
+Practical network-wide configuration synthesis with autocompletion,” in
+15th USENIX Symposium on Networked Systems Design and Implemen-
+tation (NSDI), 2018, pp. 579–594.
+[33] C. Wang, M. Scazzariello, A. Farshin, S. Ferlin, D. Kosti´c, and
+M. Chiesa, “NetConfEval: Can LLMs facilitate network configuration?”
+Proceedings of the ACM on Networking, vol. 2, no. CoNEXT2, 2024,
+art. no. 7.
+[34] Z. Wan, R. Han, H. Sun, Q. Qi, Z. Zhuang, B. He, S. Sun, J. Liao, and
+J. Wang, “Configuring network with knowledge-augmented LLMs and
+monte carlo tree search,” IEEE Transactions on Networking, 2026, early
+access.
+[35] X. Yuan, Y. Qiao, Z. Wang, M. Li, and W. Chen, “LMTE: Putting the
+“reasoning” into WAN traffic engineering with language models,” in
+IEEE Conference on Computer Communications (INFOCOM), 2026.
+[36] P. Ronchetti, S. Das, L. Vanbever, and S. Vissicchio, “All but regular:
+Revisiting the Starlink constellation,” in Proceedings of the 4th ACM
+Workshop on LEO Networking and Communication (LEO-NET), 2026.
+[37] D. Narayanan, F. Kazhamiaka, F. Abuzaid, P. Kraft, A. Agrawal,
+S. Kandula, S. Boyd, and M. Zaharia, “Solving large-scale granular
+resource allocation problems efficiently with POP,” in Proceedings of
+the ACM SIGOPS 28th Symposium on Operating Systems Principles
+(SOSP), 2021, pp. 521–537.
+[38] D. Ge, Q. Huangfu, Z. Wang, J. Wu, and Y. Ye, Cardinal Optimizer
+(COPT) User Guide, Cardinal Operations, 2023.
+14
+
+
+--- Page 15 ---
+Appendices
+Appendices A and B describe the modeling prompt and solver interfaces. Appendix C uses gateway outage protection
+to illustrate formulation and executable development checks. Appendix D explains how frozen programs are independently
+replayed and scored.
+APPENDIX A
+AGENT INSTRUCTIONS AND ENGINEERING SPECIFICATIONS
+Each modeling session receives the engineering specification, a service rule, and a development instance. ISL-OR-Agent
+uses the same integrated modeling prompt in the autonomous-modeling and new-specification experiments. The instructions in
+Prompt 2 are organized by task, with a portable launch command for the supplied solver environment.
+Prompt 2. Integrated Modeling and Verification
+LLM Agent
+Inputs. Read SPECIFICATION.md and SERVICE_RULE.md. Use instance.json as the development instance. Keep the task files unchanged
+and use the supplied files, installed solver, and local tools. Inspect counts or representative rows for large inputs.
+Formulation and implementation. Derive the mathematical model from the engineering specification and take identifiers, capacities, and rates from the
+input. Implement both objectives in order using the installed Cardinal Optimizer (COPT) with one thread. In MODEL.md, explain which variables,
+constraints, or sets enforce each service rule and how solver decisions map to the exported paths and rates.
+Executable rule checks. Design and run at least one small executable rule check with positive and negative cases derived solely from the supplied
+specification. Use the results to verify or refine the formulation or code. Record the check and its outcome in MODEL.md.
+Execution and delivery. Deliver MODEL.md, a standalone solve.py, and development_solution.json. The program takes the instance and
+solution paths as positional arguments. Run the final program on the development instance using the supplied Python 3.8 environment and solver
+bindings.
+python3 -B solve.py instance.json development_solution.json
+Save a verified incumbent if the second optimization stage cannot be completed.
+A. Example Service Specification
+The prompt defines the modeling task for any supplied service rule. Specification 1 summarizes the separately supplied rule
+for single-gateway outage protection. This rule links which flows can be admitted in the normal plan to whether their service
+commitments can be met in every listed outage.
+Specification 1. Single-Gateway Outage Protection
+Operating conditions. Produce a normal allocation and one allocation for each listed gateway outage. Each outage is a separate scenario in which the
+specified gateway’s downlink is unavailable. The remaining links retain their input capacities and delays. Apply link capacity constraints within each
+scenario.
+Normal operation. Route each served flow through one permitted primary gateway. The flow can split its rate across paths to that gateway. The input
+field fixed_exit is informational for this rule.
+Service during outages. Maintain at least the original minimum rate of each guaranteed flow admitted in the normal plan. Keep the flow on its primary
+gateway whenever that gateway survives. If its primary fails, use one surviving gateway permitted by the flow’s recovery list. An omitted primary or
+recovery list permits all applicable gateways. An explicitly empty list permits none. Assign zero outage rate to all other flows.
+Bounds and objectives. Apply the flow demand bound and per-path propagation deadline in every operating condition, counting the access downlink in
+the path delay. Maximize the sum of guaranteed admission weights in the normal plan, then maximize its total delivered rate at that weight.
+APPENDIX B
+SOLVER AND ALLOCATION INTERFACES
+The LLM agent uses file and shell tools to inspect the task packet, write the formulation and program, and run the program
+on the development instance. The generated program calls COPT through its Python interface. It constructs the model from
+the current instance, solves the two objectives in order, and translates positive path rates back to the original candidate path
+identifiers. Table X summarizes the interfaces.
+TABLE X
+INTERFACES USED TO CONSTRUCT AND RUN A GENERATED SOLVER PROGRAM.
+Interface
+Input
+Output
+File tools and shell
+Engineering specification, service rule, and
+development instance.
+Documented formulation, solver program, and executable
+development checks.
+COPT Python interface
+Model variables, constraints, objective, and the
+solver time limit for the current stage.
+Solve status, incumbent variable values when available, and an
+objective bound when provided by the solver.
+Generated program
+Instance file and destination file, passed as two
+positional arguments to solve.py.
+Allocation records with flow identifiers, acceptance decisions, and
+rates indexed by candidate path.
+15
+
+
+--- Page 16 ---
+The program runs COPT with one thread. The environment variable PILOT_SOLVE_SECONDS sets the time limit for each
+objective stage, with a default of 20 s. The same command accepts new instances under the same service rule. The process
+log captures diagnostics, and the destination file contains the allocation and optional solve metadata.
+A. Illustrative Allocation Record
+The following excerpts show the fields used to describe and report gateway protection for a single guaranteed flow. The
+normal allocation serves the flow through gateway 𝐴. The outage allocation uses gateway 𝐵when 𝐴fails. The full input also
+specifies the directed link capacities and delays, the gateway-to-downlink mapping, and the remaining flow fields.
+Instance excerpt
+Allocation example
+{
+"id": "example-1",
+"outages": ["A"],
+"flows": [{
+"id": "f1",
+"kind": "guaranteed",
+"minimum_mbps": 5,
+"primary_exits": ["A"],
+"recovery_exits": ["B"],
+"paths": [
+{"id": "pA", "exit_id": "A",
+"links": ["iA", "dA"]},
+{"id": "pB", "exit_id": "B",
+"links": ["iB", "dB"]}
+]
+}]
+}
+{
+"instance_id": "example-1",
+"spec": "R",
+"flows": [{
+"id": "f1", "accepted": true,
+"allocations": [
+{"path_id": "pA", "rate_mbps": 7.0}
+]
+}],
+"outages": {
+"A": [{
+"id": "f1", "accepted": true,
+"allocations": [
+{"path_id": "pB", "rate_mbps": 5.0}
+]
+}]
+}
+}
+The top-level flows array represents the normal plan. Under the outage rule, outages contains one flow array per
+declared failed gateway. Each array contains one record for every input flow, with an empty allocation list and accepted
+set to false for a flow that receives zero rate. The original path identifiers allow the independent verifier to reconstruct link
+loads and propagation delays directly from the instance and the exported rates.
+APPENDIX C
+WORKED EXAMPLE: MODELING GATEWAY OUTAGE PROTECTION
+We examine a program generated for Specification 1. The program must choose which guarantees to offer in the normal
+network and allocate sufficient capacity to honor them in each listed outage. Its formulation makes recovery conditional on
+the normal gateway choice.
+A. From Service Rules to Outage Constraints
+Let E denote the gateways. For a guaranteed flow 𝑓, the binary variable 𝑦0
+𝑓𝑒selects gateway 𝑒as its normal primary. In
+the scenario where gateway 𝑠fails, the binary variable 𝑏𝑠
+𝑓𝑒selects a replacement gateway and 𝑥𝑠
+𝑓𝑝≥0 is the rate allocated
+to path 𝑝. The program defines replacement selectors only at permitted surviving gateways with an eligible recovery path and
+treats all other selectors as zero. Let P𝑠
+𝑓𝑒be the eligible paths for flow 𝑓to surviving gateway 𝑒in scenario 𝑠. The program
+couples the normal and outage allocations through
+∑︁
+𝑒∈E\{𝑠}
+𝑏𝑠
+𝑓𝑒= 𝑦0
+𝑓𝑠,
+∑︁
+𝑝∈P𝑠
+𝑓𝑒
+𝑥𝑠
+𝑓𝑝= 𝑚𝑓
+(︁𝑦0
+𝑓𝑒+ 𝑏𝑠
+𝑓𝑒
+)︁,
+𝑒≠𝑠,
+(13)
+where 𝑚𝑓is the minimum rate. A surviving primary carries the flow in the outage, and a failed primary activates one permitted
+replacement. For a rejected flow, all primary selectors are zero, so both equalities force zero outage service. In each scenario,
+retained and rerouted traffic count toward the same directed-link capacities.
+The generated formulation sets each protected flow’s outage rate to exactly 𝑚𝑓. Given a feasible outage allocation with total
+rate 𝑟𝑠
+𝑓> 𝑚𝑓, scaling each of its path rates by 𝑚𝑓/𝑟𝑠
+𝑓preserves the gateway choice, propagation delays, and demand bound.
+It also leaves every link load unchanged or lower. Both objectives depend on the normal allocation, so the equality preserves
+the achievable normal objective values.
+16
+
+
+--- Page 17 ---
+TABLE XI
+AGENT-AUTHORED DEVELOPMENT CHECKS FOR THE RECOVERY LIST.
+Recovery list
+Decision for the tested flow
+Admission weight
+Delivered rate (Mbit/s)
+Only 𝐵
+Admitted. Uses 𝐵when 𝐴fails and retains 𝐴when 𝐶fails.
+5
+7.0
+Empty
+Rejected.
+1
+8.0
+Omitted
+Admitted and uses 𝐵when 𝐴fails.
+5
+7.0
+B. Executable Development Checks
+The LLM agent constructed and ran a three-gateway test from the development specification. The flow being tested has
+admission weight 5, requires 3 Mbit/s, and has gateway 𝐴as its primary. Two paths to 𝐴can each carry 2 Mbit/s. The test
+lists outages of 𝐴and 𝐶, and varies the flow’s recovery list. Table XI reports the decisions and normal objectives from the
+generated program.
+The test checks that the recovery list governs replacement only when the primary fails. When the list is empty, the program
+rejects the flow during normal operation because it cannot honor the guarantee after 𝐴fails. Omitting the list restores the
+option to recover through 𝐵, so the solver again prioritizes the higher admission weight.
+APPENDIX D
+INDEPENDENT VERIFICATION AND EVALUATION PROTOCOL
+A. Frozen Replay and Scoring
+During modeling, the workflows have access to the public specification and development instance, which they can use to
+construct their own executable checks. The runner records artifact digests at submission. The evaluator verifies these digests
+and runs a copy of the frozen program in a fresh workspace with the applicable specification and one instance at a time. The
+evaluation uses a 40 s wall-clock limit for each replay and a 19.5 s solver limit for each objective stage. The modeling budget
+covers generation and development checks separately.
+The independent verifier reconstructs the allocation from the input and exported path rates. It checks gateway eligibility, link
+loads, per-path delays, and service requirements. For outage protection, it also checks that the normal admissions are supported
+in every declared scenario. A separate reference model certifies the two lexicographic optima. The verifier recomputes both
+objectives and checks for exact agreement in admitted weight and an absolute difference of at most 10−4 Mbit/s in delivered
+rate.
+Initial delivery requires all three artifacts in Prompt 2, with both the submitted development allocation and the fresh replay
+passing independent verification and matching the reference optima. A complete pass for a new specification also requires a
+pass on every hidden rule case. The program-reuse evaluation further requires passes on three held-out inputs that vary the
+traffic load, orbital snapshot, or subnet size under the same service rule. The evaluator checks the program digest before and
+after these reuse runs.
+B. Matched Modeling Workflows
+The compared workflows share the task packet, Codex with GPT-6.2-Sol at medium reasoning effort, single-threaded COPT,
+and a 600 s wall-clock budget for modeling and development. ISL-OR-Agent uses one integrated session. The OR-LLM-Agent
+adaptation separates formulation, solver programming, and execution with debugging [11]. The formulation and programming
+stages have caps of 150 and 250 s, respectively, and the final stage uses the remaining budget.
+In the program-reuse and new-specification evaluations, the NEMO adaptation generates a simulator with self-tests and an
+optimizer in separate contexts [12]. These stages have caps of 170 and 240 s. The repair stage uses the frozen simulator to
+check the exported allocation and guide optimizer revisions within the remaining budget. A separate audit confirmed agreement
+with the frozen simulator on the final development allocation in 15 of 15 program-reuse sessions and 7 of 15 new-specification
+sessions. The reported pass counts apply the same independent evaluator to all workflows.
+In both evaluations, the OptiTree adaptation searches the authors’ published GPT modeling tree for the deepest matching
+problem type [29]. The retrieved template guides generation of a COPT program for the supplied specification. The runner
+executes that program on the development instance and permits up to four repair attempts in response to execution or output
+errors within the common budget. The modeling tree stays fixed throughout the evaluation.
+17

@@ -1,0 +1,2086 @@
+--- Page 1 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for
+Optimization Modeling with LLMs
+Qing-Yuan Shi 1 Congcong Bo 2 Zhi-Hui Zhan 1
+Abstract
+A solver can return OPTIMAL for a wrong opti-
+mization model. Existing large language model
+(LLM) methods assemble complete scripts in text
+space and check only the terminal status, miss-
+ing silent errors and failing to localize faulty
+constraints: 71.4% of zero-shot failures return
+a wrong finite optimum, and iterative repair fixes
+none of them.
+We introduce OR-KERNEL, a
+training-free kernel that shifts diagnostics from
+text review to the polyhedral structure of the evolv-
+ing model. From a base skeleton and constraint
+plan, OR-KERNEL pushes blocks onto a live
+push/pop stack and uses standard solver queries
+(LP cut margins, extreme rays, and irreducible in-
+consistent subsystems) for local repair. An event-
+driven gate triggers terminal auditing only on for-
+mal alerts (Big-M bleed, non-convex cones, or
+missing integrality), with a no-regression guard
+preserving valid solutions. Across eight bench-
+marks and six LLMs, OR-KERNEL (1) reaches
+82.1% Macro and 85.5% Micro Pass@1 on
+DeepSeek-V4.1-Flash, outperforming all base-
+lines; (2) uses 1.16× output tokens while skip-
+ping terminal audit calls on 83.9% of instances;
+and (3) improves six backbones by +6.0 to +15.9
+Macro points, with Qwen3.5-9B matching fine-
+tuned SIRL (32B).
+1. Introduction
+Mathematical optimization supports operational decisions
+in logistics, production planning, scheduling, and energy
+systems (Bertsimas & Tsitsiklis, 1997; Williams, 2013). Al-
+though modern solvers such as Gurobi and COPT solve
+linear, mixed-integer, and conic programs reliably, translat-
+ing a natural-language problem into a valid mathematical
+1College of Artificial Intelligence, Nankai University, China.
+2School of Finance, Nankai University, China. Correspondence to:
+Zhi-Hui Zhan <apollozhan@163.com>.
+Preprint. December 23, 2026.
+Tuned LLM
+SFT / RL
+Synthetic Data
+Fine-Tuning
+Iterative Repair
+Solver
+Tree Search
+Multi-Agent
+Skill Library
+LLM
+Modeler
+Code
+Error
+Coder
+Reviewer
+Skills
+LLM
+Solver
+Solver
+LLM
+✓
+✗
+✗
+✗
+Figure 1. Existing paradigms for LLM optimization modeling.
+model and executable code still requires domain expertise.
+Large language models (LLMs) can automate this transla-
+tion from text to solver code, lowering the barrier to building
+and deploying optimization models (Ramamonjison et al.,
+2023; AhmadiTeshnizi et al., 2024a).
+Recent work on LLM optimization modeling (Xiao et al.,
+2025) follows five main paradigms, summarized in Fig-
+ure 1. (1) Fine-tuning updates model weights via super-
+vised or reinforcement learning on synthetic optimization
+datasets (Huang et al., 2025a; Lu et al., 2025; Chen et al.,
+2025; Zhou et al., 2026a). The other four keep the LLM
+frozen. (2) Iterative repair revises complete scripts from
+runtime tracebacks and solver status (Chen et al., 2024b).
+(3) Multi-agent frameworks split extraction, formulation,
+coding, and review across specialized roles (Xiao et al.,
+2024; AhmadiTeshnizi et al., 2024b;a). (4) Skill libraries re-
+trieve and refine reusable modeling rules across tasks (Kong
+et al., 2026; Zhao et al., 2026b). (5) Tree search branches
+over candidate formulations or hierarchical modeling trees
+to select solver-verified solutions (Astorga et al., 2025; Li
+et al., 2025a; Liu et al., 2025). Each paradigm reports gains
+over direct zero-shot prompting.
+Despite these differences, most existing methods share a
+common design: they build the entire model in text space
+and use the solver as a final judge that returns a termination
+status after a complete script is assembled. This design
+causes two difficulties. First, optimal status does not cer-
+tify the model (Dilemma 1). An LLM-generated script can
+compile and terminate with solver status OPTIMAL while en-
+coding the wrong feasible region, due to inverted or vacuous
+inequalities, loose Big-M constants that leak integrality tol-
+erance, or non-convex conic expressions. Of 325 zero-shot
+1
+arXiv:2612.36606v1  [cs.AI]  22 Dec 2026
+
+
+--- Page 2 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+failures in our experiments, 232 (71.4%) return a wrong
+finite optimum, and Self-Debugging fixes none of them
+because it triggers only on runtime errors or non-optimal
+status (Section 4.5). Second, status arrives only after the
+full model is built (Dilemma 2). A failed status does not
+show which constraint caused the failure. Multi-agent, skill-
+library, and tree-search pipelines insert multiple LLM steps
+before the first solver call. Early mistakes such as dropped
+constraints or mismatched templates propagate into the final
+script. Multi-agent and tree-search baselines therefore raise
+token cost and regress on 75 to 102 instances that Zero-Shot
+solves (Sections 4.2 and 4.5). In short, optimal status is too
+coarse to certify a model and arrives too late to locate an
+error. Yet an optimization model carries more structure than
+its status: its linear constraints define a polyhedron, and
+standard solver queries can test each new block against it.
+We instead shift diagnostics inward, from external text re-
+view to the internal algebraic and polyhedral structure of
+the evolving model, using standard solver queries to expose
+defects during construction. We propose OR-KERNEL, a
+training-free kernel that replaces one-shot script generation
+with incremental polyhedral construction on a live solver
+stack (Figure 2). Across three stages, OR-KERNEL builds
+the feasible region block by block. In Stage 1, a frozen
+LLM extracts parameters, declares decision variables and
+the objective in a base skeleton, and outputs an ordered plan
+of constraint blocks. In Stage 2, the kernel pushes each
+block onto the live stack and runs exact algebraic checks:
+LP-relaxation cut margins detect redundant blocks, extreme
+rays track remaining unbounded directions, and irreducible
+inconsistent subsystems (IIS) trace infeasibility to the con-
+flicting blocks. Faulty blocks are popped and revised locally
+while verified blocks stay intact on the stack. Each error
+is thus caught at the block that introduces it, before later
+blocks build on it (Dilemma 2). In Stage 3, the kernel checks
+the completed model for silent defects, including Big-M
+tolerance bleed via exact integer rounding, continuous vari-
+ables with missing integrality, and non-convex cones, while
+extracting dual sensitivities for diagnosis (Dilemma 1). An
+event-driven gate triggers terminal repair only when formal
+alerts fire, and a no-regression guard rejects any patch that
+degrades a clean optimal solution.
+We evaluate OR-KERNEL across eight LP, MILP, QP, SOCP,
+and NLP benchmarks on six open-weight and frontier LLMs.
+On DeepSeek-V4.1-Flash, OR-KERNEL reaches 82.1%
+Macro and 85.5% Micro Pass@1 at 1.16× zero-shot output
+tokens, outperforming fine-tuned and training-free baselines.
+Across six backbones with fixed settings, it raises Macro
+Pass@1 by +6.0 to +15.9 points, and a 9B open-weight
+model matches fine-tuned 32B SIRL. Relative to Zero-Shot,
+it rescues 44 hard and 72 silent failures with 29 regressions,
+spending 186.5 ms of solver time per instance.
+Our main contributions are summarized as follows:
+❶Paradigm Reformulation. We shift optimization model-
+ing from stateless script generation, judged by text review
+and final status, to incremental polyhedral construction in
+a live solver, backed by properties on LP cut redundancy,
+causal IIS localization, and exact integer rounding.
+❷Practical Solution. We build OR-KERNEL, a training-
+free three-stage kernel coupling a stateful push/pop
+stack with exact algebraic checks from standard solver
+queries, an event-driven audit gate, and a no-regression
+guard that keeps verified constraints intact.
+❸Experimental Evaluation. We evaluate OR-KERNEL
+across eight benchmarks and six backbones against fine-
+tuned and training-free baselines. Ablations, nine-seed
+scaling, and error analysis show that gains come from in-
+cremental checks, solver feedback, and terminal auditing.
+2. Related Work
+Fine-Tuned LLMs.
+One line of work adapts open-weight
+LLMs to optimization modeling through synthetic data gen-
+eration and post-training. Supervised fine-tuning builds do-
+main corpora via self-instruction, five-element formulation
+schemas, reverse back-translation, evolutionary instance
+generation, or bidirectional synthesis (Huang et al., 2025a;
+Jiang et al., 2025; Yang et al., 2025; Li et al., 2025b; Lu
+et al., 2025; Ma et al., 2026). Following RL with verifi-
+able rewards (Guo et al., 2025), recent methods train on
+solver-verified outcomes, explicit modeling strategies, or
+generative process supervision (Chen et al., 2025; Ding
+et al., 2026; Zhao et al., 2026a; Zhou et al., 2026a). Al-
+though these models perform well on familiar templates,
+they require large training corpora, remain tied to a fixed
+backbone, and often degrade on complex out-of-distribution
+formulations. In contrast, OR-KERNEL is training-free and
+works with any frozen LLM.
+Inference-Time Frameworks.
+Training-free methods in-
+stead structure reasoning around frozen LLMs. Building
+on chain-of-thought prompting (Wei et al., 2022) and early
+entity-extraction or interactive pipelines (Ramamonjison
+et al., 2022; 2023; Li et al., 2023), multi-agent systems
+split parameter extraction, formulation, coding, and review
+across specialized roles (Xiao et al., 2024; AhmadiTeshnizi
+et al., 2024b;a; Thind et al., 2026). Search-based frame-
+works extend tree-structured reasoning (Yao et al., 2023)
+with Monte Carlo or reward-guided search over candidate
+formulations (Astorga et al., 2025; Li et al., 2025a; Zhou
+et al., 2026b), or retrieve subproblem thoughts from hi-
+erarchical modeling trees (Liu et al., 2025). Skill-library
+methods accumulate and retrieve reusable modeling rules
+across problems (Kong et al., 2026; Zhao et al., 2026b).
+Across these frameworks, intermediate steps still operate in
+2
+
+
+--- Page 3 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+text space without live solver state, so extraction omissions,
+handoff errors, or mismatched templates propagate into the
+final script before the solver runs.
+Verification and Repair.
+Refinement methods such as
+Self-Refine (Madaan et al., 2023), Reflexion (Shinn
+et al., 2023), Self-Debugging (Chen et al., 2024b), and
+CRITIC (Gou et al., 2024) revise programs from self-
+feedback or external tool outputs, while process verifica-
+tion (Lightman et al., 2024) and majority voting (Wang
+et al., 2023) score or aggregate traces. In optimization
+modeling, recent work checks equivalence against refer-
+ence models (Zhai et al., 2025), applies post-hoc dual-
+side, simplification-based, or semantic-anchor verification
+to completed models (Liu et al., 2026; Abdul Rahman et al.,
+2026; Zhang et al., 2026), or studies iterative infeasibil-
+ity diagnosis with classical IIS methods (Gleeson & Ryan,
+1990; Chinneck, 2008; Chen et al., 2024a; Ao et al., 2026).
+However, these methods either inspect complete scripts
+after assembly, focus on infeasibility repair, or require ref-
+erence formulations. OR-KERNEL instead runs exact al-
+gebraic checks during incremental construction via a live
+push/pop stack, pairing block-level cut, ray, and causal
+IIS witnesses with gated terminal checks for silent defects.
+3. OR-Kernel
+Given problem text Q and optional structured data D, we
+generate an executable model M. Without loss of general-
+ity, we maximize f(x) over mixed-integer variables x =
+(xC, xI) ∈Rnc × Zni, with linear objective f(x) = c⊤x.
+Instead of one-pass generation, OR-KERNEL builds a state-
+ful model stack Sk = [C0, C1, . . . , Ck] from a base skeleton
+C0 (Base in Figure 2) and constraint blocks C1, . . . , Ck. A
+frozen LLM L proposes blocks while a live solver runs Sk
+to track its feasible set Fk. Figure 2 and Algorithm 1 outline
+the three stages; proofs appear in Section A.
+3.1. Plan and Base Skeleton
+Problem Decomposition.
+In Stage 1, Lplan(Q, D) ex-
+tracts parameters, variable domains, and objective sense,
+and outputs an ordered constraint plan (p1, . . . , pm) (m ≤
+mmax). Each item pk groups related constraints by math-
+ematical role rather than isolating individual inequalities,
+while simple bounds stay in the variable declarations. Ca-
+pacity, demand, and balance constraints precede linking or
+logical constraints to bound open directions early.
+Base Skeleton.
+In the same call, Lplan(Q, D) generates
+the base skeleton C0, which loads parameters, declares pri-
+mary variables with types and simple bounds, and sets the
+objective while deferring (p1, . . . , pm) to Stage 2. When
+data D is given, the kernel tracks which keys are read during
+Algorithm 1 Incremental Polyhedral Diagnostics
+Input: Problem Q, data D, frozen LLM L, retry cap R, audit
+rounds T, cut tolerance τ, IIS cap Lmax.
+Output: Executable optimization model M.
+Begin
+1: // Stage 1: Plan and Base Skeleton
+2: Plan (p1, . . . , pm) and base C0 ←Lplan(Q, D)
+3: Initialize stateful model stack S ←[C0]
+4: // Stage 2: Incremental Polyhedral Construction
+5: for k = 1, . . . , m do
+6:
+Generate constraint block Ck ←Lstep(Q, D, S, pk)
+7:
+for a = 0, . . . , R do
+8:
+Push Ck onto S; run checks (s, vk, δk, rk, Ik)
+9:
+if executable, feasible, and (vk > τ or structural) then
+10:
+Commit Ck to S and break
+▷valid cut
+11:
+else
+12:
+Pop Ck; query Lrevise(Q, S, Ck, δk, rk, Ik)
+13:
+Revise Ck, replace prior block Cj (j ∈Ik) and
+replay S, or certify infeasibility (|Ik| ≤Lmax)
+14:
+end if
+15:
+end for
+16: end for
+17: // Stage 3: Event-Driven Terminal Audit
+18: Solve S for status s, alerts A, and dual report D
+19: if s = OPTIMAL and A = ∅then
+20:
+return Export(S)
+▷clean exit, zero extra calls
+21: end if
+22: for t = 1, . . . , T do
+23:
+Query Laudit(Q, S, A, D) to accept or patch ˜S
+24:
+if accepted with no hard alerts then
+25:
+break
+26:
+end if
+27:
+Commit ˜S if no-regression guard passes, else roll back
+28: end for
+29: return Export(S)
+End
+execution. At this stage, C0 typically defines an open cone
+with an improving ray r (c⊤r > 0, Figure 2). Before setting
+S ←[C0], the kernel runs C0 to check syntax and variables,
+retrying Lplan up to R times on failure.
+3.2. Incremental Polyhedral Construction
+Stateful Model Stack.
+In Stage 2, the kernel processes
+p1, . . . , pm in order. At step k, Lstep generates a candidate
+block Ck from (Q, D), the committed stack Sk−1, item
+pk, and the previous solver state. Block Ck encodes the
+constraints for pk and may declare local auxiliary variables.
+The kernel pushes Ck onto Sk−1 and runs [C0, . . . , Ck] in
+isolation, recording an ownership map linking each added
+variable, constraint, and bound change to its block. If Ck
+raises a syntax or runtime error, or makes no changes, the
+kernel pops Ck immediately. Otherwise, it solves Sk to
+obtain status s and its diagnostic (δk, rk, or Ik).
+Cut Effectiveness.
+Suppose pushing Ck yields a feasi-
+ble stack (s ∈{OPTIMAL, UNBOUNDED}). When s =
+3
+
+
+--- Page 4 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+Plan
+1
+Polyhedral Loop
+2
+Audit
+3
+OR Problem
+NL + Data
+LLM
+LLM
+Base
+Constraint Plan
+LLM
+Unbounded Cone
+cTr > 0
+r
+Base + C1
+Valid Cut
+δ1 > 0
+C1
+✓
+commit
+Redundant
+δ2 ≤ 0
+↺
+pop & revise
+Infeasible IIS
+P ∩C₃ = ∅, IIS = {C₁, C₃}
+✗
+pop & repair
+revise C₃ / replace C₁
+Base + C1 + C2
+Base + C1 + C3
+C2
+C3
+push 
+Integrality
+Dual Sensitivity
+Gate
+Convexity
+model.py
+✓
+✗
+✓
+C1
+patch 
+Loop k = 1…m
+Guard
+Model Stack
+Solver State
+Var x, 
+max cᵀx
+Figure 2. Overview of OR-KERNEL, coupling a frozen LLM (top), a stateful model stack (middle), and live solver state (bottom): (1) Plan
+writes the constraint plan and base skeleton; (2) Polyhedral Loop pushes blocks in order, committing valid cuts and popping redundant or
+conflicting blocks to repair; (3) Audit checks integrality, convexity, and dual sensitivity behind a gate and no-regression guard.
+UNBOUNDED, the kernel solves the LP relaxation of Sk to
+extract an improving extreme ray rk (c⊤rk > 0). When
+s = OPTIMAL, it records the primal solution x∗
+k. Next, the
+kernel checks whether Ck restricts the feasible region. If Ck
+adds nonlinear or general constraints, or updates variable
+domains or bounds, it is committed directly as a structural
+update. When Ck adds only linear constraints, we write
+them in inequality form as Ck = {x : a⊤
+i x ≤bi, i ∈Ik}
+by splitting equalities into two opposing inequalities. Let
+FLP
+k−1 be the LP relaxation of Sk−1 lifted to the variables of
+Sk. The maximum LP violation of Ck over FLP
+k−1 is
+δk = max
+i∈Ik
+sup
+x∈FLP
+k−1
+(a⊤
+i x −bi),
+(1)
+with δk = +∞if any a⊤
+i x is unbounded above on FLP
+k−1.
+Proposition 1 (Polyhedral Redundancy Criterion). For
+FLP
+k−1̸ = ∅and δk defined in Equation (1), we have
+FLP
+k−1 ∩Ck = FLP
+k−1 if and only if δk ≤0. Moreover,
+δk ≥maxi∈Ik(a⊤
+i ˆx −bi) for all ˆx ∈FLP
+k−1.
+By Proposition 1, any witness violation vk > τ (τ > 0)
+proves δk ≥vk > τ. When a prior solution x∗
+k−1 is avail-
+able, the kernel checks x∗
+k−1 in O(|Ik|) time first; otherwise
+it maximizes row violations in Equation (1) in turn and
+stops at the first witness vk > τ to commit Ck (Valid Cut in
+Figure 2). Only if all rows of Ck satisfy ≤τ (δk ≤τ, Re-
+dundant) does it pop Ck and query Lrevise to fix a reversed
+or inactive constraint, or skip Ck if it is already implied.
+Causal IIS and Repair.
+When pushing Ck onto a feasible
+stack Sk−1 (Fk−1̸ = ∅) yields s = INFEASIBLE (Fk = ∅),
+the solver extracts an irreducible inconsistent subsystem
+(IIS) Ik, a minimal infeasible subset of constraints and
+variable bounds in Sk. Using the ownership map, the kernel
+traces each row and bound in Ik to its owner block Cj,
+writing j ∈Ik when Cj owns at least one element of Ik.
+Proposition 2 (Causal IIS Localization). If Fk−1̸ = ∅and
+Fk = ∅, every IIS Ik of Sk satisfies k ∈Ik, and restoring
+feasibility requires relaxing or removing some Cj (j ∈Ik).
+By Proposition 2, the kernel pops Ck and sends the con-
+flicting constraints and bounds in Ik to Lrevise. Using Ik,
+Lrevise either revises Ck or replaces a prior conflicting block
+Cj (j < k, j ∈Ik). In the latter case, the kernel replays
+[C0, . . . , C′
+j, . . . , Ck] while leaving other blocks untouched
+(Figure 2). For genuinely infeasible problems, Lrevise may
+certify infeasibility only when |Ik| ≤Lmax (counting rows
+and bounds); larger conflict sets (|Ik| > Lmax) typically
+reflect modeling bugs, so certification is rejected and repair
+is enforced. Any item pk failing to commit within R retries
+is marked dropped and passed to Stage 3.
+3.3. Event-Driven Terminal Audit
+Integrality Check.
+In Stage 3, the kernel solves the
+assembled stack S to obtain terminal status s and solu-
+tion ˆx with objective zMIP = f(ˆx). Let Frel denote the
+continuous relaxation of S, and let F = {x ∈Frel :
+xI ∈Zni} denote the exact mixed-integer feasible set
+with optimum z∗= supx∈F f(x). Under integer toler-
+ance ϵint ∈(0, 1/2), solvers optimize over Fϵint = {x ∈
+Frel : ∥xI −round(xI)∥∞≤ϵint}. In a Big-M constraint
+g(xC) ≤My (y ∈{0, 1}), a residual ˆy = ϵint relaxes
+g(xC) ≤0 by Mϵint, silently deactivating the constraint
+when M is large without solver errors.
+4
+
+
+--- Page 5 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+Table 1. Main comparison across eight benchmarks. IndOR, CompOR, and B4Opt denote IndustryOR, ComplexOR, and Bench4Opt.
+Best and second-best scores per column are in bold and underlined; inline subscripts show gains over Zero-Shot; all inference-time
+methods use DeepSeek-V4.1-Flash.
+Individual Benchmarks (Pass@1, % ↑)
+Overall (↑)
+Method
+NL4Opt MAMO-E MAMO-C
+IndOR
+OptMath CompOR LogiOR
+B4Opt
+Macro
+Micro
+Fine-Tuned LLMs
+ORLM (8B)
+82.0
+83.5
+33.5
+30.0
+4.2
+44.4
+14.1
+56.8
+43.6
+58.6
+StepORLM (8B)
+84.9
+89.4
+52.2
+36.0
+8.4
+55.6
+25.0
+33.0
+48.1
+62.7
+OptMATH (32B)
+89.8
+90.8
+50.2
+33.0
+30.7
+61.1
+34.8
+67.6
+57.3
+70.1
+SIRL (32B)
+95.1
+93.9
+58.6
+47.0
+41.0
+72.2
+35.9
+66.5
+63.8
+75.1
+Inference-Time Methods
+Zero-Shot
+89.4
+91.7
+72.4
+69.0
+45.8
+88.9
+68.5
+78.4
+75.5
+80.2
+Self-Debugging
+89.4
+92.8
+72.4
+73.0
+56.0
+88.9
+73.9
+80.1
+78.3
+82.4
+Chain-of-Experts
+85.7
+87.7
+72.4
+70.0
+48.8
+94.4
+67.4
+77.3
+75.5
+78.3
+OptiMUS-0.3
+89.4
+90.2
+69.0
+74.0
+51.8
+88.9
+64.1
+79.5
+75.9
+80.0
+OptiTree
+84.5
+92.8
+59.1
+77.0
+58.4
+94.4
+75.0
+80.7
+77.7
+80.7
+OR-KERNEL (Ours)
+93.9↑4.5
+94.1↑2.3
+81.8↑9.4
+77.0↑8.0
+59.6↑13.9
+94.4↑5.6
+76.1↑7.6
+80.1↑1.7 82.1↑6.6 85.5↑5.3
+To detect this bleed, the kernel sets ˜xI = round(ˆxI) and
+solves the continuous subproblem:
+zint = sup
+x∈Frel
+{f(x) : xI = ˜xI},
+(2)
+with zint = −∞if Equation (2) is infeasible.
+Proposition 3 (Integer-Rounding Soundness). For any
+ˆx ∈Fϵint and ˜xI = round(ˆxI), Equation (2) yields
+zint ≤z∗; if ˆx maximizes f over Fϵint with ˆxI ∈Zni,
+then zint = z∗= zMIP.
+By Proposition 3, if zint = −∞or |zint −zMIP| exceeds
+numerical tolerance, ˆx violates exact integrality (ˆxI /∈Zni)
+and triggers a hard bleed alert. To catch discrete variables
+declared as continuous, the kernel also checks fractional
+continuous variables at ˆx; if restricting them to integers
+changes the objective, it raises a soft integrality alert.
+Convexity and Dual Sensitivity.
+In quadratic models, a
+second-order cone ∥y∥2 ≤t is often written as ∑︁
+j wjy2
+j ≤
+w0t2 (wj, w0 > 0).
+Omitting t ≥0 turns this con-
+vex Lorentz cone into a non-convex double cone. The
+kernel flags quadratic constraints with diagonal signature
+(+, . . . , +, −) whose negative-term variable t allows nega-
+tive values. If adding t ≥0 restores convex optimality and
+alters the status or objective, it raises a hard convexity alert.
+The kernel also checks for dropped Stage 2 items, empty ob-
+jectives, excessive primal residuals, solver timeouts, unread
+keys in D, and Stage 2 infeasibility certifications. On opti-
+mal models, it extracts a dual sensitivity report D from the
+LP or fixed-MIP continuous problem, listing binding con-
+straints with shadow prices π∗
+i = ∂z∗/∂bi and first-order
+coefficient sensitivities −π∗
+i ˆxj with respect to aij.
+Event-Driven Gate and Guard.
+Triggered checks form
+an alert set A = Ahard ∪Asoft, separating hard defects
+(bleed, non-convex cones, dropped items, primal viola-
+tions, or non-optimal status) from soft checks (integrality
+sensitivity, unread data, or certified infeasibility). When
+s = OPTIMAL and A = ∅, the event-driven gate (Gate in
+Figure 2) skips Laudit and returns Export(S) with zero ex-
+tra calls. Otherwise, for up to T rounds, Laudit(Q, S, A, D)
+either accepts S (when Ahard = ∅) or proposes a patched
+stack ˜S. A no-regression guard (Guard in Figure 2) rejects
+any patch that crashes, degrades an optimal model, or wors-
+ens a timeout gap. Export(S) writes a standalone script.
+4. Experiments
+4.1. Experimental Setup
+Benchmarks and Metrics.
+We evaluate on eight public
+benchmarks totaling 1,642 instances: NL4Opt (Ramamon-
+jison et al., 2023), MAMO-E and MAMO-C (Huang et al.,
+2025b), IndustryOR (Huang et al., 2025a), OptMath (Lu
+et al., 2025), ComplexOR (Xiao et al., 2024), LogiOR (Yang
+et al., 2026), and Bench4Opt (Wang et al., 2025). We use
+cleaned splits (following Chen et al. (2025) where available)
+with five reference objective fixes (Section B.1), spanning
+LP, MILP, QP, SOCP, and NLP problems, including infea-
+sible instances and external data D. Each program runs in
+isolation under a 60 s time limit. A feasible problem passes
+(Pass@1; Chen et al., 2021) if its optimal objective matches
+the reference within 10−5 relative or 10−6 absolute toler-
+ance, and an infeasible one passes when certified infeasible.
+We report unweighted benchmark mean (Macro), instance
+accuracy (Micro), and output tokens relative to Zero-Shot.
+Baselines.
+We compare OR-KERNEL against four fine-
+tuned models:
+ORLM (8B) (Huang et al., 2025a),
+StepORLM (8B) (Zhou et al., 2026a), OptMATH (32B) (Lu
+et al., 2025), and SIRL (32B) (Chen et al., 2025); and
+5
+
+
+--- Page 6 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+Table 2. Cross-backbone generalization across five additional LLMs. Inline subscripts show changes over each base model.
+Individual Benchmarks
+Overall
+Model / Method
+NL4Opt MAMO-E MAMO-C
+IndOR
+OptMath CompOR LogiOR
+B4Opt
+Macro
+Micro
+Open-Weight LLMs
+Qwen3.5-9B
+76.3
+75.1
+21.2
+43.0
+15.7
+61.1
+39.1
+52.8
+48.0
+56.1
++ OR-KERNEL
+89.4↑13.1
+89.7↑14.6
+47.8↑26.6
+54.0↑11.0
+31.3↑15.7
+83.3↑22.2
+54.3↑15.2
+61.4↑8.5
+63.9↑15.9 71.3↑15.2
+Qwen4-35B-A3B
+86.5
+92.1
+62.6
+65.0
+36.7
+72.2
+56.5
+68.2
+67.5
+75.6
++ OR-KERNEL
+92.2↑5.7
+94.1↑2.0
+81.8↑19.2
+71.0↑6.0
+62.7↑25.9
+88.9↑16.7
+66.3↑9.8
+81.8↑13.6 79.8↑12.4
+84.8↑9.2
+Frontier LLMs
+GLM-5.3-Flash
+82.4
+90.7
+62.1
+62.0
+41.0
+66.7
+66.3
+73.3
+68.1
+75.6
++ OR-KERNEL
+91.8↑9.4
+93.3↑2.6
+78.8↑16.7
+63.0↑1.0
+64.5↑23.5
+88.9↑22.2
+77.2↑10.9
+79.5↑6.2
+79.6↑11.6
+84.1↑8.5
+Claude-Sonnet-5.5
+79.2
+93.0
+58.6
+62.0
+48.2
+83.3
+58.7
+70.5
+69.2
+75.8
++ OR-KERNEL
+91.4↑12.2
+94.7↑1.7
+69.5↑10.8
+61.0↓1.0
+60.8↑12.7
+94.4↑11.1
+62.0↑3.3
+74.4↑4.0
+76.0↑6.8
+81.6↑5.8
+GPT-6.1-Sol
+91.0
+93.3
+72.4
+74.0
+38.6
+83.3
+70.7
+75.6
+74.9
+80.4
++ OR-KERNEL
+93.9↑2.9
+94.2↑0.9
+79.8↑7.4
+73.0↓1.0
+57.8↑19.3
+94.4↑11.1
+73.9↑3.3
+79.5↑4.0
+80.8↑6.0
+84.7↑4.3
+five training-free methods on the same base LLM: Zero-
+Shot, Self-Debugging (Chen et al., 2024b) (up to four full-
+script repair rounds using tracebacks, solver status, and
+Gurobi IIS), Chain-of-Experts (Xiao et al., 2024), OptiMUS-
+0.3 (AhmadiTeshnizi et al., 2024a), and OptiTree (Liu et al.,
+2025). For test-time scaling, we also compare with majority
+voting (Self-Consistency; Wang et al., 2023).
+Implementation Details.
+We use DeepSeek-V4.1-Flash-
+1017 as the primary backbone, alongside two open-weight
+and three frontier LLMs (Table 2). Models decode at tem-
+perature 0.6 by default.
+Inference-time methods gener-
+ate Gurobi 14.0.0 Python code, while fine-tuned baselines
+use their official prompts and native solvers (Gurobi or
+COPT 8.0.3). OR-KERNEL uses fixed settings across all
+benchmarks and backbones (mmax = 10, R = 2, T = 2,
+τ = 10−6, Lmax = 6); full setup, tolerances, and prompts
+appear in Sections B.2 and B.3.
+4.2. Main Results
+Overall Performance.
+OR-KERNEL achieves 82.1%
+Macro and 85.5% Micro Pass@1 across the eight bench-
+marks, up 6.6 and 5.3 points over Zero-Shot at 1.16×
+output tokens (Table 1 and Figure 3). Gains are largest
+on multi-constraint benchmarks such as OptMath (+13.9)
+and MAMO-C (+9.4), and hold across nine seeds (Ta-
+ble 9: 82.2 ± 0.6% vs. 79.3 ± 0.7% for Self-Debugging
+and 76.6 ± 0.9% for Zero-Shot). Among fine-tuned mod-
+els, SIRL (32B) leads on NL4Opt (95.1%) but drops
+sharply on harder benchmarks like IndustryOR (47.0%)
+and LogiOR (35.9%), averaging 63.8% Macro accuracy.
+Among inference-time baselines, multi-agent and tree-
+search pipelines spend 1.19× to 3.24× output tokens yet
+add at most 2.2 Macro points; unverified handoffs and mis-
+matched templates frequently corrupt valid constraints (e.g.,
+Chain-of-Experts lowers Micro accuracy to 78.3%, and
+OptiTree drops to 59.1% on MAMO-C). Self-Debugging
+1.0×
+1.5×
+2.0×
+2.5×
+3.0×
+3.5×
+Relative Output Tokens (vs. Zero-Shot)
+75
+77
+79
+81
+83
+Macro Avg. (%)
+Zero-Shot
+Self-Debugging
+OptiTree
+OptiMUS-0.3
+Chain-of-Experts
+OR-Kernel
+Figure 3. Accuracy–cost trade-off across eight benchmarks. Macro
+Pass@1 versus relative output tokens.
+reaches 78.3% Macro accuracy at 1.23× output tokens
+but stops at any finite optimum and misses silent errors.
+OR-KERNEL surpasses Self-Debugging by 3.8 Macro and
+3.1 Micro points with fewer tokens.
+Cross-Backbone Generalization.
+With prompts and hy-
+perparameters fixed, OR-KERNEL improves all five addi-
+tional backbones in Table 2 and raises Macro accuracy by
+6.0 to 15.9 points and Micro accuracy by 4.3 to 15.2 points.
+Open-weight models gain most: Qwen3.5-9B rises from
+48.0% to 63.9% Macro accuracy (+15.9), matching fine-
+tuned SIRL (32B) (63.8%) without training, while Qwen4-
+35B-A3B reaches 79.8% Macro and 84.8% Micro accuracy
+(+12.4 and +9.2), ahead of every tested frontier LLM in
+zero-shot mode. Frontier models also gain +6.0 to +11.6
+Macro points, up to 80.8% on GPT-6.1-Sol. Accuracy im-
+proves on 38 of 40 model-benchmark pairs, led by OptMath
+(+12.7 to +25.9) and MAMO-C (+7.4 to +26.6).
+4.3. Ablation Studies
+Component Ablation.
+Table 3 removes one component
+at a time across all eight benchmarks. Replacing incremen-
+tal construction with a single-pass draft (w/o Incremental
+6
+
+
+--- Page 7 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+Table 3. Ablation study of OR-KERNEL across eight benchmarks.
+Each row removes one component from the full system.
+Variant
+Macro
+Micro
+Tokens
+OR-KERNEL
+82.1
+85.5
+1.16×
+w/o Incremental Construction
+81.0
+84.1
+1.24×
+w/o Step Diagnostics
+80.8
+84.8
+1.14×
+w/o Terminal Audit
+79.4
+83.3
+1.03×
+w/o Event-Driven Gate
+82.3
+85.6
+1.38×
+Table 4. Controlled design ablations on the four hard benchmarks
+(default 2.58 blocks). Mean block counts appear in parentheses
+for granularity variants; Calls is mean LLM calls per instance.
+Setting
+Macro
+Micro
+Calls
+Tokens
+OR-KERNEL
+73.6
+73.4
+4.04
+1.23×
+Feedback Signal
+Plain Status Only
+70.6
+69.9
+3.77
+1.19×
+Raw Solver Logs
+70.4
+69.5
+3.82
+1.16×
+LLM Self-Critic
+71.2
+70.2
+7.65
+2.15×
+Constraint Ordering
+Random Order
+73.2
+73.3
+4.11
+1.30×
+Reverse Order
+73.1
+72.9
+4.13
+1.32×
+Block Granularity
+Single Block (1.00)
+72.9
+72.9
+2.34
+1.12×
+Fine-Grained (8.21)
+73.4
+73.4
+12.87
+2.43×
+Construction) drops Macro accuracy to 81.0% and increases
+tokens to 1.24×, as more compound errors reach Stage 3.
+Disabling step checks and rollbacks (w/o Step Diagnos-
+tics) lowers Macro accuracy to 80.8%; decomposition alone
+helps little without live solver checks. Removing Stage 3
+(w/o Terminal Audit) causes the largest drop (−2.7 points
+to 79.4% Macro and 83.3% Micro), because silent defects
+like Big-M bleed and non-convex cones remain feasible in
+Stage 2. Running the auditor on every instance (w/o Event-
+Driven Gate) raises tokens to 1.38× for only +0.2 points
+(82.3%), so the gate saves calls with minimal loss.
+Feedback Signals.
+Table 4 varies feedback on the four
+hard benchmarks where Zero-Shot is below 75% (MAMO-
+C, IndustryOR, OptMath, and LogiOR), holding the Stage 1
+plan, C0, and budgets (R = 2, T = 2) fixed. Full algebraic
+diagnostics reach 73.6% Macro and 73.4% Micro accuracy
+at 1.23× tokens. Plain status codes and tracebacks (Plain
+Status Only) drop Macro accuracy by 3.0 points to 70.6%,
+and adding objective values with unattributed IIS names
+(Raw Solver Logs) yields 70.4%: raw logs help little with-
+out block attribution and polyhedral witnesses. Replacing
+solver feedback with LLM self-review (LLM Self-Critic)
+nearly doubles calls (7.65 vs. 4.04) and tokens (2.15×) but
+scores only 71.2% (−2.4), indicating that gains come from
+solver feedback rather than extra turns.
+Table 5. Stage-wise overhead across eight benchmarks. Active is
+the share invoking LLM calls; Solver is mean Gurobi time.
+Stage
+Active (%)
+Calls
+Tokens
+Solver (ms)
+Plan & Skeleton
+100.0
+1.02
+0.74×
+14.8
+Block Synthesis
+100.0
+2.16
+0.20×
+110.9
+Diagnostic Repair
+10.7
+0.14
+0.09×
+17.4
+Terminal Audit
+16.1
+0.19
+0.13×
+43.3
+Total
+–
+3.50
+1.16×
+186.5
+Ordering and Block Granularity.
+Table 4 also tests
+constraint ordering and block granularity.
+Random Or-
+der (73.2%) and Reverse Order (73.1%) stay within 0.5
+Macro points of default (73.6%), while the default order-
+ing bounds open rays early and saves repair tokens (1.23×
+vs. 1.30× and 1.32×). Merging constraints into a Single
+Block (1.00 block) loses isolation and drops Macro accu-
+racy to 72.9% (−0.7). Splitting into single-constraint blocks
+(Fine-Grained, 8.21 blocks) matches default Micro accu-
+racy (73.4%) but more than triples calls (12.87 vs. 4.04)
+and nearly doubles tokens (2.43×). Grouping related con-
+straints (2.58 blocks) preserves isolation without extra calls.
+4.4. Efficiency and Test-Time Scaling
+Stage-Wise Overhead.
+Table 5 breaks down cost by stage,
+averaged across all benchmarks. Plan & Skeleton runs on
+every problem, averaging 1.02 calls and 0.74× output to-
+kens. Although Block Synthesis averages 2.16 calls per
+problem, it adds only 0.20× output tokens because each
+step writes a short constraint block rather than a full script.
+Repair stays sparse: Diagnostic Repair triggers on 10.7% of
+problems (0.09×) and Terminal Audit on 16.1% (0.13×),
+skipping Stage 3 calls on 83.9%. In total, OR-KERNEL
+averages 3.50 calls, 1.16× output tokens, and 186.5 ms of
+Gurobi time per problem, far below LLM decoding time.
+Test-Time Scaling.
+Figure 4 evaluates scaling for K ∈
+{1, 3, 5, 7, 9} over all
+(︁9
+K
+)︁
+subsets of nine runs under ma-
+jority voting (Maj@K) and Pass@K (Section C.1). In
+Macro Maj@K, Zero-Shot voting (Self-Consistency) lev-
+els off at 79.4% at K = 9 (from 76.6% at K = 1), while
+Self-Debugging rises from 79.3% to 80.3% as silent errors
+dominate. Even at K = 1, OR-KERNEL (82.2%) beats
+nine-sample majority voting of both baselines, reaching
+83.6% Macro Maj@9 (86.6% Micro). Under Pass@K,
+OR-KERNEL scales from 82.2% to 89.5% Macro (91.7%
+Micro) at K = 9, ahead of Self-Debugging (85.1%) and
+Zero-Shot (83.8%) by 4.4 and 5.7 points.
+Incremental
+solver checks therefore recover valid formulations that re-
+peated baseline sampling misses.
+7
+
+
+--- Page 8 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+1
+3
+5
+7
+9
+76
+78
+80
+82
+84
+Maj@K (%)
+1
+3
+5
+7
+9
+76
+80
+84
+88
+Pass@K (%)
+Number of Samples (K)
+OR-Kernel
+Self-Debugging
+Zero-Shot
+Figure 4. Test-time scaling across eight benchmarks. Macro
+Maj@K (left) and Pass@K (right) over
+(︁9
+K
+)︁
+subsets of nine runs.
+−100
+−50
+0
++50
++100
+Problems Relative to Zero-Shot
+OR-Kernel
+Self-Debugging
+OptiTree
+OptiMUS-0.3
+Chain-of-Experts
+Regressions
+Hard Rescued
+Silent Rescued
+Figure 5. Error rescue relative to Zero-Shot. OR-KERNEL fixes
+both failure types (right) with low regressions (left).
+4.5. Error Analysis and Case Study
+Error Rescue and Regressions.
+We categorize outcomes
+across all benchmarks relative to Zero-Shot (Figure 5). Of
+the 325 Zero-Shot failures, 93 are hard failures (syntax,
+runtime, or non-optimal termination) and 232 (71.4%) are
+silent objective mismatches where the solver returns a wrong
+finite optimum. Self-Debugging fixes 36 hard failures with
+zero regressions, but fixes 0 of the 232 silent failures because
+repair triggers only on crashes or non-optimal status. Multi-
+agent and tree-search baselines fix 31 to 60 silent failures,
+yet handoff errors and template mismatches add 75 to 102
+regressions on Zero-Shot passes, giving net changes of −31
+to +8 instances. OR-KERNEL recovers both 44 hard and
+72 silent failures while limiting regressions to 29, for a net
+gain of +87 instances. Hard failures fall from 93 to 12, with
+zero syntax or runtime crashes.
+Case Study.
+Figure 6 traces IndustryOR-0095, a cutting-
+stock problem with a four-pattern cap and rank-based sur-
+charges (z∗= 19.6). Zero-Shot enforces strict demand
+equality (∑︁
+p apixp = di) and becomes infeasible under the
+pattern cap; Self-Debugging, OptiTree, and OptiMUS-0.3
+charge the rank fee per pipe and return 21.5, and Chain-
+of-Experts hits an API error. OR-KERNEL commits base
+variables and costs in C0, revises an empty draft of C1 into
+linking rows, and commits demand equality in C2. When C3
+repeats the 22 linking rows in C1, the cut check finds δ3 ≤τ
+and skips it. Pushing the pattern cap C4 is infeasible; the IIS
+spans C0 bounds and rows in C1, C2, and C4. OR-KERNEL
+relaxes C2 to inequality (C′
+2) and replays [C0, C1, C′
+2, C4],
+Problem: IndustryOR-0095 (Pipe Cutting Stock)
+Optimum: z∗= 19.6
+“Each raw steel pipe supplied by the mill has a length of 1850 mm. A
+customer has placed the following order: 15 pieces of 290 mm, 28 pieces of
+315 mm, 21 pieces of 350 mm, and 30 pieces of 455 mm. To simplify the
+production process, the number of cutting patterns to be used may not exceed
+four. [. . .] the most frequently used cutting pattern incurs an extra cost equal
+to 1/10 of the value of one raw pipe; the second [. ..] 2/10; the third incurs
+3/10, and so forth. [. . . ] with at most 5 pieces produced from a single raw pipe.
+To reduce material waste, the leftover length for any cutting pattern may not
+exceed 100 mm. The objective is to determine the cutting plan [. .. ] that
+minimizes the total cost.”
+Baseline
+Formulation Error
+Output (z)
+Zero-Shot
+Enforces strict P
+p apixp = di
+under P
+p zp ≤4
+✗Infeasible
+Self-Debugging,
+OptiTree
+Sets wp,k = xpyp,k, charging
+k
+10 wp,k per pipe (not
+k
+10 yp,k)
+✗21.5
+OptiMUS-0.3
+Charges (1 +
+k
+10 ) nk per pipe; omits
+slot uniqueness (P
+k yk,p ≤1)
+✗21.5
+Block
+OR-KERNEL & Solver Diagnostic
+Stack (z)
+C0
+Patterns ap; xp ∈Z≥0, zp, yp,k ∈{0, 1};
+min P
+p xp + P
+p,k
+k
+10 yp,k
+Commit (0.0)
+C1
+Draft 1 adds 0 constrs (empty draft) →pop &
+revise to zp ≤xp ≤Mpzp (v1 = 7.0)
+Commit (0.0)
+C2
+Order demand P
+p apixp = di; cuts x∗
+1 before
+pattern cap (v2 = 30.0)
+Commit (19.0)
+C3
+Re-adds 22 linking rows of C1; Redundant Cut
+(δ3 ≤τ)
+Pop & Skip
+C4
+P
+p zp ≤4, P
+k yp,k = zp →Infeasible; IIS
+spans C0 bounds & C1, C2, C4
+Pop C4
+C′
+2
+Replace C2 (P
+p apixp ≥di), keeping C0, C1
+intact; replay [C0, C1, C′
+2, C4] (v4 = 1.0)
+Replay (19.6)
+C5
+Rank order xp ≥xq (v5 = 9.0); Stage 3 Audit
+confirms 0 alerts
+✓19.6
+Figure 6. Case study on IndustryOR-0095 (z∗= 19.6). Baselines
+fail via equality infeasibility or per-pipe surcharges; OR-KERNEL
+skips C3 (δ3 ≤τ) and repairs C2 from the IIS.
+reaching 19.6 after C5. Figure 7 (Section C.2) shows Stage 3
+catching Big-M bleed on OptMath-0062.
+5. Conclusion
+Optimal status alone is not enough to judge a generated
+optimization model. We presented OR-KERNEL, a training-
+free kernel that replaces stateless script generation with
+incremental polyhedral construction in a live solver. Pairing
+a push/pop stack with algebraic solver checks, an event-
+driven gate, and a no-regression guard catches hard con-
+flicts and silent defects while preserving committed blocks.
+Across eight benchmarks and six backbones, OR-KERNEL
+improves Macro Pass@1 by +6.0 to +15.9 points, out-
+performing fine-tuned and training-free baselines at 1.16×
+zero-shot output tokens on DeepSeek-V4.1-Flash. Many
+remaining errors are semantic misreadings that yield alge-
+braically valid models; semantic checks and diagnostics for
+nonlinear and stochastic programs are natural next steps.
+8
+
+
+--- Page 9 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+Impact Statement
+This paper presents work whose goal is to advance the field
+of Machine Learning. There are many potential societal
+consequences of our work, none which we feel must be
+specifically highlighted here.
+References
+Abdul Rahman, S., Andrade Cuellar, S. A., Raissov, G., and
+Raza, M. VeriSimpl: Robust optimization modeling from
+natural language using simplification-based verification.
+In International Conference on Machine Learning, pp.
+103091–103123. PMLR, 2026.
+AhmadiTeshnizi, A., Gao, W., Brunborg, H., Talaei, S.,
+Lawless, C., and Udell, M. OptiMUS-0.3: Using large
+language models to model and solve optimization prob-
+lems at scale. arXiv preprint arXiv:2407.19633, 2024a.
+AhmadiTeshnizi, A., Gao, W., and Udell, M. OptiMUS:
+Scalable optimization modeling with (MI)LP solvers and
+large language models. In International Conference on
+Machine Learning, pp. 577–596. PMLR, 2024b.
+Ao, R., Simchi-Levi, D., and Wang, X. ORLoopBench:
+Solver-in-the-loop benchmarks for self-correction and
+behavioral rationality in operations research. In Interna-
+tional Conference on Machine Learning, pp. 3056–3102.
+PMLR, 2026.
+Astorga, N., Liu, T., Xiao, Y., and Van Der Schaar, M.
+Autoformulation of mathematical optimization models
+using LLMs. In International Conference on Machine
+Learning, pp. 1864–1886. PMLR, 2025.
+Bertsimas, D. and Tsitsiklis, J. N. Introduction to Linear
+Optimization. Athena Scientific, 1997.
+Chen, H., Constante-Flores, G. E., and Li, C. Diagnosing
+infeasible optimization problems using large language
+models. INFOR: Information Systems and Operational
+Research, 62(4):573–587, 2024a.
+Chen, M., Tworek, J., Jun, H., Yuan, Q., Pinto, H. P. D. O.,
+Kaplan, J., Edwards, H., Burda, Y., Joseph, N., Brockman,
+G., et al. Evaluating large language models trained on
+code. arXiv preprint arXiv:2107.03374, 2021.
+Chen, X., Lin, M., Sch¨arli, N., and Zhou, D. Teaching
+large language models to self-debug. In International
+Conference on Learning Representations, pp. 8746–8825,
+2024b.
+Chen, Y., Xia, J., Shao, S., Ge, D., and Ye, Y. Solver-
+informed RL: Grounding large language models for au-
+thentic optimization modeling. In Advances in Neural
+Information Processing Systems, volume 38, pp. 106027–
+106069, 2025.
+Chinneck, J. W. Feasibility and Infeasibility in Optimiza-
+tion: Algorithms and Computational Methods, volume
+118 of International Series in Operations Research &
+Management Science. Springer, 2008.
+Ding, Z., Tan, Z., Zhang, J., and Chen, T. OR-R1: Au-
+tomating modeling and solving of operations research
+optimization problem via test-time reinforcement learn-
+ing. In Proceedings of the AAAI Conference on Artificial
+Intelligence, volume 40, pp. 228–236, 2026.
+Gleeson, J. and Ryan, J. Identifying minimally infeasible
+subsystems of inequalities. ORSA Journal on Computing,
+2(1):61–63, 1990.
+Gou, Z., Shao, Z., Gong, Y., Shen, Y., Yang, Y., Duan,
+N., and Chen, W.
+CRITIC: Large language models
+can self-correct with tool-interactive critiquing. In In-
+ternational Conference on Learning Representations, pp.
+57734–57811, 2024.
+Guo, D., Yang, D., Zhang, H., Song, J., Wang, P., Zhu, Q.,
+Xu, R., Zhang, R., Ma, S., Bi, X., et al. DeepSeek-R1
+incentivizes reasoning in LLMs through reinforcement
+learning. Nature, 645(8081):633–638, 2025.
+Huang, C., Tang, Z., Hu, S., Jiang, R., Zheng, X., Ge, D.,
+Wang, B., and Wang, Z. ORLM: A customizable frame-
+work in training large models for automated optimiza-
+tion modeling. Operations Research, 73(6):2986–3009,
+2025a.
+Huang, X., Shen, Q., Hu, Y., Gao, A., and Wang, B. LLMs
+for mathematical modeling: Towards bridging the gap
+between natural and mathematical languages. In Findings
+of the Association for Computational Linguistics: NAACL
+2025, pp. 2678–2710, 2025b.
+Jiang, C., Shu, X., Qian, H., Lu, X., Zhou, J., Zhou, A., and
+Yu, Y. LLMOPT: Learning to define and solve general
+optimization problems from scratch. In International
+Conference on Learning Representations, pp. 101580–
+101606, 2025.
+Kong, M., Qu, A., Guo, X., Ouyang, W., Jiang, C., Zheng,
+H., Ma, Y., Zhuang, D., Tang, Y., Li, J., et al. AlphaOPT:
+Formulating optimization programs with self-improving
+LLM experience library. In Proceedings of the 32nd ACM
+SIGKDD Conference on Knowledge Discovery and Data
+Mining V. 2, pp. 2389–2400, 2026.
+Li, B., Mellou, K., Zhang, B., Pathuri, J., and Menache,
+I. Large language models for supply chain optimization.
+arXiv preprint arXiv:2307.03875, 2023.
+Li, D., Zhao, X., Yu, L., Liu, Y., Cheng, W., Chen, Z.,
+Chen, Z., Chen, F., Zhao, C., and Chen, H. SolverLLM:
+Leveraging test-time scaling for optimization problem
+9
+
+
+--- Page 10 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+via LLM-guided search. In Advances in Neural Informa-
+tion Processing Systems, volume 38, pp. 100028–100058,
+2025a.
+Li, S., Kulkarni, J., Menache, I., Wu, C., and Li, B. Towards
+foundation models for mixed integer linear programming.
+In International Conference on Learning Representations,
+pp. 88590–88638, 2025b.
+Lightman, H., Kosaraju, V., Burda, Y., Edwards, H., Baker,
+B., Lee, T., Leike, J., Schulman, J., Sutskever, I., and
+Cobbe, K. Let’s verify step by step. In International Con-
+ference on Learning Representations, pp. 39578–39601,
+2024.
+Liu, H., Wang, J., Cai, Y., Han, X., Kuang, Y., and Hao,
+J. OptiTree: Hierarchical thoughts generation with tree
+search for LLM optimization modeling. In Advances in
+Neural Information Processing Systems, volume 38, pp.
+120713–120781, 2025.
+Liu, H., Wang, J., Niu, B., Han, X., Xu, Y., Ye, M., Geng,
+Z., Zhu, F., Zhong, T., Yuan, M., et al. Opt-Verifier:
+Unleashing the power of LLMs for optimization modeling
+via dual-side verification. In International Conference on
+Machine Learning, pp. 78808–78849. PMLR, 2026.
+Lu, H., Xie, Z., Wu, Y., Ren, C., Chen, Y., and Wen, Z. Opt-
+MATH: A scalable bidirectional data synthesis framework
+for optimization modeling. In International Conference
+on Machine Learning, pp. 40769–40802. PMLR, 2025.
+Ma, Z., Gong, Y.-J., Guo, H., Chen, J., Ma, Y., Cao, Z.,
+and Zhang, J. LLaMoCo: Instruction tuning of large
+language models for optimization code generation. IEEE
+Transactions on Evolutionary Computation, 30(4):1390–
+1404, 2026.
+Madaan, A., Tandon, N., Gupta, P., Hallinan, S., Gao, L.,
+Wiegreffe, S., Alon, U., Dziri, N., Prabhumoye, S., Yang,
+Y., et al.
+Self-Refine: Iterative refinement with self-
+feedback. In Advances in Neural Information Processing
+Systems, volume 36, pp. 46534–46594, 2023.
+Ramamonjison, R., Li, H., Yu, T., He, S., Rengan, V.,
+Banitalebi-Dehkordi, A., Zhou, Z., and Zhang, Y. Aug-
+menting operations research with auto-formulation of
+optimization models from problem descriptions. In Pro-
+ceedings of the 2022 Conference on Empirical Methods in
+Natural Language Processing: Industry Track, pp. 29–62,
+2022.
+Ramamonjison, R., Yu, T., Li, R., Li, H., Carenini, G., Ghad-
+dar, B., He, S., Mostajabdaveh, M., Banitalebi-Dehkordi,
+A., Zhou, Z., et al. NL4Opt competition: Formulating
+optimization problems based on their natural language
+descriptions. In Proceedings of the NeurIPS 2022 Com-
+petitions Track, pp. 189–203. PMLR, 2023.
+Shinn, N., Cassano, F., Gopinath, A., Narasimhan, K., and
+Yao, S. Reflexion: Language agents with verbal rein-
+forcement learning. In Advances in Neural Information
+Processing Systems, volume 36, pp. 8634–8652, 2023.
+Thind, R., Sun, Y., Liang, L., and Yang, H.
+OptimAI:
+Optimization from natural language using LLM-powered
+AI agents. Journal of Machine Learning, 5(4):650–676,
+2026.
+Wang, X., Wei, J., Schuurmans, D., Le, Q., Chi, E., Narang,
+S., Chowdhery, A., and Zhou, D. Self-consistency im-
+proves chain of thought reasoning in language models. In
+International Conference on Learning Representations,
+2023.
+Wang, Z., Zhu, Z., Li, Z., Chen, C., Han, Y., Lin, Y., Lin, Z.,
+Gu, A., Hu, X., Sun, R., et al. ORGEval: Graph-theoretic
+evaluation of LLMs in optimization modeling. arXiv
+preprint arXiv:2510.27610, 2025.
+Wei, J., Wang, X., Schuurmans, D., Bosma, M., Ichter, B.,
+Xia, F., Chi, E. H., Le, Q. V., and Zhou, D. Chain-of-
+thought prompting elicits reasoning in large language
+models. In Advances in Neural Information Processing
+Systems, volume 35, pp. 24824–24837, 2022.
+Williams, H. P. Model Building in Mathematical Program-
+ming. John Wiley & Sons, 2013.
+Xiao, Z., Zhang, D., Wu, Y., Xu, L., Wang, Y., Han, X., Fu,
+X., Zhong, T., Zeng, J., Song, M., et al. Chain-of-Experts:
+When LLMs meet complex operations research problems.
+In International Conference on Learning Representations,
+pp. 48519–48537, 2024.
+Xiao, Z., Xie, J., Xu, L., Guan, S., Zhu, J., Han, X., Fu, X.,
+Yu, W., Wu, H., Shi, W., et al. A survey of optimization
+modeling meets LLMs: Progress and future directions.
+In Proceedings of the Thirty-Fourth International Joint
+Conference on Artificial Intelligence, pp. 10742–10750,
+2025.
+Yang, B., Zhou, Q., Li, J., Su, C., Angeloudis, P., and Hu,
+S. ORThought: Benchmarking and automating logistics
+optimization modeling via structured LLM reasoning.
+Artificial Intelligence for Transportation, 6:100059, 2026.
+Yang, Z., Wang, Y., Huang, Y., Guo, Z., Shi, W., Han, X.,
+Feng, L., Song, L., Liang, X., and Tang, J. OptiBench
+meets ReSocratic: Measure and improve LLMs for op-
+timization modeling. In International Conference on
+Learning Representations, pp. 24726–24759, 2025.
+Yao, S., Yu, D., Zhao, J., Shafran, I., Griffiths, T. L., Cao,
+Y., and Narasimhan, K. Tree of thoughts: Deliberate
+problem solving with large language models. In Advances
+in Neural Information Processing Systems, volume 36,
+pp. 11809–11822, 2023.
+10
+
+
+--- Page 11 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+Zhai, H., Lawless, C., Vitercik, E., and Leqi, L. EquivaMap:
+Leveraging LLMs for automatic equivalence checking of
+optimization formulations. In International Conference
+on Machine Learning, pp. 74288–74305. PMLR, 2025.
+Zhang, Y., Kang, Q., Chen, Y., Wang, Y., Han, X., Zhong,
+T., Yuan, M., and Ma, C. SAC-Opt: Semantic anchors for
+iterative correction in optimization modeling. In Inter-
+national Conference on Machine Learning, pp. 156194–
+156210. PMLR, 2026.
+Zhao, R., Li, F., Zuo, Y., Liu, R., Liu, Y., Ma, Y., Meng,
+F., and Feng, J. Strategy-aware optimization modeling
+with reasoning LLMs. In International Conference on
+Machine Learning, pp. 161670–161694. PMLR, 2026a.
+Zhao, R., Liu, R., Zuo, Y., Zhang, H., Han, X., and Wu,
+J. OptiSkill: A hierarchical and evolving SkillBank for
+LLM-based optimization modeling. In Proceedings of
+the 2026 Conference on Empirical Methods in Natural
+Language Processing, pp. 29946–29967, 2026b.
+Zhou, C., Xu, T., Lin, J., and Ge, D. StepORLM: A self-
+evolving framework with generative process supervision
+for operations research language models. In International
+Conference on Learning Representations, pp. 6914–6940,
+2026a.
+Zhou, Z., Zhang, W., Wang, J., Yang, Y., Wang, Z., and
+Hu, S. SemOPT: Fixing semantic errors in LLM-based
+optimization modeling via reward-guided search. In Find-
+ings of the Association for Computational Linguistics:
+EMNLP 2026, pp. 3937–3953, 2026b.
+11
+
+
+--- Page 12 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+A. Proofs
+Proposition 1 (Polyhedral Redundancy Criterion). For FLP
+k−1̸ = ∅and δk defined in Equation (1), we have FLP
+k−1 ∩Ck =
+FLP
+k−1 if and only if δk ≤0. Moreover, δk ≥maxi∈Ik(a⊤
+i ˆx −bi) for all ˆx ∈FLP
+k−1.
+Proof. By definition, Ck = {x : a⊤
+i x ≤bi, i ∈Ik}. Hence FLP
+k−1 ∩Ck = FLP
+k−1 holds if and only if FLP
+k−1 ⊆Ck, i.e.,
+a⊤
+i x −bi ≤0 for all x ∈FLP
+k−1 and i ∈Ik. Since FLP
+k−1̸ = ∅and Ik is finite, this is equivalent to
+δk = max
+i∈Ik
+sup
+x∈FLP
+k−1
+(a⊤
+i x −bi) ≤0,
+with supx∈FLP
+k−1(a⊤
+i x−bi) = +∞if a⊤
+i x is unbounded above on FLP
+k−1. Finally, any ˆx ∈FLP
+k−1 satisfies supx∈FLP
+k−1(a⊤
+i x−
+bi) ≥a⊤
+i ˆx −bi for each i ∈Ik, so taking the maximum over i ∈Ik yields δk ≥maxi∈Ik(a⊤
+i ˆx −bi).
+Proposition 2 (Causal IIS Localization). If Fk−1̸ = ∅and Fk = ∅, every IIS Ik of Sk satisfies k ∈Ik, and restoring
+feasibility requires relaxing or removing some Cj (j ∈Ik).
+Proof. Let Ik be an IIS of Sk = [C0, . . . , Ck−1, Ck], so Ik has no feasible solution while every proper subset of Ik is
+feasible. Suppose for contradiction that k /∈Ik. Then all constraints and variable bounds in Ik belong to Sk−1. Since
+Fk−1̸ = ∅, any x ∈Fk−1 satisfies Sk−1 and thus satisfies Ik, contradicting the infeasibility of Ik. Hence k ∈Ik.
+Next, let ˜Sk keep all blocks {Cj : j ∈Ik} unrelaxed while relaxing or removing only blocks Cℓwith ℓ/∈Ik. Since every
+constraint and bound in Ik remains enforced in ˜Sk, the feasible set of ˜Sk lies inside that of Ik, which is empty. Restoring
+feasibility thus requires relaxing or removing at least one block Cj with j ∈Ik.
+Proposition 3 (Integer-Rounding Soundness). For any ˆx ∈Fϵint and ˜xI = round(ˆxI), Equation (2) yields zint ≤z∗; if ˆx
+maximizes f over Fϵint with ˆxI ∈Zni, then zint = z∗= zMIP.
+Proof. Let Fsub = {x ∈Frel : xI = ˜xI} be the feasible set of Equation (2). If Fsub = ∅, then zint = −∞≤z∗.
+Otherwise, since ˜xI = round(ˆxI) ∈Zni, every x ∈Fsub lies in F, giving zint = supx∈Fsub f(x) ≤supx∈F f(x) = z∗.
+Now suppose ˆx ∈arg maxx∈Fϵint f(x) has ˆxI ∈Zni and zMIP = f(ˆx). Since F ⊆Fϵint, z∗≤zMIP. Also, ˆx ∈Frel and
+˜xI = round(ˆxI) = ˆxI imply ˆx ∈Fsub, so zMIP ≤zint. Hence zMIP ≤zint ≤z∗≤zMIP, giving zint = z∗= zMIP.
+B. Experimental Details
+B.1. Benchmarks
+We evaluate all methods on eight public optimization benchmarks totaling 1,642 instances (Table 6). Five benchmarks
+use the cleaned splits released with SIRL (Chen et al., 2025): NL4Opt (Ramamonjison et al., 2023), MAMO-EasyLP and
+MAMO-ComplexLP (Huang et al., 2025b), IndustryOR (Huang et al., 2025a), and OptMath (Lu et al., 2025) (1,356 instances
+in total). The other three benchmarks add external data files and broader problem types (286 instances): ComplexOR (Xiao
+et al., 2024) from the cleaned LLM4OR split (Xiao et al., 2025), the full LogiOR release (Yang et al., 2026), and the 176
+optimal instances with published objectives from the 394-row Bench4Opt release (Wang et al., 2025).
+Reference Objective Fixes.
+Checking the reference models in these splits found five instances where the published
+objective does not match the exact optimum (Table 7). Four are in ComplexOR (cell tower, dietu problem,
+prod, and steel4), where the published numbers are suboptimal or infeasible (66 vs. 167/3 on prod). One is in
+LogiOR (prob 011), a continuous 2-center Euclidean location problem. Its reference script uses a non-convex Big-
+M model (M = 20,000) under default Gurobi tolerances and stops early at 35.351709, whereas the exact optimum is
+25
+√
+2 ≈35.355339. We update only these five reference values and keep all instances for every method.
+12
+
+
+--- Page 13 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+Table 6. Summary of the eight evaluation benchmarks. Raw is the original test split size, Eval. is the number of evaluated instances,
+Infeas. is the number of infeasible instances, and Ext. Data D indicates whether external data files are provided.
+Benchmark
+Upstream Split
+Raw
+Eval.
+Infeas.
+Ext. Data D
+Problem Types
+Mean Words
+NL4Opt
+SIRL cleaned
+289
+245
+17
+No
+LP, MILP
+100.1
+MAMO-E
+652
+642
+1
+No
+LP, MILP
+168.1
+MAMO-C
+211
+203
+1
+No
+LP, MILP
+321.4
+IndustryOR
+100
+100
+0
+No
+LP, MILP, NLP
+182.1
+OptMath
+166
+166
+0
+No
+LP, MILP, QP, SOCP
+494.6
+ComplexOR
+LLM4OR cleaned
+37
+18
+0
+Yes
+LP, MILP
+113.9
+LogiOR
+Full release
+92
+92
+0
+No
+LP, MILP, QP, SOCP, NLP
+230.5
+Bench4Opt
+Published-opt. subset
+394
+176
+0
+Yes
+LP, MILP
+337.8
+Overall
+–
+–
+1,642
+19
+194
+LP, MILP, QP, SOCP, NLP
+231.8
+Table 7. Five solver-verified reference objective fixes in ComplexOR and LogiOR.
+Benchmark
+Instance ID
+Published
+Verified Opt.
+Cause of Discrepancy
+ComplexOR
+cell tower
+200
+250
+Suboptimal label (site 0 covers 250 within budget 4; site 1 covers 200).
+dietu problem
+45.0
+41.0
+Suboptimal label (x = (16, 0, 6) satisfies all bounds at cost 41.0).
+prod
+66
+55.666667
+Infeasible label; exact LP optimum is 167/3 at x = (4, 7/6, 3).
+steel4
+110
+130.0
+Suboptimal label (x = (5, 4) satisfies both stages at profit 130.0).
+LogiOR
+prob 011
+35.351709
+35.355339
+Early stop on Big-M (M = 20,000) MIQCP; exact optimum is 25
+√
+2.
+B.2. Evaluation Setup and Hyperparameters
+Evaluation Protocol.
+Each generated script runs in an isolated subprocess with a 60 s time limit and MIPGap = 10−8.
+Models receive only the problem text and, for ComplexOR and Bench4Opt, the external data file. Reference models,
+reference objectives, and NL4Opt answer-side fields are excluded from inference. On the 1,623 feasible instances, a script
+passes if the solver returns OPTIMAL and its objective ˆz satisfies |ˆz −z∗| ≤max(10−5 max(|ˆz|, |z∗|), 10−6). Following
+Chen et al. (2025), the 19 infeasible instances (labeled “No Best Solution” or “−9999”) pass if and only if the solver returns
+INFEASIBLE. For nine-seed scaling, Zero-Shot, Self-Debugging, and OR-KERNEL each run nine independent seeds on
+DeepSeek-V4.1-Flash-1017. Maj@K groups optimal objectives within tolerance 10−4 and averages over all
+(︁9
+K
+)︁
+subsets for
+K ∈{1, 3, 5, 7, 9}. Pass@K computes the exact subset-averaged pass rate. OR-KERNEL uses the fixed hyperparameters
+and solver tolerances in Table 8 across all benchmarks and models. Blocks with more than 128 linear rows and no witness
+are committed as structural updates.
+Table 8. Fixed OR-KERNEL hyperparameters and solver tolerances.
+Component
+Parameter
+Value
+Search & Budgets
+Maximum constraint blocks (mmax)
+10
+Retries and repair rounds (skeleton, R, T)
+2
+Compact IIS threshold (Lmax)
+6
+Maximum total kernel commits
+36
+Maximum output tokens per stage
+24,576
+Stage 2 Incremental Kernel
+Per-step solve timeout
+5 s
+Cut-effectiveness LP timeout
+1 s
+Representative / maximum rows probed per block
+16 / 128
+Feasibility and cut tolerance (τ)
+10−6
+Auxiliary witness box bound
+106
+Stage 3 Terminal Audit
+Terminal solve timeout
+15 s
+Terminal optimality gap
+10−8
+Maximum primal violation
+10−5
+Integrality probe timeout
+2 s
+Rounding-bleed and cone shift threshold
+10−4
+Integrality sensitivity shift threshold
+10−5
+13
+
+
+--- Page 14 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+Baselines and Environment.
+We evaluate six general LLMs with Gurobi 14.0.0 using a 24,576-token output limit per
+stage and reasoning enabled. DeepSeek-V4.1-Flash-1017, GLM-5.3-Flash, Claude-Sonnet-5.5, GPT-6.1-Sol, and Qwen3.5-
+9B use high reasoning effort, and Qwen4-35B-A3B uses its default thinking mode. All models decode at temperature 0.6,
+except Claude-Sonnet-5.5, which uses the API default. The four fine-tuned baselines use their official prompts: ORLM-
+LLaMA-3-8B (4,096 tokens) and StepORLM-Qwen3-8B (8,192 tokens) use COPT 8.0.3, and OptMATH-Qwen2.5-32B and
+SIRL-Gurobi32B (8,192 tokens each) use Gurobi. These four models and Qwen3.5-9B run locally in bfloat16 via vLLM on
+one NVIDIA A100-80GB GPU with top-p = 0.95.
+All inference-time baselines run on DeepSeek-V4.1-Flash-1017 with the same Gurobi verifier. Self-Debugging runs up to 4
+full-script repair rounds using tracebacks, solver status, and Gurobi IIS constraint names (20 s IIS limit). Chain-of-Experts
+uses its 7-expert setup with up to 3 expert calls per trial and 3 reflection trials. OptiMUS-0.3 uses its 6-stage workflow with
+up to 3 debug retries. OptiTree queries its pre-built modeling tree with recursive routing and up to 3 debug retries.
+B.3. Prompts
+Each OR-KERNEL call sends a system prompt and a user message. The system prompt concatenates the shared prefix with
+the stage instructions below. The user message includes the problem text, an external-data flag, the committed Python blocks,
+and the current solver output or clause list. Prompts 1–6 list the templates used in our code, including the Zero-Shot prompt
+that shares the same Gurobi rules. In these templates, Phase 0, Phase 1, and Phase 2 refer to Stages 1, 2, and 3 in Section 3.
+Prompt 1: Shared System Prefix (Prepended to All OR-Kernel Stages)
+You are an expert operations research modeler operating inside OR-Kernel, an interactive stateful Gurobi
+Polyhedral Kernel (analogous to Lean 4 tactics for optimization modeling).
+Shared Gurobi Modeling Rules:
+- If preloaded instance data is provided as ‘data‘, access the global variable ‘data‘ directly without
+importing or redefining it; otherwise transcribe exact parameters from the problem text without rounding
+intermediate ratios.
+- Set each variable’s ‘vtype‘ (‘GRB.BINARY‘, ‘GRB.INTEGER‘, or ‘GRB.CONTINUOUS‘) and bounds (‘lb‘, ‘ub‘)
+strictly from problem semantics and physical divisibility.
+- Use ‘<=‘, ‘>=‘, or ‘==‘ for constraints, and use quadratic expressions or Gurobi general constraints
+(indicator, max/min, abs) whenever required by exact problem logic.
+- Operate on the top-level Gurobi variable named ‘model‘ outside any function or class (using the
+pre-initialized ‘model‘, ‘gp‘, ‘GRB‘, ‘np‘, ‘math‘), and never call ‘optimize()‘ or perform file/network I/O.
+Core Kernel Discipline:
+- Every response MUST be a single valid JSON object matching the exact schema requested by the current phase
+instructions at the end of the prompt, with raw Python code inside string fields (no Markdown fences).
+- Never duplicate simple ‘lb‘/‘ub‘ bounds as redundant separate clauses, never drop mandatory constraints, and
+always respect exact physical units, index alignment, convex conic bounds (‘lb=0.0‘ on SOCP epigraph vars
+‘||y||_2 <= t‘), and tight mathematical formulations (tight physical Big-M bounds or ‘addGenConstrIndicator‘
+instead of loose ‘1e5‘/‘1e6‘, symmetry breaking on identical vehicles/bins/machines when helpful, continuous
+auxiliary time/load variables where mathematically valid).
+Prompt 2: Stage 1 (Plan and Base Skeleton)
+### CURRENT PHASE: PHASE 0 — Decompose & Skeleton Commit
+Your job in Phase 0 is to:
+1. Analyze the problem statement, exact numerical parameters, units, index sets, physical divisibility (binary
+vs integer vs continuous), and objective direction (minimize vs maximize).
+2. Decompose ALL operational requirements and constraints into a compact, ordered list of cohesive atomic
+clauses ‘clauses‘:
+- Keep decomposition COHESIVE: for simple linear models (<= 4 plain linear inequalities with no
+routing/scheduling/multi-period/logical disjunctions), group them into **1–2 cohesive clauses** (never
+over-fragment into tiny single-line blocks); reserve **3–6 clauses** for genuinely multi-mechanism
+industrial/routing/scheduling/logical problems.
+- Order clauses naturally so capacity/demand/balance clauses that close open unbounded rays come early,
+followed by linking/logical/routing/boundary clauses.
+- Every single constraint and logical rule from the problem MUST be assigned to a clause.
+- Do NOT create a separate clause solely to restate simple variable lower/upper bounds (‘lb‘, ‘ub‘) already
+enforced directly inside Block 0’s ‘addVar‘/‘addVars‘.
+3. Write ‘skeleton_code‘ (Block 0): clean native ‘gurobipy‘ Python code that:
+- Uses the pre-initialized global ‘model‘ (‘gp‘, ‘GRB‘, ‘np‘, ‘math‘ already imported).
+14
+
+
+--- Page 15 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+- Declares parameters (reading ‘data‘ directly if provided; transcribing exact fractions/values if not),
+ALL primary decision variables with meaningful names and exact physical domains
+(‘GRB.BINARY‘/‘GRB.INTEGER‘/‘GRB.CONTINUOUS‘) & intrinsic bounds (‘lb‘, ‘ub‘), and sets
+‘model.setObjective(..., GRB.MINIMIZE or GRB.MAXIMIZE)‘.
+- For Second-Order Cone constraints (‘||y||_2 <= t‘), ALWAYS set ‘lb=0.0‘ on the cone epigraph variable ‘t‘
+so the cone stays convex; for disjunctive/logical constraints, derive tight physical Big-M bounds (NEVER use
+arbitrary ‘1e5‘/‘1e6‘ that cause solver integrality-tolerance bleed) or use ‘model.addGenConstrIndicator(...)‘.
+- Keeps Block 0 focused on parameters, primary variables, and objective (do NOT cram the listed ‘clauses‘
+into Block 0 — later blocks may also declare local auxiliary variables when needed).
+Return ONLY one valid JSON object with exact keys:
+{
+"problem_summary": "1-2 sentence mathematical paradigm & units summary",
+"objective_sense": "minimize" or "maximize",
+"skeleton_description": "Short summary of Block 0 variables & objective",
+"skeleton_code": "Raw Python code for Block 0 (no markdown fences)",
+"clauses": [
+{
+"clause_id": "C1",
+"description": "Concise operational rule(s) to enforce in this block",
+"target_vars": ["primary variable names touched by this clause"]
+}
+]
+}
+Prompt 3: Stage 2 (Incremental Block Synthesis)
+### CURRENT PHASE: PHASE 1 — Incremental Tactic Step
+Implement ONLY the SINGLE target clause requested in ‘Target Clause to Implement NOW‘, using the
+already-committed Python blocks (all their variables, parameters, dicts, and ‘model‘ are live in scope!).
+Strict rules:
+1. Do NOT re-create ‘model‘, do NOT re-declare already-declared primary variables, and do NOT call
+‘model.optimize()‘.
+2. You MAY declare new local auxiliary variables (with exact ‘vtype‘, ‘lb‘, ‘ub‘) needed for this clause (and
+update ‘model.setObjective(...)‘ ONLY if this clause genuinely introduces a new cost/revenue term on an
+auxiliary variable).
+3. Double-check inequality directions (‘<=‘ vs ‘>=‘ vs ‘==‘), units, boundary periods, and index loops so no
+empty loop or reversed inequality occurs.
+4. For logical/nonlinear rules, use tight valid Big-M bounds (derived from exact problem bounds — neither too
+loose for MIP solving nor too small to clip optima) or Gurobi general constraints (‘addGenConstrIndicator‘,
+‘addGenConstrMax‘, ‘addGenConstrMin‘, ‘addGenConstrAbs‘) or quadratic expressions as needed.
+5. Inspect the Kernel’s ‘UnbdRay‘ frontier and ‘Witness x*‘: make sure this clause closes relevant open rays
+or eliminates any illegal structure visible in ‘x*‘.
+Return ONLY one valid JSON object with exact keys:
+{
+"reasoning_note": "Brief mathematical verification of signs, units, bounds, and index alignment",
+"code": "Raw Python snippet for this single clause block (no markdown fences)"
+}
+Prompt 4: Stage 2 (Diagnostic Repair and Targeted Rollback)
+### CURRENT PHASE: PHASE 1 — Kernel Rejection Repair / Targeted Rollback
+Your previous candidate block was REJECTED (rolled back via ‘pop()‘) by the Polyhedral Kernel because a formal
+mathematical or execution alert fired!
+Read the Kernel Alert carefully:
+- ‘SYNTAX_ERROR‘ / ‘RUNTIME_ERROR‘ / ‘SIZE_LIMIT‘: Fix the Python/Gurobi API, indexing, or compact formulation
+size issue cleanly.
+- ‘EMPTY_NOOP‘: Your code added 0 variables, 0 constraints, and 0 objective/bound edits (empty loop or
+mismatched index filter). Fix it so the clause actually adds constraints.
+- ‘CAUSAL_INFEASIBLE‘: The model was feasible before this block and became INFEASIBLE immediately upon adding
+this block! Inspect the exact 1-step Incremental IIS (‘current_block_constrs‘ vs ‘prior_block_conflicts‘ and
+‘var_bound_conflicts‘):
+* **DEFAULT ASSUMPTION (99% of cases are modeling bugs!)**: Reversed inequality (‘<=‘ vs ‘>=‘), wrong
+sign/unit/index/loop range, over-tight bound, or wrong prior block:
+- If the mistake is in the CURRENT block, choose ‘"action": "revise_current"‘.
+- If the Incremental IIS reveals an EARLIER committed block ‘j‘ has a wrong bound/sign/index/domain,
+choose ‘"action": "replace_prior"‘ with ‘target_block_id = j‘, corrected ‘prior_code‘, AND compatible ‘code‘
+15
+
+
+--- Page 16 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+for the current block!
+* **RARE EXCEPTION (‘"action": "certify_infeasible"‘)**: ONLY if the algebraic IIS is a compact elementary
+contradiction (typically 2–4 rows/bounds) where you can verify an airtight elementary numerical contradiction
+directly from the raw stated numbers in the problem text (e.g., two explicit bounds/requirements directly
+yield ‘L > U‘ with zero ambiguity). NEVER choose ‘certify_infeasible‘ simply because a complex multi-index,
+cutting-stock, scheduling, routing, or Big-M formulation became infeasible — that is almost certainly a
+modeling/indexing/equality-vs-inequality/Big-M bug that MUST be repaired via ‘revise_current‘ or
+‘replace_prior‘!
+- ‘REDUNDANT_CUT‘ (delta_k <= 0): Exact LP max-violation probing over F_{k-1}ˆLP proved EVERY linear
+constraint in your block cuts ZERO LP-feasible points!
+* FIRST suspect a bug: reversed inequality (‘<=‘ vs ‘>=‘), dead variable, loose constant, or wrong formula
+-> fix with ‘"action": "revise_current"‘.
+* ONLY if mathematically genuinely implied by earlier tighter constraints, choose ‘"action":
+"revise_current"‘ with ‘"confirmed_implied": true‘ OR ‘"action": "skip_redundant"‘.
+Return ONLY one valid JSON object with exact keys:
+{
+"diagnosis": "Concise root-cause diagnosis grounded in the Kernel Alert / IIS / Cut probe",
+"action": "revise_current" | "replace_prior" | "skip_redundant" | "certify_infeasible",
+"confirmed_implied": false,
+"target_block_id": null,
+"prior_code": null,
+"code": "Raw Python code for the current block (required for revise_current and replace_prior; optional/null
+for skip_redundant or certify_infeasible)"
+}
+Prompt 5: Stage 3 (Event-Driven Terminal Audit)
+### CURRENT PHASE: PHASE 2 — Event-Driven Polyhedral, Conic & Duality Interrupt Audit
+The deterministic Gurobi Polyhedral & Conic Kernel raised one or more high-precision alerts on the assembled
+model. Audit the committed block stack and the Terminal Audit Report against EVERY sentence, physical unit,
+and parameter in the problem statement!
+1. Hard Deterministic Alerts (MUST FIX — ‘"action": "accept"‘ is REJECTED while unresolved):
+- ‘DROPPED_CLAUSES‘: A planned clause failed to commit in Phase 1 — enforce it cleanly via ‘patch_block‘,
+‘patch_blocks‘, or ‘append_block‘.
+- ‘TERMINAL_UNBOUNDED‘ / ‘TERMINAL_NON_OPTIMAL‘ / ‘EMPTY_OBJECTIVE‘: Model is not cleanly finite optimal or
+has an empty objective — fix missing bounds, objective, or infeasibility.
+- ‘PRIMAL_VIOLATION_EXCEEDED‘: Solver returned OPTIMAL with excessive constraint residual ‘MaxVio > 1e-5‘
+(will fail strict numerical verification!). Tighten conditioning: replace loose Big-M bounds, rescale extreme
+coefficients, or for Euclidean norm/QCP constraints use exact ‘model.addGenConstrNorm(...)‘ / tighten
+‘model.Params.BarQCPConvTol = 1e-9‘ and ‘model.Params.FeasibilityTol = 1e-9‘.
+- ‘INTEGRALITY_TOLERANCE_BLEED‘: Exact integer-rounding stability probe PROVED that sub-tolerance
+binary/integer residuals (‘˜1e-5‘) exploited an oversized artificial Big-M (‘M * IntFeasTol >= 1‘) to
+neutralize disjunctive constraints! Replace oversized Big-M (‘1e5‘/‘1e6‘) with tight physical bounds derived
+from the instance horizon or exact ‘model.addGenConstrIndicator(...)‘ (use ‘patch_blocks‘ if both Block 0’s
+‘M‘ and a constraint block must update together).
+- ‘NONCONVEX_LORENTZ_CONE‘: Conic convexity probe PROVED that Lorentz-cone epigraph variable(s) (‘||y||_2
+<= t‘) have ‘lb < 0‘, turning a convex SOCP into a non-convex double-cone! Patch the variable lower bound(s)
+to ‘lb=0.0‘ (and remove unnecessary ‘NonConvex=2‘).
+- ‘TERMINAL_TIME_LIMIT‘: Solver failed to prove optimality within the terminal budget — inspect
+‘Incumbent‘, ‘BestBound‘, ‘MIPGap‘, ‘BinVars‘, ‘IntVars‘, ‘QConstrs‘:
+* For MIPs: tighten formulation (use ‘patch_blocks‘ when updating variables and constraints together:
+tight Big-M, symmetry breaking for identical vehicles/bins/machines, relax unnecessary INTEGER auxiliary
+time/load vars to CONTINUOUS, compact 2-index/pattern formulations).
+* For continuous QCQP/SOCPs (‘BinVars=0, IntVars=0‘): restore convexity (‘lb=0.0‘ on Lorentz-cone
+variables, eliminate non-convex bilinear forms).
+2. Analytical & Domain Soft Alerts (VERIFY carefully against the problem text; patch ONLY if a genuine
+discrepancy exists, otherwise ‘"action": "accept"‘):
+- ‘CERTIFIED_INFEASIBLE‘: Audit EVERY algebraic IIS equation and variable bound word-for-word against the
+problem text: accept ONLY if the stated problem itself is genuinely contradictory; if any sign, ‘==‘ vs ‘>=‘,
+bound, unit, or domain was mistranscribed, fix it via ‘patch_block‘ / ‘patch_blocks‘!
+- ‘UNUSED_DATA_KEYS‘: Check the reported type/shape/range of every unread ‘data‘ key — if it is a real
+quantitative model parameter (not redundant metadata), incorporate it accurately!
+- ‘FRACTIONAL_INTEGRALITY_SENSITIVITY‘: Continuous variable(s) took strictly fractional values AND
+tightening to INTEGER changes ‘z*‘.
+* If those variables represent discrete countable entities (pills, units, items, products, servings,
+containers, workers, vehicles, trips, shipments, machines, batches), you MUST patch Block 0 to ‘GRB.INTEGER‘!
+* Keep ‘GRB.CONTINUOUS‘ only when the quantity is genuinely continuously divisible (time/hours/minutes,
+money, weight/kg/tons, volume/liters, area/acres, percentages, speed, continuous flow).
+- **Duality & Envelope Sensitivity Certificate (‘pi* = d(z*)/d(b_i)‘, ‘d(z*)/d(A_ij) = -pi* * x_j*‘)**: Use
+binding equations and Envelope derivative signs to cross-check units, rate inversions, and missing multipliers
+whenever auditing an alert.
+16
+
+
+--- Page 17 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+ZERO-REGRESSION DISCIPLINE:
+- Do NOT rewrite working blocks for style, and NEVER invent constraints absent from the problem statement!
+- Use ‘"patch_block"‘ for a single-block surgical fix, ‘"patch_blocks"‘ when 2+ blocks (e.g. Block 0
+variables/M + constraint block) must change atomically together, ‘"append_block"‘ for a missing clause, or
+‘"accept"‘ when no hard alerts remain and every soft alert is verified benign.
+Return ONLY one valid JSON object with exact keys:
+{
+"audit_notes": "Concise verification of alerts, witness x*, duality/conic/bleed certificates, and exact fix
+rationale",
+"action": "accept" | "patch_block" | "patch_blocks" | "append_block",
+"target_block_id": null,
+"clause_id": null,
+"description": null,
+"code": null,
+"patches": null
+}
+Note: For ‘"patch_blocks"‘, set ‘"patches"‘ to ‘[{"target_block_id": 0, "description": "...", "code": "..."},
+...]‘.
+Prompt 6: Zero-Shot Baseline System Prompt
+Formulate the operations research problem as an optimization model and implement it in Python using gurobipy.
+Reason carefully through the problem structure, unit consistency, variable domains and bounds, coupling logic,
+and index sets before writing the final answer. After thinking, output ONLY two tagged sections in this exact
+order:
+<model>
+Write a concise, self-consistent mathematical formulation in order:
+- Sets and indices
+- Parameters
+- Decision variables and their exact domains (binary, integer, or continuous, with bounds)
+- Objective function (explicitly state minimize or maximize)
+- Constraints
+</model>
+<python>
+- Provide one complete, self-contained gurobipy program that implements the mathematical model.
+- If preloaded instance data is provided as ‘data‘, access the global variable ‘data‘ directly without
+importing or redefining it; otherwise transcribe exact parameters from the problem text without rounding
+intermediate ratios.
+- Set each variable’s ‘vtype‘ (‘GRB.BINARY‘, ‘GRB.INTEGER‘, or ‘GRB.CONTINUOUS‘) and bounds (‘lb‘, ‘ub‘)
+strictly from problem semantics and physical divisibility.
+- Use ‘<=‘, ‘>=‘, or ‘==‘ for constraints, and use quadratic expressions or Gurobi general constraints
+(indicator, max/min, abs) whenever required by exact problem logic.
+- Assign the constructed model to a top-level variable named ‘model‘ outside any function or class, and stop
+without calling ‘optimize()‘ or performing I/O.
+</python>
+Put raw Python code directly inside <python>, without Markdown fences.
+17
+
+
+--- Page 18 ---
+Is Optimal Status Enough? Incremental Polyhedral Diagnostics for Optimization Modeling with LLMs
+C. Additional Results
+C.1. Nine-Seed Results
+Table 9 lists nine-seed Pass@1 (mean ± std) on each benchmark for DeepSeek-V4.1-Flash-1017. Across the nine seeds,
+OR-KERNEL scores higher than Zero-Shot on every seed and averages 82.2% Macro (85.7% Micro).
+Table 9. Nine-seed Pass@1 (%) on DeepSeek-V4.1-Flash-1017 (mean ± std; best per column in bold).
+Individual Benchmarks
+Overall
+Method
+NL4Opt MAMO-E MAMO-C
+IndOR
+OptMath CompOR
+LogiOR
+B4Opt
+Macro
+Micro
+Zero-Shot
+89.1±0.7
+92.0±0.5
+72.7±0.9
+72.8±3.4
+44.5±1.3
+90.1±3.7
+70.9±1.8 80.4±1.6 76.6±0.9 80.7±0.5
+Self-Debugging
+90.0±0.7
+93.2±0.5
+73.8±0.8
+75.3±2.1
+55.3±1.6
+90.7±3.9
+73.9±1.5 81.8±1.7 79.3±0.7 83.1±0.4
+OR-KERNEL (Ours)
+93.9±0.6
+94.1±0.5
+81.0±1.6
+79.1±2.3
+60.0±1.9
+93.2±4.6
+74.8±1.6 81.6±1.1 82.2±0.6 85.7±0.5
+C.2. Case Study
+Figure 7 traces OptMath-0062, a job-shop scheduling problem with six two-operation jobs of unit duration (z∗= 4.0). The
+problem text specifies a big constant of 100,000, and all five inference-time baselines use M = 105. Under Gurobi’s integer
+tolerance (ϵint = 10−5), setting yik = 10−5 gives Myik = 1.0, canceling machine non-overlap and returning an invalid
+makespan of 2.0 (OPTIMAL). In Stage 3, integer rounding (Equation (2)) detects zMIP = 2.0̸ = zint = 4.0, and the auditor
+patches C0 (M = 12) and C3 (indicator constraints) to recover 4.0.
+Problem: OptMath-0062 (Shared-Machine Job-Shop Scheduling)
+Optimum: z∗= 4.0
+“In a manufacturing facility, six distinct jobs need to be processed on shared machines. Each job consists of two operations that must be performed in a
+specific order, with the second operation starting only after the first operation is completed. Each operation has a processing time of 1 unit. The goal is to
+minimize the total completion time, known as the makespan [. . . ] To resolve these conflicts, the scheduler must determine the order in which operations are
+processed on each machine. This is achieved using binary variables [. . . ] A large constant of 100,000 is used in the constraints to ensure that only one of the
+two possible orders is active at any time, preventing overlapping operations on the same machine.”
+Baseline
+Formulation Error
+Output (z)
+Zero-Shot, Self-Debugging,
+Chain-of-Experts, OptiTree,
+OptiMUS-0.3
+Adopts M = 105 in Si + 1 ≤Sk + M(1 −yik) and Sk + 1 ≤Si + Myik;
+sub-tolerance residuals yik = 10−5 ≤ϵint yield Myik = 1.0, canceling machine
+non-overlap across four operations per machine with zero solver errors
+✗2.0 (Silent)
+Step
+OR-KERNEL & Solver Diagnostic
+Stack (z)
+C0
+Declares start times Sj,o ≥0, makespan Cmax ≥0, binary orderings yik ∈{0, 1} (M = 105), and min Cmax
+Commit (0.0)
+C1
+Makespan lower bound Cmax ≥Sj,o + 1 for all 6 × 2 operations; cuts x∗
+0 (v1 = 1.0 > τ)
+Commit (1.0)
+C2
+Within-job precedence Sj,1 ≥Sj,0 + 1 for all six jobs; cuts x∗
+1 (v2 = 1.0 > τ)
+Commit (2.0)
+C3
+Machine disjunctions Si + 1 ≤Sk + 105(1 −yik); cuts x∗
+2 (v3 = 2.0 > τ), MIP leaks yik = 10−5
+Commit (2.0)
+Audit
+Integer-rounding LP fixes yik ←round(ˆyik), exposing zMIP = 2.0̸ = zint = 4.0 (Integrality-Tolerance Bleed)
+Alert Fired
+Patch
+Tightens C0 (M = 12), replaces C3 with indicator constraints (yik = 1 ⇒Si + 1 ≤Sk); audit passes (0 alerts)
+✓4.0
+Figure 7. Stage 3 integer-rounding case study on OptMath-0062 (z∗= 4.0): OR-KERNEL catches Big-M bleed (2.0) and recovers 4.0
+(vk denotes the witness violation).
+18
