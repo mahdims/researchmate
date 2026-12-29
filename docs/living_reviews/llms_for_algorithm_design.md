@@ -1,10 +1,45 @@
 # Living Review: LLMs for Algorithm Design
 
-**Last Updated:** 2026-12-24
+**Last Updated:** 2026-12-29
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-29 (4 papers)
+
+### [Feedback Is Not a Free Lunch: The Exploration Cost of Auxiliary Information in Agentic Algorithm Discovery](https://arxiv.org/abs/2612.36306)
+
+**2026-12-22** | Georgia Tech, Microsoft Research, CUHK-Shenzhen | M=7 P=8 I=8 **MUST-READ** *changes-thinking* *discuss*
+
+*Method:* Matched-condition comparison of LLM coding-agent (OpenCode harness) program search with vs. without truthful auxiliary diagnostics, plus auxiliary-guided Bayesian optimization (EI reweighted by exp(lambda*g_t)) as a controlled model | *LLM role:* code_writer
+
+> This paper compares LLM coding-agent search with and without truthful auxiliary diagnostics across 15 Frontier-CS/Frontier-Eng tasks, finding mixed effects: more information improves best scores on some tasks but lowers them on others. The central result is an exploration cost—agents receiving diagnostics spend more effort refining feedback-highlighted rules and fewer submissions exploring new control or action dependencies, and removing diagnostics mid-run improves subsequent discovery on 7 of 8 tasks. Controlled auxiliary-guided Bayesian optimization confirms that moderate feedback guidance helps while strong guidance locks search into an inferior basin. The key transferable idea is to schedule or attenuate feedback rather than always exposing all diagnostics, preserving refinement gains while allowing renewed exploration. This matters for LLM evolutionary search because evaluation/feedback signal design directly shapes search allocation and should be treated as a controlled variable.
+
+### [MOSAIC: Memory-Organized Search with Anti-Imitation Crossover for Training-Free Microarchitecture Optimization](https://arxiv.org/abs/2611.31733)
+
+**2026-12-28** |  | M=7 P=7 I=7 *discuss*
+
+*Method:* Closed-loop LLM program search over C++ cache replacement policies with summary memory, novelty assessment, stagnation-triggered crossover, and embedding-distance parent selection; V2 screens ideas via LLM novelty/overlap scoring before code generation | *LLM role:* evolutionary_search
+
+> MOSAIC studies memory, parent selection, and novelty assessment in frozen-LLM program search for cache replacement policies, comparing summary memory and anti-imitation crossover with AlphaEvolve-style, GoT, and FunSearch-style Top-k controllers. Its main quantitative claim is that pre-implementation LLM novelty/overlap screening reduces model-assessed overlap with published mechanisms by roughly 44-55% relative to the three controls, but matched experiments show a supplied online reuse-aware eviction rule, not novelty or crossover, accounts for most held-out hit-rate and IPC gains. The key transferable insight is to separate search-discovered mechanisms from supplied runtime rules and to screen candidate ideas against prior algorithms before generating code; the instruction and selection rule, not prompt history, largely decide which families a frozen LLM explores. For LLM evolutionary search broadly, this provides a reusable framework and cautionary evidence that lower imitation does not automatically yield better downstream performance.
+
+### [Large Language Model-Empowered Co-Evolutionary Model Merging for Neural Vehicle Routing Solvers](https://arxiv.org/abs/2612.43551)
+
+**2026-12-27** | Sun Yat-sen University, National University of Singapore | M=7 P=7 I=6 *discuss*
+
+*Method:* Co-evolutionary model merging: LLM-generated executable merging programs evolved via LLM crossover/mutation (E1,E2,M1,M2) with complementarity-driven selection, co-evolved with a dual-role model population (task-aligned expert pool + global generalist) updated by task-wise NCO objectives | *LLM role:* code_writer
+
+> Yu et al. propose CEMM, which co-evolves LLM-generated parameter-merging programs with a dual-role population of task-specific experts and a global generalist for multi-task neural vehicle routing solvers, selecting algorithms by task-wise marginal contributions. On five VRP variants across two NCO backbones, CEMM consistently outperforms multi-task learning and static/dynamic model merging baselines, with statistical validation and ablations; ensemble inference further reduces optimality gaps to 1.7-2.5%. The most transferable idea is the co-evolution loop in which merging algorithms adapt to evolving source models, combined with complementarity-driven selection to maintain diversity across tasks. This is relevant to LLM evolutionary search for multi-task optimization, though the core evolutionary operators are derivative of EoH/Genome.
+
+### [MadEvolve: LLM-Optimized BAO Reconstruction and Cosmological Constraints from DESI DR1](https://arxiv.org/abs/2612.36655)
+
+**2026-12-22** | University of Wisconsin-Madison, MIT, Harvard-Smithsonian CfA, Perimeter Institute, NSF AI Institute for AI and Fundamental Interactions | M=6 P=6 I=6 
+
+*Method:* MadEvolve: LLM-driven evolutionary program search over differentiable JAX reconstruction code, with nested Adam gradient optimization of continuous parameters, MAP-Elites quality-diversity grid, island model, and UCB bandit over an LLM ensemble | *LLM role:* evolutionary_search
+
+> Zang et al. use an LLM-driven evolutionary search framework to discover TWIST, a BAO reconstruction algorithm that improves DESI DR1 cosmological distance constraints. The results are backed by strong validation: 8-11% lower uncertainty on alpha_iso and 10-14% on alpha_AP across independent cutsky mocks, 24-25% on denser cubic simulations, and up to 12-15% on real DESI data. The key transferable idea is pairing differentiable code with nested gradient-based parameter optimization and a physically motivated Fisher-information metric, so LLM-proposed structural changes are scored fairly; evolving on realistic survey mocks also enables robust transfer to real observations. This is a compelling example of LLM-guided scientific algorithm discovery, though it does not advance the search framework itself.
+
 
 #### 2026-12-24 (4 papers)
 
