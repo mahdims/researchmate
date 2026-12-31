@@ -1,0 +1,661 @@
+--- Page 1 ---
+ORPilot 0.2: Improving Modeling Reliability through Solution Validation
+and Retrieval Augmented Generation for Intermediate Representation
+Guangrui Xie ∗
+December 30, 2026
+Abstract
+This paper presents ORPilot 0.2, which extends ORPilot (an open-source agentic AI system for operations research
+modeling) with executable solution validation and retrieval augmented generation (RAG) for intermediate represen-
+tation (IR) components, in order to improve the modeling reliability of ORPilot. The solution validation component
+involves an LLM agent that writes a Python program for validation purpose after a successful solve. The Python
+program recomputes the objective and constraint values purely based on the problem specification to check whether
+the obtained objective value and constraints hold true. The obtained optimal solution will be rejected if any discrep-
+ancies are found, and the feedback is fed into the code generation agent of ORPilot to regenerate the modeling code
+for correction. The RAG for IR component retrieves pre-written IR generation examples to guide the IR generation
+agent for writing more accurate IRs. It ranks reference problems using a reciprocal rank fusion score combining key-
+word matches, embedding similarity, and shared modeling patterns. The top three problem examples and their IRs
+are added to the prompt fed into the IR generation agent to improve IR generation accuracy. The effectiveness of
+the solution validation and RAG for IR components were tested on three benchmarks – IndustryOR, NL4OPT and
+NLP4LP. The experimental results have shown that the solution validation and RAG for IR components improved
+the solution accuracy and IR generation accuracy in sacrifice of increased runtime and token cost.
+Keywords: Large Language Models, Artificial Intelligence, AI Agent, Operations Research, Solution Validation, Re-
+trieval Augmented Generation
+Code: https://github.com/GuangruiXieVT/ORPilot
+1
+Introduction
+There has been a growing body of research recently exploring how large language models (LLMs) can support operations
+research (OR) modeling. ORPilot [1] is one of the research efforts that first established a framework that mimics how a
+human OR consultant would work with clients to turn a real-world business problem into a solvable optimization model.
+Its core components include conversational problem elicitation, separate data collection, parameter derivation from raw
+tables, and a solver-agnostic intermediate representation (IR) framework.
+Execution feedback support repairs when
+generated code failed or the solver reported an unsuccessful outcome. The original paper [1] identified a few research
+directions to further improve ORPilot. The work presented in this paper develops two major research directions identified
+by the original ORPilot paper [1] into implemented components, resulting in ORPilot 0.2.
+The first component is a solution validation agent between solver code execution and the reporter agent. After the
+solver code execution step, if an optimal solution is obtained, the solution validation agent generates a Python program
+that tries to recompute the objective value and checks whether the constraints hold true given the current optimal
+∗Corresponding author: guanx92@vt.edu
+1
+arXiv:2612.45556v1  [cs.AI]  28 Dec 2026
+
+
+--- Page 2 ---
+solution. The Python program is written by an LLM and purely based on the natural language problem description,
+without looking at the artifacts that the other agents have produced. Upon finding any discrepancy between the computed
+objective value and the claimed objective value given by the optimal solution or finding any violated constraints, the
+current optimal solution is rejected and an error message is fed back to the code generation agent to regenerate the solver
+code for correction. This can reveal semantic errors that the code generation agent may have made, such as charging a
+one-time facility opening cost repeatedly in every period in a supply chain optimization model.
+The second component aims to improve the accuracy of the IR generation process of ORPilot. IR is a core concept
+proposed by ORPilot, which is a JSON formatted artifact that encodes the model formulation using a pre-defined
+standard. ORPilot also includes a deterministic IR compiler that is able to convert IR into solver code, so that users can
+reproduce the solver code and the solution of a successfully solved optimization problem without calling an LLM again.
+The IR generation step is completed by an LLM-based agent, which is prone to errors. Retrieval augmented generation
+(RAG) is introduced to help the LLM write more accurate IRs as it refers to the top ranked reference problem-IR pairs
+given by the RAG system for IR generation.
+The effectiveness of these two components were tested across three public academic benchmarks - IndustryOR [2],
+NL4OPT [3] and NLP4LP [4, 5, 6]. The experimental results have shown that solution validation improved the solution
+accuracy across all tested LLMs on IndustryOR, with mixed effects on NL4OPT and NLP4LP. RAG improved the quality
+of IR generation on all three benchmarks in terms of the percentage of times the generated IR can reproduce the optimal
+solution accurately. However, both components increased the runtime and token cost in exchange for accuracy gains.
+The remainder of this paper is organized as follows. Section 2 surveys related work. Section 3 presents an overview of
+the original ORPilot pipeline and discusses how the solution validation and RAG for IR components fit into the pipeline.
+A discussion on the technical details of each component is also provided in this section. Section 4 presents the numerical
+results on the experiments that were conducted to verify the effectiveness of these two components. Finally, section 5
+concludes the paper with some discussions on the experimental results and future improvements.
+2
+Related Work
+2.1
+Automated Optimization Modeling
+Research on automated optimization modeling covers the extraction of problem requirements, the generation of math-
+ematical formulations, and the implementation of solver code. The NL4OPT competition [3] separates the task into
+identifying optimization entities in natural language and constructing a structured representation of the formulation.
+ORLM [2] develops a framework for synthesizing training data and training LLMs for optimization modeling. It also
+introduces IndustryOR benchmark to evaluate performance on industrial optimization problems.
+Agent-based systems organize modeling into interacting steps. OptiMUS [4, 5, 6] uses a modular workflow to formulate
+models, generate and debug code, and evaluate solutions.
+OR-LLM-Agent [7] assigns mathematical modeling, code
+generation, and debugging to specialized agents. ORPilot [1] supports conversational problem elicitation, separate data
+collection, parameter derivation, and a solver-agnostic IR with deterministic compilation. ORPilot 0.2 proposed in this
+paper extends that pipeline with feedback from executable solution validation and reference examples for IR generation.
+2.2
+Checking Model Formulations and Returned Solutions
+Evaluating an automatically generated model requires evidence about how it represents the original problem. A solver
+status describes the outcome for the formulation it receives, while requirements such as one-time charges and logical
+production rules must be interpreted from the problem specification. Systems that use model evaluation and debugging,
+including OptiMUS [4, 5, 6] and OR-LLM-Agent [7], demonstrate the importance of feedback during automated modeling.
+EquivaMap [8] examines formulation equivalence by using LLMs to discover mappings between decision variables and
+2
+
+
+--- Page 3 ---
+verifying properties of the mapped solutions. ORPilot 0.2 evaluates a returned candidate through an executable arithmetic
+checker. The checker derives objective calculations and selected feasibility checks from the problem specification, then
+applies them to the input data and solution values. Its feedback supports revision after a feasible or optimal solve.
+2.3
+Retrieval for Optimization Modeling
+Retrieval augmented generation conditions a language model on information obtained from an external collection [9].
+In optimization modeling, MAG-RAG [10] combines a multi-agent workflow with graph-based retrieval of modeling
+knowledge for sensor array signal processing problems. This work demonstrates how retrieved domain knowledge can
+support the construction of optimization models.
+ORPilot 0.2 retrieves problem–IR examples for use in a solver-agnostic JSON representation.
+The retrieved IR
+provides an executable example of how to express features such as temporal balances, initialization, and binary activation
+links.
+Its retriever combines BM25 keyword matching [11], embedding similarity, and overlap between standardized
+modeling-pattern tags. Reciprocal rank fusion combines the resulting rankings [12]. The experiments in Section 4.2
+examine whether this reference material improves the ability of generated IRs to reproduce a first-pass objective after
+deterministic compilation.
+3
+ORPilot 0.2 Pipeline
+The original ORPilot pipeline was designed as a LangGraph state machine [13]. Each pipeline step is an independently
+testable node. The standard pipeline of ORPilot is illustrated in Figure 1. Detailed explanations on each pipeline step
+can be found in the original ORPilot paper [1].
+Figure 1: ORPilot standard pipeline. Blue indicates an LLM-involved step, while orange indicates a deterministic step.
+Double arrows in opposite directions indicate the interactive nature of this step. Solid arrows represent unconditional
+transitions between steps, while dashed arrows represent conditional transitions between steps.
+One potential flaw of the original ORPilot pipeline identified by [1] is that a solution validation step is missing after
+an optimal solution is obtained. The pipeline presented in Figure 1 enters a feedback loop for code repairs when the
+code execution step returns an error or infeasible or unbounded solution. However, when the code execution step returns
+an optimal solution, the pipeline always accepts that solution and proceeds to the reporter agent. It implicitly assumes
+that when the code execution step returns an optimal solution, it is always the correct solution to the problem, which is
+not true considering modeling errors LLMs can make. For example, the code generation agent may have formulated an
+optimization model where a one-time facility opening cost is charged multiple times when it’s supposed to be charged
+only once. This optimization model could still produce an optimal solution, but the obtained optimal solution is based on
+a wrong cost assumption and not a correct solution to the problem we aim to solve. In cases where the code generation
+agent make modeling errors, the pipeline should be able to reject the obtained solution and provide feedback to the
+3
+
+
+--- Page 4 ---
+code generation agent for code repairs. To address this concern, a solution validation agent is added to the ORPilot 0.2
+pipeline to prevent solutions with modeling errors from passing through the code execution step without any corrections.
+Another potential improvement on the ORPilot pipeline identified by [1] is that a RAG system can be incorporated to
+enhance the quality of the IR written by the IR generation agent. It’s widely known that LLMs are prone to hallucinations
+even with clearly instructed prompts. In the original ORPilot pipeline, although the IR generation agent is given carefully
+crafted prompts and guardrailed by an IR validator, poorly written IRs can still be produced as a result of hallucinations.
+RAG has been found as a highly effective method to mitigate hallucinations and improve the accuracy of the contents
+generated by LLMs. Hence, the integration of a RAG system is expected to improve the success rate in writing IRs and
+make it more reliable to reproduce the solution without calling LLMs.
+The resulting ORPilot 0.2 pipeline with the two aforementioned components is presented in Figure 2. As described
+above, ORPilot 0.2 adds a solution validation agent after code execution to check the returned solution on feasibili-
+ty/optimality and send feedback to code generation for correction when discrepancies are found. It also adds a RAG
+system that supplies relevant problem-IR examples to guide IR generation. Subsections 3.1 and 3.2 provide discussions
+on technical details of each component.
+Figure 2: ORPilot 0.2 standard pipeline. Blue indicates an LLM-involved step, while orange indicates a deterministic step.
+Double arrows in opposite directions indicate the interactive nature of this step. Solid arrows represent unconditional
+transitions between steps, while dashed arrows represent conditional transitions between steps.
+3.1
+Solution Validation Agent
+The job of the solution validation agent is to write and execute a Python program to conduct two types of verifications on
+the solution returned by the code execution step: objective verification and constraint verification. It is important that
+the solution validation agent is an independent LLM-based validator that only has access to the problem specification
+(natural language problem description and input data) and has no access to the solver code generated by the code
+generation agent, since allowing the access to the solver code could mislead the solution validation agent into accepting
+incorrect solutions.
+For objective verification, the agent writes Python code to compute the objective value zcheck purely based on the
+returned solution and problem specification. It then compares zcheck with the reported objective value z and calculates
+the relative discrepancy:
+δobj = |zcheck −z|
+|z|
+,
+z̸ = 0.
+(1)
+If the calculated discrepancy is less than 0.01, the solution validation agent concludes that no issue was detected
+4
+
+
+--- Page 5 ---
+for objective verification.
+Otherwise, the solution validation agent records the discrepancy and generates a message
+indicating the objective disagreement to be sent back to the code generation agent later for feedback. In cases where
+the reported objective value z is 0, it uses an absolute discrepancy of 0.0001 as the threshold to determine whether a
+feedback message should be sent to to code generation agent for code repairs.
+After objective verification, the solution validation agent continues with constraint verification. Objective agreement
+is useful but insufficient evidence of a correct formulation. Missing constraints can alter the optimum without causing
+objective arithmetic to disagree with the returned solution. The aim of constraint verification is to check whether the
+solution returned by the code execution step indeed satisfies the constraints stated in the problem specification. Due to
+the fact that there may be an extremely large number of constraints for a large OR model, it would be nearly impossible
+to check every constraint in the problem. Hence, the prompt of the solution validation agent only requests checks of
+the first three index combinations per constraint type for computational efficiency, using feasibility tolerance 10−4. Left-
+and right-hand sides are calculated from input and solution records, and detected violations are reported. This limits
+the requested checks while preserving interpretable diagnostics. This is deterministic prefix sampling, not a complete
+feasibility audit or statistical sample. Violations elsewhere can remain undetected. Coverage also depends on the Python
+program recognizing every requirement. A pass means that the generated checks found no discrepancy in the sampled
+constraints. It does not certify every business constraint or prove optimality for the intended problem. A solution from
+an overly restrictive formulation may satisfy all checks while remaining suboptimal for the intended formulation.
+Detected objective and constraint discrepancies populate a structured error context, which is sent back to the code
+generation agent to request model revisions. The checker runs in a temporary working directory in a Python subprocess
+with a 60-second timeout. Execution errors or missing parseable output are returned to the LLM. Three script-generation
+attempts are permitted in total. Exhaustion produces an inconclusive outcome and increments a counter while allowing
+progression towards the reporter agent. Temporary files and a timeout provide execution control. This implementation
+should not be characterized as a security sandbox.
+3.2
+Retrieval Augmented IR Generation
+ORPilot 0.2 retrieves worked examples to help the LLM encode an optimization model into its JSON-formatted inter-
+mediate representation (IR). Each example pairs a problem description with a reference IR. To find relevant examples,
+ORPilot 0.2 represents the new problem as a text query describing the problem and a set of tags describing its modeling
+patterns. The text supports keyword and embedding comparisons, while the tags help find examples that share a math-
+ematical structure. Once ORPilot 0.2 selects the references, it adds their problem descriptions and IRs to the prompt of
+the IR generation agent.
+3.2.1
+Reference Corpus and Query
+The index used in ORPilot 0.2 contains 141 examples covering assignment, transportation, inventory, production, schedul-
+ing, routing, facility location and other problem families. Each entry stores the problem specification, its reference IR,
+data schema metadata, and annotated modeling pattern tags. The searchable text combines the title, description, objec-
+tive, decision variables, parameters, constraint descriptions, and annotated modeling pattern tags. The index also stores
+a vector representation of that text, called an embedding, computed with OpenAI’s text-embedding-3-small model.
+For a new problem, ORPilot 0.2 assembles the text query from the available fields of its problem specification obtained
+from the interview agent, including the objective direction, objective description, and descriptions of the variables,
+parameters, and constraints.
+For instance, an inventory planning query might describe an objective of minimizing
+production and holding costs, identify the quantities produced and stored each month, and specify that each month’s
+ending inventory becomes the next month’s starting inventory. In a running workflow, the problem specification comes
+from memory. When generating an IR from a saved run, ORPilot 0.2 restores it from the saved artifact session.json
+and then assembles the text query from its fields.
+5
+
+
+--- Page 6 ---
+3.2.2
+Identifying Modeling Patterns
+A modeling pattern describes a recurring feature of an optimization formulation. In the inventory example, a balance
+equation accounts for the inventory carried in, the quantity produced, and the demand met during each month. The
+dependence on the previous month’s inventory gives rise to a temporal lag, and a separate equation for the starting
+inventory gives rise to an init constraint. A reservoir scheduling problem can require the same two features and a balance
+constraint that accounts for water inflow and release. The modeling pattern tags capture what these problems have in
+common across their different application domains.
+ORPilot 0.2 asks an LLM to select applicable tags from a fixed vocabulary of 30 patterns. The classifier sees the
+problem specification and, when available, a summary of the CSV files with their column names and row counts. For
+example, a table with columns for origins and destinations and relatively few rows can suggest that only some routes
+are valid. ORPilot 0.2 discards labels outside the vocabulary and uses rules based on regular expressions if the classifier
+fails. The resulting query tags can be compared with the annotated tags stored for the reference examples.
+3.2.3
+Ranking and Selecting References
+ORPilot 0.2 creates up to three rankings of the corpus. Each ranking measures a different aspect of similarity.
+1. Keyword matching. BM25 scores each reference’s indexed text using the terms that occur in the query. It
+gives more weight to distinctive terms and adjusts for document length, using k1 = 1.5 and b = 0.75. ORPilot 0.2
+expands the query with selected synonyms before scoring, so a query about a warehouse can also match a reference
+that uses the term distribution center.
+2. Embedding similarity. When ORPilot 0.2 has access to the embedding model and the index contains reference
+embeddings, it embeds the original query text and compares it with each stored reference embedding using cosine
+similarity. This helps find descriptions that express related ideas in different words. For example, carry stock into
+the next month and retain unsold units for the following planning period describe the same kind of relationship.
+3. Modeling pattern overlap. When the query has at least two recognized tags and the index contains tagged
+references, ORPilot 0.2 ranks references by how closely their tag sets match the query. For query tags Pq and
+reference tags Pe, Jaccard similarity counts the shared tags and divides by the total number of distinct tags across
+both sets.
+J(Pq, Pe) = |Pq ∩Pe|
+|Pq ∪Pe|.
+(2)
+For example, suppose the inventory query has three tags: balance constraint, temporal lag, and init constraint. A
+reservoir reference with exactly those three tags scores 3/3 = 1. A reference tagged only with balance constraint
+scores 1/3.
+Requiring at least two query tags limits the influence of a single common pattern.
+This ranking
+uses modeling pattern tags, so general model attributes such as objective direction are excluded from the overlap
+calculation.
+ORPilot 0.2 combines the available rankings using reciprocal rank fusion [12]. For each reference, ORPilot 0.2 adds
+one contribution from each ranking, with higher positions receiving larger contributions.
+score(e) =
+∑︂
+c∈Cactive
+1
+60 + rankc(e),
+(3)
+where Cactive is the set of rankings available for the query and rankc(e) is reference e’s position in ranking c, starting at
+one. For example, a reference that ranks second in keyword matching, fifth in embedding similarity, and first in pattern
+overlap scores 1/62 + 1/65 + 1/61 ≈0.04791. Using rank positions lets ORPilot 0.2 combine the three methods on a
+common scale. It selects the three references with the highest combined scores by default.
+6
+
+
+--- Page 7 ---
+3.2.4
+Using References to Generate the IR
+ORPilot 0.2 adds each selected problem description and its JSON-formatted IR to the initial prompt of the IR generation
+agent. The examples show how a modeling pattern is encoded. In the inventory example, a reference can show the LLM
+how to refer to the preceding period in a balance constraint and how to handle the first period separately. The LLM
+applies that structure to the current problem’s sets, variables, and data when the problem specification calls for it.
+ORPilot 0.2 checks the submitted IR against its JSON schema and checks internal consistency, including hardcoded
+index labels when set information is available.
+4
+Numerical Experiments
+This section presents the numerical results of the experiments conducted to verify the effectiveness of the solution
+validation and RAG for IR components introduced into ORPilot 0.2. Each subsection provides a detailed discussion on
+the experimental results for each component.
+4.1
+Solution Validation
+Experiments on solution validation were conducted on three widely used benchmarks for evaluating LLM-for-OR tools:
+IndustryOR, LP4OPT and NLP4LP. The solving accuracy (SA) and average solving time (AST) metrics were obtained
+for ORPilot 0.2 with and without the solution validation agent on all three benchmarks using PuLP solver. Various top
+LLMs including deepseek_flash, gpt_6_luna and claude_sonnet-5-5 were tested with ORPilot 0.2.
+Table 1: Comparison between ORPilot 0.2 with solution validation and without solution validation on IndustryOR
+benchmark
+LLM
+SA without
+Solution Validation
+SA with Solution
+Validation
+AST without
+Solution Validation
+AST with Solution
+Validation
+deepseek_flash
+80/100 (80%)
+87/100 (87%)
+102.68s
+144.49s
+gpt_6_luna
+83/100 (83%)
+85/100 (85%)
+40.96s
+60.59s
+claude_sonnet-5-5
+82/100 (82%)
+84/100 (84%)
+22.34s
+35.78s
+Table 1 shows a comparison of the SA and AST metrics obtained for ORPilot 0.2 with and without solution validation
+on IndustryOR benchmark. A notable observation is that the SA metric was improved by solution validation with a
+sacrifice of increased AST metric, regardless of the choice of LLM. However, for superior LLMs (e.g., gpt_6_luna and
+claude_sonnet-5-5), the magnitude of SA improvement is much smaller than deepseek_flash, which indicates the
+incorporation of the solution validation agent brings most benefits when the capability of the selected LLM is limited.
+Within-run diagnostics on deepseek_flash runs revealed how the solution validation agent could help improve the
+SA metric. Take two test cases for example. In IndustryOR case 020, the initial model formulation generated without
+solution validation ignored a production rule, which says “the toy manufacturer must produce building blocks whenever
+it produces model car”. Therefore, the initial model formulation produced a plan that makes 120 model cars and no
+building blocks, which earns more money, but violates that production rule. The solution validation agent caught this
+error and revised the formulation to follow the production rule. The obtained new solution gave an objective value that
+matched the correct answer. In IndustryOR case 057, the paper mill must cut standard rolls to meet three orders with
+different lengths while minimizing waste. The initial model formulation without solution validation treated each order
+length as a lower bound, allowing overproduction. Hence, the solution gave a much lower objective value (representing
+waste) than the correct answer. The solution validation agent revised the model formulation to ensure each order length
+must be met exactly with no excessive amount, which finally gave a solution that matched the correct answer.
+7
+
+
+--- Page 8 ---
+Table 2: Comparison between ORPilot 0.2 with solution validation and without solution validation on NL4OPT and
+NLP4LP benchmarks
+LLM
+SA without
+Solution
+Validation
+SA with Solution
+Validation
+AST without
+Solution
+Validation
+AST with
+Solution
+Validation
+NL4OPT
+deepseek_flash
+171/231 (74.0%)
+174/231 (75.3%)
+20.60s
+41.96s
+NL4OPT
+gpt_6_luna
+187/231 (81.0%)
+186/231 (80.5%)
+25.60s
+54.30s
+NL4OPT
+claude_sonnet-5-5
+181/231 (78.4%)
+178/231 (77.1%)
+13.27s
+21.95s
+NLP4LP
+deepseek_flash
+248/322 (77.0%)
+253/322 (78.6%)
+34.06s
+63.52s
+NLP4LP
+gpt_6_luna
+259/322 (80.4%)
+254/322 (78.9%)
+28.96s
+46.84s
+NLP4LP
+claude_sonnet-5-5
+261/322 (81.1%)
+258/322 (80.1%)
+21.72s
+32.99s
+Table 2 reports a comparison of the SA and AST metrics obtained for ORPilot 0.2 with and without solution
+validation on NL4OPT and NLP4LP benchmarks. Different from IndustryOR, the result do not show an improvement
+in SA metric universally across all the tested LLMs. For both NL4OPT and NLP4LP, the solution validation agent only
+brings benefits for deepseek_flash. On the other hand, the AST metric still sees an increase across all benchmarks
+and LLMs. Since the IndustryOR benchmark is generally considered as a more difficult benchmark than NL4OPT and
+NLP4LP, the obtained results imply that the best occasion to use the solution validation agent is when an inferior LLM
+is used to solve a difficult problem. Otherwise, the solution validation agent might bring trouble rather than benefits to
+ORPilot.
+4.2
+RAG for IR
+The experiments on RAG for IR were conducted on the same three benchmarks (i.e., IndustryOR, NL4OPT and NLP4LP)
+as well. The problems in all three benchmarks were first solved with ORPilot using direct code generation to produce a
+first-pass solution without generating any IR. The experiments include 100 IndustryOR test cases, 231 NL4Opt test cases,
+and 322 NLP4LP cases with reference objective values from the datasets on HuggingFace. All 653 first-pass solutions
+returned finite objective value. Then IR generation were performed with two different configurations for comparison:
+RAG-on and RAG-off. The RAG-on configuration retrieved reference problem–IR pairs, and the RAG-off configuration
+bypassed retrieval. Both configurations used the same IR validator. The generated IRs were then compiled and solved
+with PuLP solver to try to reproduce the solution for each problem. The solution validation agent was disabled in these
+experiments. Only deepseek_flash was selected as the LLM being tested due to limitation of time and cost.
+To assess the effectiveness of the RAG system, two metrics were analyzed and reported. The first metric focused on
+whether a generated IR could reproduce the first-pass solution. A generated IR is considered as being able to reproduce
+the objective value of the first-pass solution zfirst if its compiled model solves without a recorded error, returns a feasible
+or optimal status, and yields a finite objective zIR satisfying
+|zIR −zfirst| ≤max
+(︁
+10−4, 10−4|zfirst|
+)︁
+.
+(4)
+Failures in generation, compilation, or solving do not count as successful reproductions. Moreover, since the objective
+values of the first-pass solutions and the reference objective values from HuggingFace datasets could differ, the second
+metric focused on whether the reproduced objective values matched the reference objective values from the HuggingFace
+datasets.
+Table 3 shows the experimental results on the comparison between RAG-on and RAG-off configurations on all three
+benchmarks. A higher success rate for reproducing the first-pass objective has been seen with the RAG-on configuration
+across all benchmarks, which serves as a proof that the RAG system helps improve the quality of generated IRs by
+retrieving relevant previous successful IR generation examples. Moreover, in terms of the agreement with the reference
+objectives, the RAG-on configuration also shows a superior capability to the RAG-off configuration.
+Although the
+8
+
+
+--- Page 9 ---
+Table 3: Comparison on the capability of reproducing objective values for generated IRs between RAG-on and RAG-off
+configurations. Changes in successful reproductions are are reported as percentage points (pp).
+First-Pass Objective Reproduced
+Reference Objective Matched
+Benchmark
+No. of Cases
+RAG-Off
+RAG-On
+Change
+(pp)
+First-Pass
+RAG-Off
+RAG-On
+IndustryOR (easy)
+39
+34 (87.18%)
+37 (94.87%)
++7.69
+33
+28
+31
+IndustryOR (medium)
+41
+37 (90.24%)
+38 (92.68%)
++2.44
+28
+27
+26
+IndustryOR (hard)
+20
+13 (65.00%)
+15 (75.00%)
++10.00
+20
+13
+15
+IndustryOR (all)
+100
+84 (84.00%)
+90 (90.00%)
++6.00
+81
+68
+72
+NL4OPT
+231
+216 (93.51%)
+226 (97.84%)
++4.33
+174
+166
+173
+NLP4LP
+322
+291 (90.37%)
+304 (94.41%)
++4.04
+250
+230
+243
+All cases
+653
+591 (90.51%)
+620 (94.95%)
++4.44
+505
+464
+488
+performance of RAG-on configuration slightly degrades on the medium IndustryOR stratum as compared to RAG-off,
+RAG-on still outperforms RAG-off on the overall IndustryOR dataset.
+Table 4: Comparison on average consumed runtime, input and output tokens for the IR generation phase between RAG-
+on and RAG-off configurations. Input and output tokens are reported in thousands.
+Average Runtime
+Average Input Tokens (k)
+Average Output Tokens (k)
+Benchmark
+RAG-Off
+RAG-On
+RAG-Off
+RAG-On
+RAG-Off
+RAG-On
+IndustryOR
+54.13s
+77.07s
+55.39k
+74.64k
+9.95k
+12.91k
+NL4OPT
+10.14s
+19.58s
+24.07k
+34.51k
+1.97k
+3.06k
+NLP4LP
+18.79s
+32.61s
+33.03k
+46.64k
+3.62k
+5.44k
+All cases
+21.14s
+34.81s
+33.28k
+46.64k
+4.01k
+5.74k
+Table 4 presents the average consumed runtime, input tokens and output tokens for the IR generation phase with
+RAG-on and RAG-off configurations. The results show a consistently increased runtime, input and output token usage
+with RAG turned on. As one can imagine, the introduction of the RAG system deteriorates the runtime and LLM cost
+in exchange for accuracy gains.
+5
+Conclusions and Discussions
+This paper presents ORPilot 0.2, which extends the automated optimization modeling pipeline of ORPilot with exe-
+cutable solution validation and retrieval augmented IR generation components. Experimental results have shown general
+improvements on solving accuracy brought by solution validation and IR generation accuracy brought by the RAG sys-
+tem. Both components would incur increased runtime and token cost as an exchange for accuracy gains. Discussions on
+future research directions are as follows.
+5.1
+Accuracy and Computational Cost
+The experimental results show that the benefits of solution validation depend on the benchmark and LLM configuration.
+Solution validation increased SA for all three tested LLMs on IndustryOR. On NL4OPT and NLP4LP, the gains for
+deepseek_flash coexist with small declines for the other LLMs. AST increased in every experiment. These observations
+9
+
+
+--- Page 10 ---
+motivate studying when solution validation is most likely to help. The experiments conducted for this paper only cover a
+limited set of configurations and runs. Broader claims about which LLMs or problem types benefit most require repeated
+experiments with controlled initial candidates. Selective validation is one direction for reducing overhead. For example,
+the workflow could prioritize checks of explicit logical relationships or complex cost terms.
+RAG improved first-pass objective reproduction on all three benchmarks and increased reference-objective agreement
+in aggregate. It also increased IR generation time and token usage. The cost of retrieval includes pattern classification,
+query embedding, and the additional reference material processed by the IR generation agent. Future experiments could
+vary the number and length of references to assess how much of this overhead is needed to retain the observed gains.
+5.2
+Coverage and Reliability of Solution Validation
+The current solution validation agent recomputes objective contributions and checks the first three index combinations
+per constraint type.
+Its effectiveness depends on the generated program recognizing the relevant requirements and
+implementing the checks correctly. A violation outside the selected indices may remain undetected. A feasible solution
+can also be suboptimal for the intended problem when the generated formulation imposes an unnecessary restriction.
+Arithmetic agreement and sampled feasibility checks provide limited evidence about such errors.
+The code generation agent and the solution validation agent may use the same LLM and share an imperfect inter-
+pretation of the problem specification. Future experiments could assess whether using a different LLM for validation or
+adding deterministic checks for explicitly represented requirements reduces shared errors.
+5.3
+Scope of the RAG for IR Experiments
+The RAG for IR experiments evaluate on-demand IR generation from a problem specification, data schemas, and working
+solver code. Both RGA-on and RAG-off configurations use the same first-pass solution and tables, which supports a
+paired comparison of retrieval in that setting. Generating an initial IR directly from the problem specification presents a
+different task because the agent must establish the formulation as well as encode it. Further experiments should evaluate
+retrieval in that pipeline and extend the comparison beyond deepseek_flash.
+The two reported IR metrics also require different interpretations. Reproducing the first-pass objective measures
+preservation of a result obtained by previous solves. Agreement with the reference objective measures performance against
+the benchmark answer. A first-pass solution can contain a modeling error, and different formulations can produce the
+same objective on one instance. Future assessment should review objectives and constraints and test the same formulation
+under several changes to the input data.
+The combined RAG comparison leaves the contributions of keyword matching, embeddings, and modeling-pattern
+overlap unresolved. Channel ablations could evaluate these contributions while holding the model, query, corpus, and
+token budget fixed. The pattern classifier should also be evaluated against reviewed labels. Errors in those labels, broad
+pattern matches, or irrelevant reference details can affect which examples are selected and how they are applied. Reviewing
+corpus provenance and checking overlap with benchmark problems would strengthen the assessment of generalization.
+5.4
+Evaluating Validation and Retrieval Together
+The experiments assess solution validation and RAG for IR in separate settings. A combined evaluation could compare
+four configurations with RAG and solution validation independently enabled or disabled. Each configuration should use
+the same problem specifications, data tables, solver settings, and LLM budgets. This would allow the study to examine
+whether RAG reduces the errors that reach solution validation and whether solution validation helps correct errors arising
+during IR generation.
+10
+
+
+--- Page 11 ---
+Solution validation can be assessed more directly by saving an initial formulation and solution before checking. The
+same candidate can then be evaluated with validation feedback and an equal-budget revision control. Reviewed model
+variants containing errors such as repeated fixed costs, missing demand requirements, or reversed inequalities would
+support measurements of detection and correction.
+Initially correct candidates should be included to measure false
+alarms and harmful revisions. Saving the checker Python program, its output, and the formulations before and after
+revision would make the observed changes easier to attribute.
+References
+[1] G. Xie,
+“ORPilot:
+A production-oriented agentic LLM-for-OR tool for optimization modeling,”
+arXiv:
+arXiv:2605.02728 [cs.AI], pp. 1–101, 2026.
+[2] C. Huang, Z. Tang, S. Hu, R. Jiang, X. Zheng, D. Ge, B. Wang, and Z. Wang, “ORLM: A customizable framework
+in training large models for automated optimization modeling,” arXiv:2405.17743v5 [cs.CL], pp. 1–12, 2025.
+[3] R. Ramamonjison, T. T. Yu, R. Li, H. Li, G. Carenini, B. Ghaddar, S. He, M. Mostajabdaveh, A. Banitalebi-
+Dehkordi, Z. Zhou, and Y. Zhang, “NL4OPT competition: Formulating optimization problems based on their
+natural language descriptions,” arXiv:2303.08233v2 [cs.CL], pp. 1–15, 2023.
+[4] A. AhmadiTeshnizi, W. Gao, and M. Udell, “OptiMUS: Optimization modeling using MIP solvers and large language
+models,” arXiv:2310.06116v2 [cs.AI], pp. 1–19, 2023.
+[5] ——,
+“OptiMUS:
+Scalable
+optimization
+modeling
+with
+(MI)LP
+solvers
+and
+large
+language
+models,”
+arXiv:2402.10172v1 [cs.AI], pp. 1–17, 2024.
+[6] A. AhmadiTeshnizi, W. Gao, H. Brunborg, S. Talaei, C. Lawless, and M. Udell, “OptiMUS-0.3: Using large language
+models to model and solve optimization problems at scale,” arXiv:2407.19633v3 [cs.AI], pp. 1–44, 2025.
+[7] B. Zhang, P. Luo, G. Yang, B.-H. Soong, and C. Yuen, “OR-LLM-Agent: Automating modeling and solving of
+operations research optimization problems with reasoning LLM,” arXiv:2503.10009v3 [cs.AI], pp. 1–8, 2025.
+[8] H. Zhai, C. Lawless, E. Vitercik, and L. Leqi, “EquivaMap: Leveraging LLMs for automatic equivalence checking of
+optimization formulations,” arXiv:2502.14760v2 [cs.AI], pp. 1–20, 2025.
+[9] P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal, H. Küttler, M. Lewis, W. tau Yih, T. Rocktäschel,
+S. Riedel, and D. Kiela, “Retrieval-augmented generation for knowledge-intensive NLP tasks,” arXiv:2005.11401v4
+[cs.CL], pp. 1–19, 2021.
+[10] T. Pan, W. Pu, L. Zhao, and R. Zhou, “Leveraging LLM agents for automated optimization modeling for sasp
+problems: A graph-rag based approach,” arXiv:2501.18320v1 [cs.AI], pp. 1–5, 2025.
+[11] S. Robertson and H. Zaragoza, “The probabilistic relevance framework: BM25 and beyond,” Foundations and Trends
+in Information Retrieval, vol. 3, pp. 333–389, 2009.
+[12] G. V. Cormack, C. L. Clarke, and S. Buettcher, “Reciprocal rank fusion outperforms condorcet and individual rank
+learning methods,” SIGIR ’09: Proceedings of the 32nd International ACM SIGIR Conference on Research and
+Development in Information Retrieval, pp. 758–759, 2009.
+[13] LangChain, “Langgraph,” https://github.com/langchain-ai/langgraph, 2024.
+11

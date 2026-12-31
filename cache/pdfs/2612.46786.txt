@@ -1,0 +1,2300 @@
+--- Page 1 ---
+1
+Step-Opt++: Evolutionary Data Synthesis and Solver-Verified
+Learning for LLM-Based Optimization Modeling
+Junran Pan, Yang Wu, Yifan Zhang, Yang Huang, Ning Xu, and Jian Cheng
+Abstract—Large Language Models (LLMs) have been increas-
+ingly applied to automated optimization modeling in Operations
+Research (OR). However, three challenges limit their reliability
+on complex tasks: 1) existing training corpora are dominated
+by structurally simple formulations and offer limited exposure
+to problems involving intricate logical couplings, mixed-integer
+variables, or nonlinear terms; 2) generated solver code frequently
+executes without error yet silently deviates from the intended
+specification, a class of semantic failures that standard execution-
+based validation cannot detect; and 3) reinforcement learning
+from solver feedback receives little positive signal on hard prob-
+lems, for which a group of sampled solutions rarely contains a
+correct one. We propose Step-Opt++, a framework that addresses
+these issues by learning only from verified experience, at the level
+of both data generation and policy training. An Evolutionary
+Data Synthesis (EDS) mechanism, governed by a meta-controller
+Planner, evolves a small seed pool into a structurally diverse
+corpus through targeted strategies that progressively introduce
+complex modeling elements. A Dual-Reflector then verifies both
+problem descriptions and solver implementations, filtering out
+instances that are executable yet semantically misaligned. On
+the resulting corpus, the model is warmed up by supervised
+fine-tuning and then refined with Self-Imitation GRPO (SI-
+GRPO), which locally repairs failed rollouts by resampling from
+execution-guided truncation points and imitates solver-verified
+fixes with difficulty-aware weights, distilling solutions discov-
+ered through local search and solver feedback into single-pass
+generation. Experiments on seven benchmarks show that Step-
+Opt++ built on Qwen3-8B attains an average accuracy of 81.76%,
+compared with 70.24% for the state-of-the-art (SOTA) specialized
+baseline, and ablation studies quantify the contribution of each
+component of the data synthesis and of the two-stage training
+paradigm.
+Index Terms—Optimization modeling, large language models,
+data synthesis, reinforcement learning, mixed-integer program-
+ming.
+I. INTRODUCTION
+O
+PTIMIZATION modeling, the process of translating
+real-world planning, scheduling, and resource-allocation
+problems into mathematical programs, is a core step in
+applying Operations Research (OR) at scale [1]. In appli-
+cations across economics, engineering, and computer sci-
+ence, practitioners must systematically map informal prob-
+lem specifications and heterogeneous data into well-posed
+mathematical programs with explicitly defined decision vari-
+ables, constraints, and objective functions [2]–[4]. Although
+Junran Pan, Yang Wu, Yang Huang and Ning Xu are with the Institute of
+Automation, Chinese Academy of Sciences, Beijing 100190, China.
+Yifan Zhang and Jian Cheng are with the Institute of Automation,
+Chinese Academy of Sciences, Beijing 100190, China, and also with the
+University of Chinese Academy of Sciences, Beijing 100049, China (e-mail:
+yfzhang@nlpr.ia.ac.cn).
+Corresponding authors: Yifan Zhang.
+modern solvers and algorithmic techniques can often handle
+the resulting linear, mixed-integer, and nonlinear programs
+efficiently [5], [6], constructing an appropriate formulation
+in the first place remains a demanding and error-prone task.
+Building and maintaining models for large, noisy, and rapidly
+evolving applications can require substantial expert effort per
+use case, where even a single missing constraint or misinter-
+preted parameter can lead to infeasible solutions or hidden
+cost overruns [7].
+Recent advances in Large Language Models (LLMs) have
+opened a promising direction for automating this labor-
+intensive process [1], [8], [9]. By bridging the semantic gap
+between natural language and formal mathematics, LLMs can
+interpret semi-structured inputs such as parameter tables and
+generate executable solver code [9], [10]. While early studies
+report promising results on standard linear benchmarks [11],
+[12], a critical reliability gap emerges when moving to-
+ward complex mixed-integer and nonlinear scenarios. Current
+paradigms, whether data-centric supervised fine-tuning [13]–
+[16] or solver-informed reinforcement learning [17], [18],
+struggle to generalize to tasks involving nonlinearities, intri-
+cate logical rules, and complex tabular data. This disparity is
+evident across public benchmarks: methods that approach sat-
+uration on elementary problems such as NL4Opt [11] degrade
+sharply on IndustryOR [13] and OptMATH [15], which feature
+mixed-integer and nonlinear formulations. Such degradation
+exposes limitations in how training data is synthesized, how
+semantic correctness is verified, and how a policy is trained
+from solver feedback.
+Despite recent progress, three challenges continue to limit
+the reliability of automated optimization modeling. The first
+lies in data synthesis. Existing pipelines rely largely on static
+transformations such as template filling and paraphrasing [13],
+[14], which produce homogeneous corpora dominated by
+simple linear programs and rarely cover mixed-integer or
+nonlinear models with logical couplings or tabular parameters.
+Models trained on such corpora therefore fail to acquire the
+reasoning needed for large problems with intricate structure.
+The second is the verification of semantic correctness. A gen-
+erated model may execute without error and return a feasible
+solution while still misinterpreting the problem, for instance
+by omitting a cardinality constraint that requires exactly K
+variables to be active. Because standard validation checks
+only whether the code runs, such silent failures go unde-
+tected and the underlying logic errors remain uncorrected. The
+third concerns learning from solver feedback. Reinforcement
+learning with solver rewards optimizes functional correctness
+directly [17], [18], but policy optimization over groups of
+sampled rollouts can learn only from the solutions it happens
+arXiv:2612.46786v1  [cs.AI]  29 Dec 2026
+
+
+--- Page 2 ---
+2
+Problem Description q = (S, P, V, O, C)
+A furniture manufacturer operates two production plants (P1,
+P2) to fulfill monthly orders for three products: chairs, desks,
+and cabinets. The unit production costs (in dollars) and monthly
+capacities are:
+Plant
+Unit Costs
+(Chair, Desk, Cabinet)
+Capacity
+Setup Cost
+P1
+10, 12, 15
+100
+500
+P2
+14, 11, 13
+120
+400
+Monthly demands are 60 chairs, 50 desks, and 40 cabinets.
+To justify setup costs, any active plant must manufacture at
+least two product types. The goal is to determine the optimal
+activation and production plan, minimizing total costs.
+Mathematical Model M
+min
+2
+∑︂
+i=1
+3
+∑︂
+j=1
+cijxij +
+2
+∑︂
+i=1
+fizi
+(Total cost)
+s.t.
+3
+∑︂
+j=1
+xij ≤Capi · zi,
+∀i
+(Capacity limit)
+2
+∑︂
+i=1
+xij ≥Dj,
+∀j
+(Demand satisfaction)
+yij ≤xij ≤Capi · yij,
+∀i, j
+(Production-assignment)
+yij ≤zi,
+∀i, j
+(Activate-link)
+3
+∑︂
+j=1
+yij ≥2zi,
+∀i
+(At least 2 products)
+xij ∈Z≥0, zi, yij ∈{0, 1}
+(Variable domains)
+Solver Code I
+import coptpy as cp
+env=cp.Envr();m=env.createModel("Furn")
+cost=[[10,12,15],[14,11,13]];cap=[100,120];fix
+=[500,400];dem=[60,50,40]
+x=m.addVars(2,3,vtype=cp.COPT.INTEGER,nameprefix="x")
+y=m.addVars(2,3,vtype=cp.COPT.BINARY,nameprefix="y")
+z=m.addVars(2,vtype=cp.COPT.BINARY,nameprefix="z")
+obj=cp.quicksum(cost[i][j]*x[i,j] for i in range(2)
+for j in range(3))
+obj += cp.quicksum(fix[i]*z[i] for i in range(2))
+m.setObjective(obj,cp.COPT.MINIMIZE)
+for j in range(3):
+m.addConstr(x.sum("*",j)>=dem[j])
+for i in range(2):
+m.addConstr(cp.quicksum(x[i,j] for j in range(3))
+<=cap[i]*z[i])
+m.addConstr(y.sum(i,"*")>=2*z[i])
+for j in range(3):
+m.addConstr(x[i,j]>=y[i,j])
+m.addConstr(x[i,j]<=cap[i]*y[i,j])
+m.addConstr(y[i,j]<=z[i])
+m.solve()
+Optimal Value y∗
+y∗= $2571
+S: Scenario
+P: Parameters
+V: Variables
+O:
+Objective
+C: Constraints
+M/I: Model & Code
+Fig. 1.
+An optimization instance in the structured representation used by
+Step-Opt++. The problem description q is decomposed into five color-coded
+spans (scenario, parameters, variables, objective, and constraints), which align
+with the mathematical model M, the solver code I, and the solver-verified
+optimal value y∗.
+to generate [19], [20]. On hard problems, a sampled group
+often contains no correct solution, so the policy learns at
+most which failure is less severe and never observes a correct
+formulation [21], [22]. Training therefore provides the least
+guidance precisely on the problems where improvement is
+most needed.
+To address these challenges, we propose Step-Opt++, a
+unified framework built on the principle that the model should
+learn only from verified experience, both when training data
+are generated and when the policy is trained. For data gen-
+eration, an Evolutionary Data Synthesis (EDS) mechanism
+uses a Planner as a meta-controller to evolve a small pool
+of seed instances into families of structurally rich variants
+through targeted evolution strategies [23], [24], introducing
+mixed-integer and nonlinear components, logical couplings,
+and tabular parameters with gradually increasing complexity.
+A Dual-Reflector then validates the problem description and
+the solver code of each instance step by step [16], [25],
+discarding instances that execute successfully yet are seman-
+tically misaligned and thereby removing silent failures from
+the corpus. On this verified corpus, the model is trained in
+two stages. Supervised fine-tuning (SFT) first instills basic
+modeling patterns, after which Self-Imitation Group Relative
+Policy Optimization (SI-GRPO) addresses the sparsity of
+success [19], [26]. Rather than discarding failed rollouts, SI-
+GRPO repairs them by retaining the output that precedes
+the error and resampling the remainder from the current
+policy [27], [28], with truncation points restricted to a region
+determined by execution feedback. Repairs that pass solver
+verification are imitated with a weight that increases with
+the difficulty of the originating group, so that solutions the
+policy can reach only with local search and solver assistance
+are gradually distilled into the policy itself, and no search is
+needed at inference time [29], [30].
+Our contributions are summarized as follows.
+1) We develop a verified data synthesis pipeline for op-
+timization modeling. An Evolutionary Data Synthesis
+(EDS) mechanism, guided by a Planner that profiles
+dataset complexity, evolves a small seed pool into
+training data that cover mixed-integer and nonlinear
+formulations with logical couplings and tabular param-
+eters, while a Dual-Reflector audits both the problem
+descriptions and the solver code to remove silent failures
+from the corpus.
+2) We propose SI-GRPO, which extends group relative
+policy optimization with local resampling of failed roll-
+outs guided by execution feedback and an adaptively
+weighted self-imitation objective on repairs verified
+by the solver. It provides positive learning signals on
+queries for which no sampled rollout is correct.
+3) We conduct extensive experiments on seven benchmarks
+ranging from elementary linear programs to industrial
+problems, comparing Step-Opt++ with general-purpose
+LLMs, agentic methods, and specialized LLMs for op-
+timization modeling, and we analyze the contribution of
+each component of the data pipeline and the training
+procedure.
+The remainder of this article is organized as follows. Sec-
+tion II reviews LLMs for optimization modeling, synthetic data
+
+
+--- Page 3 ---
+3
+Reference
+Regenerate if Invalid
+Seed data
+Scenario (S)
+Objective (O)
+Variables (V)
+Constraints (C)
+Parameters (P)
+Model (M)
+Implementation (I)
+Generated data
+(S, O, V, C same as
+seed data)
+…
+Parameters (P)
+Validated data
+(S, O, V, C same as 
+seed data)…
+Parameters (P)
+Model (M)
+Implementation (I)
+Model (M)
+Implementation (I)
+Model (M)
+Implementation (I)
+Planner
+1. Analyze seed data
+2. Select strategy
+Problem
+Generators
+Apply strategy and
+generate problems
+Solution
+Reflector
+1. Check variables ...
+2. Check constraints ...
+3. Check objective ...
+4. Test code run ...
+Solution
+Generators
+Formulate model and
+generate code
+Description
+Reflector
+1. Check logic ...
+2. Check information
+completeness ...
+Dataset Analytics
+Evolutionary Strategies
+Scenario
+Shift
+Objective
+Reformulation
+Variable
+Transformation
+Constraint
+Mutation
+Parameter
+Perturbation
+Model & Implementation
+Refinement
+Fig. 2.
+Overview of the evolutionary data synthesis pipeline of Step-Opt++. The Planner profiles the current dataset and selects a seed instance and an
+evolutionary strategy. The Problem Generators evolve the targeted span of the description, which the Description Reflector audits. The Solution Generators
+then patch the model and code, and the Solution Reflector checks the result against the description and by execution. Invalid outputs are regenerated with
+feedback, and validated instances are added back to the data pool.
+for training LLMs, and reinforcement learning with verifiable
+rewards. Section III formalizes the structured instance rep-
+resentation, the dataset complexity profile, and the modeling
+task. Section IV presents the Step-Opt++ framework, including
+the evolutionary data synthesis pipeline, the Dual-Reflector,
+and the two-stage training procedure. Section V reports the
+experimental results and analyses. Section VI concludes the
+article.
+II. RELATED WORK
+A. LLMs for Optimization Modeling
+Prompting and agentic methods. The NL4Opt competi-
+tion [11] established the task of translating natural-language
+problem descriptions into optimization formulations. With
+general-purpose LLMs, a first family of methods keeps the
+model frozen and structures its inference [1]. Beyond step-by-
+step prompting [31], Chain-of-Experts [7] coordinates role-
+specialized agents under a conductor, and OptiMUS [9] orga-
+nizes formulation, coding, and debugging in a modular agent
+for (mixed-integer) linear programs. Search-based variants
+explore the space of formulations more systematically: Astorga
+et al. [32] cast formulation as a search over a hierarchical
+hypothesis space explored with Monte Carlo tree search, with
+the LLM acting both as a generator and as an evaluator of
+candidates, and OptiTree [33] searches a tree of problem
+categories to decompose a problem adaptively into simpler
+subproblems and to assemble the corresponding modeling
+thoughts. These methods require no training, but their accuracy
+is bounded by the modeling ability of the backbone, and they
+leave the model itself unchanged.
+Learning-based methods. A second family specializes an
+open-source LLM for the task. ORLM [13], LLMOPT [14],
+OptMATH [15], ReSocratic [10], and Step-Opt [16] fine-
+tune a model on synthesized problem–solution pairs with a
+supervised objective. They differ mainly in how the training
+data are constructed. Supervised training, however, imitates
+a single reference solution and gives no credit to equivalent
+formulations. More recent work therefore optimizes functional
+correctness directly with reinforcement learning. SIRL [17]
+uses the solver as an objective verifier and derives rewards
+from executing the generated code and inspecting the resulting
+model. StepORLM [18] complements the outcome reward
+with process supervision: a policy and a generative process
+reward model are improved jointly, and the reward model can
+additionally be used as a verifier at inference time. OR-R1 [34]
+follows supervised fine-tuning on a small labeled set with test-
+time group relative policy optimization on unlabeled problems,
+and DeepOR [35] combines synthesized reasoning data with
+reinforcement learning to train a deep reasoning model for
+optimization modeling.
+B. Synthetic Data for Training LLMs
+Synthesizing training data with LLMs has become a stan-
+dard way to adapt models to domains in which annotated
+data are scarce. Self-Instruct [36] bootstraps instruction data
+from a small seed set through generation and filtering, and
+
+
+--- Page 4 ---
+4
+subsequent methods pursue more difficult or more diverse
+data. Evol-Instruct [23] rewrites instructions step by step into
+more complex ones, OSS-Instruct [37] seeds generation with
+snippets of open source code, and JiuZhang3.0 [38] trains a
+small dedicated model to synthesize mathematical problems.
+Because synthesized data inherit the errors of the generator,
+these pipelines typically rely on execution checks or LLM
+judges for quality control [25], and self-reflection on failed
+attempts has also served as a feedback signal [39]. Data syn-
+thesis plays an equally central role in optimization modeling,
+where annotating problems requires expert effort [1]. Existing
+pipelines can be grouped by the direction in which a training
+pair is produced. Forward methods start from a seed problem
+and generate new descriptions together with their solutions.
+OR-Instruct [13] expands seed scenarios and augments them
+by altering objectives and constraints, rephrasing, and varying
+modeling techniques, while LLMOPT [14] synthesizes data
+around a unified definition of five problem elements. Reverse
+methods instead start from the formal side. ReSocratic [10]
+generates a formal demonstration and translates it back into
+a question in natural language, and OptMATH [15] generates
+problem data from curated instance generators with control-
+lable complexity, translates them back into descriptions, and
+retains only the samples that pass forward modeling through
+rejection sampling. Beyond modeling from natural language,
+MILP-Evolve [24] applies an evolutionary procedure driven
+by LLMs [40] to generate diverse classes of mixed-integer
+linear programs for training learned solvers [41], [42]. Step-
+Opt [16] combines iterative problem generation that gradually
+raises complexity with stepwise validation of the generated
+data, but it focuses on linear and mixed-integer problems.
+C. Reinforcement Learning with Verifiable Rewards
+Reinforcement learning with automatically verifiable re-
+wards has become the main approach to improving the rea-
+soning of LLMs after pretraining [43], [44]. Most systems
+adopt policy gradient methods derived from PPO [45], and
+GRPO [19] removes the learned critic by normalizing rewards
+within a group of rollouts sampled for the same prompt. In
+code generation, unit tests and execution results serve as the
+verifier [46], [47], and SIRL [17] and StepORLM [18] carry
+this paradigm to optimization modeling with the solver as
+the verifier. A known weakness of group methods is that a
+group with identical rewards yields no gradient, so problems
+beyond the current ability of the policy remain invisible to
+training, an instance of the exploration problem under sparse
+rewards [48]. Three remedies have been proposed. DAPO [20]
+filters out such groups and resamples, which stabilizes training
+but abandons the corresponding prompts. LUFFY [21] mixes
+demonstrations from a stronger external model into the group
+so that these prompts still provide signal, and Scaf-GRPO [22]
+injects progressively more explicit hints into the prompt once
+learning on a problem stalls and then trains on the resulting
+guided successes. A complementary line of work, rooted in
+imitation learning [49], lets an agent learn from its own best
+experience. Reward-weighted regression [50] fits the policy
+to past actions with weights that increase with their return,
+and Self-Imitation Learning [26] imitates past trajectories only
+when their return exceeds the current value estimate. Expert
+iteration [29] and AlphaZero [30] go further and imitate the
+output of a search procedure that is stronger than the policy
+guiding it. For language models, this pattern has been applied
+when a verifier is available, such as a proof checker in formal
+theorem proving [51], or when a process reward model can
+guide tree search to collect better reasoning traces for self-
+training [52]. However, these methods either replay trajectories
+that the policy has already produced, and thus offer nothing
+on tasks it has never solved, or rely on costly tree search with
+a learned value or reward model.
+III. PROBLEM FORMULATION
+We formalize automated optimization modeling as a condi-
+tional generation task grounded in structured data synthesis.
+A. Structured Instance
+Let D = {(xi, y∗
+i )}N
+i=1 denote a dataset where y∗is the
+ground-truth optimal value. Each instance x is defined as
+a triplet x = (q, M, I), decoupling the natural language
+problem specification q from its formal mathematical model
+M and executable solver code I. Critically, we decompose q
+into a semantic tuple of five textual spans: q = (S, P, V, O, C),
+corresponding to the Scenario, Parameters, Variables, Objec-
+tive, and Constraints. This five-span decomposition supports
+component-wise evolution and verification: it localizes edits to
+a targeted span and preserves the remaining context, mitigating
+semantic drift during synthesis.
+Fig. 1 exemplifies this decomposition using a furniture
+manufacturing task. As illustrated, the raw problem statement
+is segmented into color-coded semantic regions—for instance,
+the Parameters span (highlighted in purple) explicitly encapsu-
+lates the tabular cost data. Crucially, these textual components
+align strictly with their formal counterparts in M and I,
+providing the structural basis for our targeted data evolution.
+B. Dataset Complexity Profiling
+To quantify the diversity and difficulty of the dataset D,
+we characterize its complexity landscape based on the formal
+model M along three structural dimensions: (1) variable
+scale (nvar = |Vars(M)|), representing the dimensionality of
+the search space; (2) constraint density (dcons = |Cons(M)|
+nvar+δ
+),
+reflecting the tightness of the feasible region; and (3) structural
+complexity (rstruct), measured as the ratio of advanced logical
+constraints (e.g., Big-M formulations, indicator constraints) to
+the total constraint set, distinguishing complex reasoning tasks
+from simple linear arithmetic. Here, Vars(M) and Cons(M)
+denote the sets of decision variables and constraints de-
+rived from the ground-truth model, respectively. This profiling
+serves as the quantitative basis for the Planner (Sec. IV),
+guiding it to identify underrepresented complexity regions and
+drive the evolutionary curriculum.
+
+
+--- Page 5 ---
+5
+C. Task Definition
+The modeling task is to learn a policy πθ that generates a
+valid solution tuple ( ˆ
+M, ˆI) given q:
+( ˆ
+M, ˆI) ∼πθ(· | q).
+(1)
+Verification is strictly enforced using y∗as an oracle. A gen-
+erated implementation ˆI achieves Solution Agreement (SA) if
+its execution result is numerically consistent with y∗:
+|Execute(ˆI) −y∗|
+|y∗| + δ
+< ϵ,
+(2)
+where ϵ is a tolerance threshold and δ ensures numerical
+stability. Here, ˆI is the primary target for verification, while
+ˆ
+M serves as a structured intermediate representation that
+bridges natural language and executable code.
+IV. METHODOLOGY
+A. Framework Overview
+Step-Opt++ consists of an evolutionary data engine and a
+training procedure in two stages, both of which follow the
+principle of learning only from verified experience. Fig. 2
+presents the workflow of the data engine, which evolves
+instances along two dimensions, namely Problem Logic Evo-
+lution, which modifies the description q, and Solution Strategy
+Evolution, which modifies the formal realization (M, I). In
+each iteration, a Planner profiles the current dataset and
+selects a seed instance together with an evolutionary strategy
+that targets underrepresented features. The generators apply
+this strategy to the seed, and a Dual-Reflector audits both
+the evolved description and the resulting solution before the
+instance enters the data pool (Secs. IV-B and IV-C). The
+verified corpus is then used for training (Secs. IV-D and IV-E).
+A supervised warm-up first teaches the output format and
+common modeling patterns, after which SI-GRPO refines the
+policy by repairing failed rollouts under solver feedback and
+imitating the repairs that pass solver verification.
+B. Evolutionary Synthesis
+Starting from a pool of verified seed instances, the data
+engine expands the corpus through repeated evolution. In each
+iteration, the Planner selects a seed and an evolution strategy,
+the Problem Generators rewrite the targeted span of the seed
+description, and the Solution Generators update the seed model
+and code accordingly. The resulting instance is then passed to
+the Dual-Reflector (Sec. IV-C) and enters the pool only if it
+passes verification. All strategies follow an atomic evolution
+principle. Motivated by progressive instruction synthesis [23],
+this principle requires each iteration to modify exactly one
+logical unit, which in optimization we define as a cohesive
+modeling element, such as a constraint family, rather than an
+arbitrary text segment. Complexity therefore grows in small
+and traceable steps, avoiding sudden jumps in difficulty that
+would make verification unreliable.
+1) Evolution Strategies: We design six strategies that re-
+alize the two evolution dimensions introduced in Sec. IV-A.
+Five of them belong to Problem Logic Evolution, and each
+targets one span of the description q.
+• Scenario Shift (S) transfers the problem to a different
+application domain, for example from healthcare to lo-
+gistics, which diversifies the terminology while leaving
+the mathematical structure unchanged.
+• Parameter Perturbation (P) perturbs numerical values
+and restructures tabular inputs, exposing the model to
+varied data distributions and formats.
+• Variable Transformation (V) scales the number of de-
+cision variables or imposes integrality, for example by
+turning continuous variables into integer or binary ones,
+which enlarges the search space.
+• Objective Reformulation (O) changes the optimization
+goal, for example by reversing the optimization direc-
+tion, introducing multiple objectives, or adding quadratic
+terms.
+• Constraint Mutation (C) adds logical requirements such
+as conditional dependencies or mutual exclusions, as well
+as nonlinear relations such as quadratic or piecewise con-
+straints, which must be translated from natural language
+into algebraic constraints.
+The sixth strategy, Model & Implementation Refinement, be-
+longs to Solution Strategy Evolution. It keeps the description
+q fixed and reformulates the model with alternative modeling
+techniques, such as Big-M or indicator constraints, so that the
+same problem is paired with diverse solver implementations.
+2) Planner: Rather than applying strategies uniformly or
+toward a fixed target, the Planner steers synthesis toward
+underrepresented regions of the complexity landscape. It main-
+tains a running profile of the corpus along the three structural
+dimensions nvar, dcons, and rstruct defined in Sec. III, and in
+each iteration it selects a strategy that targets the features
+currently in short supply. For instance, when instances with
+dense constraints are scarce, the Planner invokes Constraint
+Mutation, and when the formulation patterns reflected by rstruct
+are homogeneous, it invokes Model & Implementation Refine-
+ment. The selected strategy also determines the data flow. The
+five strategies on the description pass through both generators,
+whereas Model & Implementation Refinement skips problem
+generation and invokes only the Solution Generators.
+3) Problem and Solution Generators: The Problem Gener-
+ators produce the evolved description q′. To enforce the atomic
+evolution principle, they keep every span other than the target
+fixed and instruct the LLM to rewrite only the target span,
+which prevents semantic drift in the rest of the description.
+The Solution Generators then derive the realization (M′, I′)
+through Incremental Solution Generation. Instead of writing
+the model and code from scratch, they take the verified seed
+realization (M, I) as a template, locate the parts affected by
+the new logical unit, and patch only those parts, for example
+by appending a constraint loop. Because most of the solver
+structure is inherited from a verified seed, its logic is preserved
+and the room for errors is much smaller than in generation
+from scratch.
+
+
+--- Page 6 ---
+6
+C. Dual-Reflector Verification
+Errors in synthesized data arise from two sources, namely
+an evolved description that is itself flawed and a realization
+that does not faithfully implement the description. The Dual-
+Reflector places one check at each source. The Description
+Reflector audits q′ before any code is generated, and the So-
+lution Reflector audits (M′, I′) after generation. The former
+relies on an LLM judge [25], whereas the latter combines the
+judge with solver execution. When a check fails, its feedback
+is returned to the generators and the iteration is retried, up to
+Nretry attempts.
+1) Description Reflector: The Description Reflector pre-
+vents ill-posed problems, that is, descriptions that read fluently
+but are logically unsound. It checks two properties of q′.
+Logical feasibility requires the stated conditions to be mu-
+tually consistent, ruling out contradictions such as requiring a
+quantity to be “at least 5” and “at most 3” at the same time.
+Information completeness requires the description to be self-
+contained, with every quantity defined explicitly and assigned
+a concrete value rather than an abstract placeholder. Removing
+such flaws before code generation avoids spending effort on
+problems that admit no meaningful solution. Since Model &
+Implementation Refinement leaves the description unchanged,
+instances produced by this strategy bypass the Description
+Reflector.
+2) Solution Reflector: The Solution Reflector verifies that
+the realization (M′, I′) faithfully implements q′, and it is
+designed in particular to catch the silent failures discussed in
+Sec. I, in which the code executes successfully but misinter-
+prets the problem. It first executes I′, which must run without
+runtime errors, and records the returned optimal value ˆy′. The
+judge then examines the alignment of the model and code with
+q′ against a structured checklist of critical correspondences,
+including variable domains (e.g., binary or continuous) and the
+direction of each constraint. This checklist exposes discrepan-
+cies that execution alone cannot reveal, so that only instances
+whose realization agrees with the description enter the corpus.
+Each instance that passes both reflectors is stored together
+with ˆy′. This value serves as the reference y∗for scoring
+rollouts during reinforcement learning, so the training stages
+described next require no additional annotation.
+D. Stage I: Supervised Warm-Up
+Reinforcement learning from solver feedback faces a cold-
+start problem: the reward is informative only if the policy
+already produces well-formed, executable outputs sufficiently
+often. Stage I addresses this problem with a supervised warm-
+up that familiarizes the policy with the required output format,
+the solver functions, and common modeling patterns. The
+warm-up set DSFT is drawn from the seed instances and their
+evolved variants, all of which have passed Dual-Reflector ver-
+ification (Sec. IV-C). We minimize the negative log-likelihood
+of the reference realization (M, I) given the description q,
+LSFT(θ) = −E(q,M,I)∼DSFT [log πθ(M, I | q)] ,
+(3)
+and use the resulting policy πSFT to initialize Stage II.
+E. Stage II: Solver-Verified Self-Imitation GRPO
+Supervised training imitates a single reference realization
+per problem, although a problem admits many equivalent
+formulations and what ultimately matters is functional correct-
+ness. Stage II therefore optimizes the policy directly against
+solver feedback: given a query q, the policy generates a can-
+didate realization o = ( ˆ
+M, ˆI), and the result of executing ˆI is
+compared with the ground-truth optimal value y∗. We build on
+Group Relative Policy Optimization (GRPO) [19] and extend
+it with a self-imitation mechanism that turns failed rollouts
+into verified positive examples; Algorithm 1 summarizes one
+training iteration. Training uses a subset DRL of the verified
+instances, whose selection depends on the objective and is
+therefore described after it, in Sec. IV-E5.
+1) Hierarchical Solver Reward: Rather than aggregating
+several criteria linearly, the reward R(o, y∗) follows the se-
+quential dependencies of verification: a well-formed output
+is a prerequisite for execution, and successful execution is a
+prerequisite for a correct optimal value. We therefore adopt a
+four-level hierarchical reward,
+R(o, y∗) =
+⎧
+⎪
+⎪
+⎪
+⎨
+⎪
+⎪
+⎪
+⎩
+1,
+ˆy achieves SA,
+rval,
+executes but fails SA,
+rexec,
+execution error,
+rfmt,
+no extractable code block,
+(4)
+where ˆy = Execute(ˆI) and rfmt < rexec < rval < 1.
+Outputs truncated by the generation budget before the code
+block is closed also receive rfmt. We use (rfmt, rexec, rval) =
+(−0.2, 0, 0.2). These partial credits order failures by how far
+the output progresses along the verification chain, which gives
+the policy a direction of improvement even when no rollout
+is correct. The negative value of rfmt penalizes degenerate or
+unterminated responses more strongly than programs that at
+least reach the solver.
+2) Group Relative Policy Optimization: GRPO dispenses
+with a separate value network by normalizing rewards within
+a group of rollouts. For each (q, y∗) ∈DRL, we sample a group
+of G outputs {oi}G
+i=1 from the old policy πθold and maximize
+JGRPO(θ) = Eq∼DRL,{oi}∼πθold
+[︄
+1
+G
+G
+∑︂
+i=1
+(︃
+min
+(︂
+ρiAi,
+clip(ρi, 1 −ϵclip, 1 + ϵclip)Ai
+)︂
+−βKLDKL
+)︃]︄
+,
+(5)
+where DKL is a token-level estimate of the KL divergence
+between πθ and the reference policy πref, and the probability
+ratio ρi and the group-normalized advantage Ai are
+ρi = πθ(oi | q)
+πθold(oi | q),
+Ai = Ri −mean(R)
+std(R) + δadv
+,
+(6)
+with Ri = R(oi, y∗) and R = {R1, . . . , RG}. We write
+LGRPO(θ) = −JGRPO(θ) for the corresponding loss.
+Since the advantage in (6) is group-relative, GRPO learns
+only from what the group contains. If the policy solves a
+query with probability p, a group of G rollouts contains no
+correct one with probability (1−p)G. Such groups, which arise
+precisely on hard instances, yield zero advantages if all rollouts
+
+
+--- Page 7 ---
+7
+fail alike and otherwise favor only the least severe failure,
+so the policy never observes a correct solution. Enlarging
+G is a costly remedy, because every rollout must get the
+entire formulation and program right from scratch. Failed
+rollouts of a warmed-up policy, however, are often near-misses
+with a sound prefix and a localized error, e.g., a reversed
+inequality, a mis-indexed summation, or a misused solver API
+call; repairing such a rollout requires regenerating only the
+remainder and is cheaper than drawing a fresh sample.
+3) Execution-Guided Local Resampling: We cast the repair
+of a failed rollout as a search toward the reward-tilted distri-
+bution
+π⋆
+η(o | q) ∝πθold(o | q) exp
+(︁
+η R(o, y∗)
+)︁
+,
+(7)
+which solves a KL-regularized reward maximization problem
+around πθold and concentrates on the correct outputs of the
+policy as the inverse temperature η grows. Following Markov
+chain Monte Carlo methods for reward-shaped text distribu-
+tions [27], [28], we use a truncation proposal: given the current
+state o, we draw a truncation point m ∼u(· | o), keep the
+prefix o<m, and regenerate the remainder, i.e., o′ = o<m ⊕s
+with s ∼πθold(· | q, o<m), where ⊕denotes concatenation.
+Because the suffix is drawn from the policy that defines the
+prior in (7), the suffix likelihoods cancel in the Metropolis–
+Hastings ratio, leaving only the reward difference and the ratio
+of truncation probabilities; evaluating a proposal therefore
+requires one solver call and no likelihood computation. Since
+we only need to reach the mode of π⋆
+η, namely a verified
+correct output, rather than to sample from it faithfully, we take
+the limit η →∞and additionally accept ties, which reduces
+the acceptance test to
+accept o′ ⇐⇒R(o′, y∗) ≥R(o, y∗).
+(8)
+Each chain thus performs a stochastic local search whose
+reward never decreases, and accepting ties allows it to cross
+the plateaus of the four-valued reward (4) instead of stalling
+at its initial state.
+A truncation point drawn uniformly over the whole output
+wastes most proposals, falling either after the error, which is
+then retained, or far before it, which discards sound content;
+we therefore restrict the truncation region using the execution
+feedback. Truncation points are placed at line beginnings, so
+that the retained prefix always ends with a complete statement.
+Let o = (ℓ1, . . . , ℓn) be the lines of a failed output, let cbeg and
+cend index the opening and closing fences of its code block,
+and let σ(o) denote its feedback state, namely FMT (R = rfmt),
+EXEC (R = rexec), or SEM (R = rval). The index m of the
+first regenerated line is drawn from the uniform distribution
+u(· | o) over
+K(o) =
+⎧
+⎪
+⎨
+⎪
+⎩
+{1, . . . , n},
+σ(o) = FMT,
+{1, . . . , cend −1},
+σ(o) = SEM,
+{cbeg + 1, . . . , cend −1},
+σ(o) = EXEC.
+(9)
+A runtime error originates in the code, so the formulation is
+kept and only the code is resampled; a semantic error may
+stem from either the formulation or its implementation, so
+any line before the closing fence is admissible; and a format
+Algorithm 1 One Training Iteration of SI-GRPO
+Require: B ⊂DRL, πθold, G, Nc, Nr, Np, λSI
+Ensure: Updated parameters θ
+1: Bfix ←∅
+2: for each (q, y∗) ∈B do
+3:
+Sample o1, . . . , oG ∼πθold(· | q); Ri ←R(oi, y∗)
+4:
+w ←1 −1
+G
+∑︁
+i Ri
+▷(10)
+5:
+C ←up to Nc random rollouts with Ri < 1
+6:
+for r = 1, . . . , Nr do
+7:
+for each active chain o ∈C do
+8:
+Draw m1, . . . , mNp from K(o)
+▷(9)
+9:
+o′
+p ←o<mp ⊕sp, sp ∼πθold(· | q, o<mp)
+10:
+o† ←best terminated o′
+p under R(·, y∗)
+11:
+o ←o† if R(o†, y∗) ≥R(o, y∗)
+▷(8)
+12:
+if R(o, y∗) = 1 then
+13:
+Add (q, o, w) to Bfix; deactivate o
+14:
+end if
+15:
+end for
+16:
+end for
+17: end for
+18: Compute LGRPO on the original groups and LSI on Bfix
+19: Update θ with ∇θ
+(︁
+LGRPO + λSILSI
+)︁
+▷(12)
+failure carries no location information, so the entire response
+is admissible. Since σ(o) is re-evaluated after every move, the
+region adapts as the chain progresses; for instance, a chain
+that moves from EXEC to SEM begins to explore cuts in the
+formulation as well.
+For each query, at most Nc rollouts with Ri < 1 are
+drawn uniformly at random as the initial states of independent
+chains, which run for Nr rounds. In each round, every active
+chain generates Np proposals in a single batch, discards those
+that exhaust the generation budget without terminating, and
+compares the best remaining candidate with its current state
+under (8). A chain that reaches R = 1 is terminated and
+yields a repair ˜o, which consists of a retained prefix of the
+original rollout followed by the suffixes accepted along the
+chain. Greedy acceptance and best-of-Np selection make the
+procedure an inexact sampler of (7), which is immaterial here
+because every repair is certified by the solver.
+4) Self-Imitation Objective: A repair ˜oj for query qj is
+not a sample from πθold(· | qj) but from the search-improved
+distribution induced by the policy, the local search, and the ver-
+ifier, so inserting it into the importance-weighted surrogate (5)
+would be unjustified. We instead treat it as a supervised target
+and, following Self-Imitation Learning (SIL) [26], imitate it
+in proportion to how much it improves on what the policy
+currently achieves. SIL weights past experience by the clipped
+advantage (R −V (s))+; since GRPO has no value function,
+we replace V (s) with the mean reward ¯Rj of the original
+group sampled for qj, which yields
+wj =
+(︁
+R(˜oj, y∗
+j ) −¯Rj
+)︁
++ = 1 −¯Rj,
+(10)
+
+
+--- Page 8 ---
+8
+because every repair has reward 1. Over the repairs Bfix
+collected in the current iteration, the self-imitation loss is
+LSI(θ) = −
+1
+|Bfix|
+∑︂
+j∈Bfix
+wj
+1
+Tj
+Tj
+∑︂
+t=1
+log πθ
+(︁
+˜oj,t | qj, ˜oj,<t
+)︁
+,
+(11)
+where Tj is the length of ˜oj in tokens; the normalization
+by Tj prevents long completions from dominating the loss.
+The weight wj
+∈(0, 1 −rfmt] is small for a repair in
+a group that was already mostly correct, which adds little
+information, and largest for a group that failed entirely, which
+is exactly where the GRPO term is least informative. Up to
+the length normalization, the gradient of (11) is a policy-
+gradient step with advantage 1 −¯Rj on a trajectory from the
+search-improved distribution, with the group mean acting as a
+critic-free substitute for the value baseline of SIL. The overall
+training objective is
+L(θ) = LGRPO(θ) + λSI LSI(θ),
+(12)
+with LSI = 0 when the iteration yields no repair.
+5) Mastery-Based Instance Filtering: Stage II should not
+spend rollouts and local search on problems that the warm-up
+policy already solves. Let Dpool denote the verified instances
+not used for the warm-up, of which Stage II uses only the
+description q and the oracle y∗. Before Stage II begins, we
+draw for each instance one group of G rollouts o1, . . . , oG ∼
+πSFT(· | q) under the sampling configuration of Stage II and
+call the instance mastered if all rollouts are correct, unsolved
+if none is, and partially solved otherwise. Only the mastered
+instances are discarded:
+DRL =
+{︂
+(q, y∗) ∈Dpool :
+min
+1≤i≤G R(oi, y∗) < 1
+}︂
+.
+(13)
+These are exactly the instances from which the objective (12)
+cannot learn: in a fully correct group, all advantages in (6)
+vanish and no failure is left to repair, so neither loss term
+receives a signal; equivalently, an instance is kept if and only if
+its self-imitation weight 1−¯R in (10) is positive. In contrast to
+the dynamic sampling of DAPO [20], which discards prompts
+with a sampled accuracy of either zero or one, we deliberately
+keep the unsolved instances: plain GRPO extracts at most a
+ranking of failure types from them, whereas local resampling
+can construct their first positive example. It also acts as a
+soft difficulty filter: an instance solved with probability p is
+removed with probability pG, which is exactly the probability
+that visiting it at the start of Stage II yields an uninformative
+group.
+V. EXPERIMENTS
+This section compares Step-Opt++ with general-purpose
+LLMs,
+agentic
+methods,
+and
+specialized
+optimization-
+modeling models (Sec. V-B), isolates the contribution of each
+component of the data engine and the training procedure
+(Sec. V-C), and analyzes how the gains of SI-GRPO de-
+pend on model size, sampling budget, and problem length,
+together with the behavior of local resampling during training
+(Sec. V-D).
+TABLE I
+EVALUATION BENCHMARKS
+Benchmark
+#Instances
+Problem scope
+NL4Opt [11]
+245
+LP word problems
+ComplexOR [7]
+18
+Complex OR problems
+MAMO EasyLP [12]
+642
+LP / MILP
+MAMO ComplexLP [12]
+203
+LP / MILP, complex
+IndustryOR [13]
+100
+Industrial, mixed types
+OptiBench [10]
+605
+Linear and nonlinear, w/ and w/o tables
+OptMATH [15]
+166
+Mixed types, long descriptions
+Total
+1,979
+A. Experimental Setup
+1) Benchmarks and Evaluation Metric: We evaluate on
+seven test sets drawn from six public benchmarks, which
+together contain 1,979 problems (Table I).
+• NL4Opt [11] consists of elementary linear programming
+word problems from the NeurIPS 2022 competition and
+tests basic modeling ability.
+• MAMO [12] provides two subsets: EasyLP, with straight-
+forward linear and mixed-integer linear problems, and
+ComplexLP, whose problems have longer descriptions
+and more intricate constraint structures.
+• ComplexOR [7] collects complex operations research
+problems from academic and industrial sources.
+• IndustryOR [13] contains real-world industrial problems
+of several types and difficulty levels, with heterogeneous
+and often loosely specified descriptions.
+• OptiBench [10] covers linear and nonlinear problems,
+each with and without tabular data.
+• OptMATH [15] is a challenging benchmark with long,
+data-heavy descriptions spanning a broad range of prob-
+lem classes.
+Following standard protocols [15], [17], we report pass@1
+accuracy: an output is counted as correct if its code ˆI executes
+successfully and achieves SA (Sec. III) with tolerance ϵ =
+10−6. Besides per-benchmark accuracy, we report the micro-
+average (AVG), i.e., the fraction of all 1,979 problems that are
+solved, so that each benchmark is weighted by its size.
+2) Baselines: We compare Step-Opt++ with three groups
+of methods.
+• General-purpose LLMs. GPT-4 [8], GPT-4o, DeepSeek-
+V3, and GPT-5 are prompted zero-shot and reflect general
+reasoning ability without task-specific training. We also
+report zero-shot Qwen3-8B [53], the default backbone of
+our model, to quantify the improvement attributable to
+training.
+• Agentic methods. Chain-of-Thought (CoT) [31] elic-
+its step-by-step reasoning before the final formulation.
+Chain-of-Experts (CoE) [7] and OptiMUS [9] distribute
+the task among cooperating agents with specialized roles.
+All three use DeepSeek-V3 as the underlying model.
+• Specialized optimization-modeling LLMs. This group
+contains open-source models trained for the task.
+– ORLM [13]: LLaMA-3-8B fine-tuned on a semi-
+automatically synthesized dataset.
+– LLMOPT [14]: Qwen2.5-14B fine-tuned to formu-
+late and solve optimization problems.
+
+
+--- Page 9 ---
+9
+TABLE II
+ACCURACY (%) ON SEVEN OPTIMIZATION MODELING BENCHMARKS. AVG IS THE MICRO-AVERAGE OVER ALL 1,979 PROBLEMS.
+AND
+DENOTE
+THE BEST AND SECOND-BEST RESULTS IN EACH COLUMN
+Method
+Backbone
+NL4Opt
+ComplexOR
+MAMO
+EasyLP
+MAMO
+ComplexLP
+IndustryOR
+OptiBench
+OptMATH
+AVG
+General-purpose LLMs
+Qwen3-8B
+–
+44.08
+27.78
+39.56
+24.14
+11.00
+40.66
+1.20
+34.11
+GPT-4
+–
+72.65
+38.89
+80.84
+29.56
+25.00
+40.99
+9.64
+53.21
+GPT-4o
+–
+78.37
+38.89
+83.33
+45.32
+30.00
+42.98
+15.66
+57.71
+DeepSeek-V3
+–
+81.63
+44.44
+85.51
+47.29
+30.00
+49.59
+13.25
+60.89
+GPT-5
+–
+75.51
+77.78
+93.77
+68.97
+41.00
+66.45
+45.78
+73.77
+Agentic methods
+CoT
+DeepSeek-V3
+82.86
+50.00
+87.23
+47.29
+30.00
+56.03
+14.46
+63.72
+CoE
+DeepSeek-V3
+83.27
+61.11
+89.56
+48.77
+30.00
+56.86
+11.45
+64.78
+OptiMUS
+DeepSeek-V3
+84.90
+66.67
+87.23
+49.26
+32.00
+56.69
+16.87
+64.83
+Specialized
+models
+ORLM
+LLaMA-3-8B
+83.27
+66.67
+86.60
+43.35
+29.00
+49.75
+8.43
+60.84
+LLMOPT
+Qwen2.5-14B
+84.90
+27.78
+91.59
+37.44
+32.00
+57.19
+6.02
+63.92
+OptMATH
+Qwen2.5-7B
+82.04
+38.89
+91.12
+38.42
+28.00
+55.70
+27.11
+64.73
+Step-Opt
+Qwen3-8B
+84.90
+66.67
+88.16
+63.05
+35.00
+53.22
+15.66
+65.54
+SIRL
+Qwen2.5-7B
+95.51
+72.22
+91.43
+56.16
+33.00
+56.53
+30.12
+69.38
+StepORLM
+Qwen3-8B
+94.29
+72.22
+89.25
+55.17
+39.00
+57.19
+12.05
+67.41
+StepORLM+GenPRM
+Qwen3-8B
+93.47
+83.33
+91.28
+62.07
+42.00
+60.17
+16.87
+70.24
+Step-Opt++
+(ours)
+SFT only
+LLaMA-3-8B
+85.71
+61.11
+86.60
+68.97
+34.00
+58.18
+17.47
+67.31
++ SI-GRPO
+LLaMA-3-8B
+93.88
+66.67
+90.97
+71.92
+42.00
+72.73
+28.92
+75.90
+SFT only
+Qwen2.5-7B
+81.63
+61.11
+86.29
+70.94
+29.00
+62.81
+19.28
+68.22
++ SI-GRPO
+Qwen2.5-7B
+92.65
+66.67
+91.43
+79.80
+38.00
+74.05
+34.34
+77.36
+SFT only
+Qwen3-8B
+85.31
+50.00
+88.32
+72.91
+42.00
+66.61
+19.88
+71.30
++ SI-GRPO
+Qwen3-8B
+93.88
+72.22
+94.39
+87.68
+52.00
+76.86
+44.58
+81.76
+– OptMATH [15]: Qwen2.5-7B fine-tuned on data
+from a bidirectional synthesis framework.
+– Step-Opt [16]: Qwen3-8B fine-tuned on data pro-
+duced by iterative problem generation with stepwise
+validation.
+– SIRL
+[17]:
+Qwen2.5-7B
+trained
+with
+solver-
+informed reinforcement learning.
+– StepORLM [18]: Qwen3-8B trained in a self-
+evolving loop in which the policy co-evolves with a
+generative process reward model (GenPRM). We re-
+port both the policy alone and StepORLM+GenPRM,
+in which GenPRM additionally serves as a process
+verifier at inference time.
+All open-source baselines are evaluated with their officially
+released weights and code, and proprietary models are ac-
+cessed through their official APIs.
+3) Implementation Details: Data synthesis. Evolutionary
+synthesis starts from a seed pool of 780 verified instances.
+All LLM calls in the synthesis pipeline, for both generation
+and verification, use DeepSeek-V3. The resulting warm-up set
+DSFT contains 12k instances, and the RL set DRL, selected
+by (13), contains 660 instances.
+Training. We use Qwen3-8B as the default backbone and,
+to compare with baselines on matching backbones, apply the
+same pipeline to LLaMA-3-8B [54] and Qwen2.5-7B [55]. In
+Stage I, the model is fully fine-tuned on DSFT for 3 epochs
+with a batch size of 64. In Stage II, the warm-up policy is
+trained with SI-GRPO using a group size of G = 8 and the
+reward values given in Sec. IV-E1; the mastery-based filter
+uses the same group size. Local resampling launches at most
+Nc = 4 chains per query and runs Nr = 2 rounds with Np = 2
+proposals per round.
+Evaluation. All generated programs are executed with
+COPT [5] and SCIP [6] under a time limit of 60 s. Our models
+use greedy decoding with a single generation per problem.
+B. Main Results
+Table II reports the results. Built on Qwen3-8B, Step-
+Opt++ attains an AVG of 81.76%, which exceeds the strongest
+baseline, GPT-5 (73.77%), by 7.99 points and the strongest
+specialized model, StepORLM+GenPRM (70.24%), by 11.52
+points. It achieves the best accuracy on MAMO EasyLP,
+MAMO ComplexLP, IndustryOR, and OptiBench and the
+second-best on OptMATH.
+Performance on complex benchmarks. The improvements
+are largest on the benchmarks with complex structure. On
+MAMO ComplexLP, Step-Opt++ reaches 87.68%, 18.71
+points above the best baseline (GPT-5, 68.97%). On Indus-
+tryOR and OptiBench, it surpasses the best baseline by 10.00
+and 10.41 points, respectively. On OptMATH, its accuracy of
+44.58% is 1.20 points below that of GPT-5 and 14.46 points
+above that of the best specialized model, SIRL (30.12%). The
+agentic methods improve DeepSeek-V3 by at most 3.94 points
+in AVG, and the 8B Step-Opt++ model exceeds the best of
+them, OptiMUS, by 16.93 points.
+Consistency across backbones. The gains do not depend
+on a particular backbone. With the same pipeline, LLaMA-
+3-8B reaches 75.90%, 15.06 points above ORLM, which
+uses the same backbone, and Qwen2.5-7B reaches 77.36%,
+7.98 and 12.63 points above SIRL and OptMATH, both of
+which are built on Qwen2.5-7B. On Qwen3-8B, Step-Opt++
+outperforms Step-Opt and StepORLM by 16.22 and 14.35
+points, respectively, and improves on the zero-shot backbone
+by 47.65 points.
+Contribution of the two stages. Both stages contribute on
+every backbone. SFT on the evolved corpus alone yields
+67.31%, 68.22%, and 71.30% on LLaMA-3-8B, Qwen2.5-
+7B, and Qwen3-8B, respectively; the Qwen3-8B SFT model
+already outperforms every specialized baseline. SI-GRPO then
+adds 8.59, 9.14, and 10.46 points, with the largest gains on
+OptMATH (11.45, 15.06, and 24.70 points), whose problems
+
+
+--- Page 10 ---
+10
+TABLE III
+ABLATION STUDY OF THE EVOLUTIONARY DATA SYNTHESIS, THE TRAINING STAGES, AND THE COMPONENTS OF SI-GRPO (ACCURACY, %)
+Variant
+NL4Opt
+ComplexOR
+MAMO
+EasyLP
+MAMO
+ComplexLP
+IndustryOR
+OptiBench
+OptMATH
+AVG
+Data synthesis (SFT on 2k instances)
+Step-Opt++
+Full
+89.39
+38.89
+87.23
+54.19
+39.00
+63.80
+18.67
+68.32
+Framework
+w/o Planner
+86.94
+27.78
+85.98
+43.84
+33.00
+61.16
+13.25
+64.88
+w/o Desc. Reflector
+86.12
+38.89
+85.51
+53.69
+37.00
+61.98
+17.47
+66.55
+w/o Sol. Reflector
+86.12
+5.56
+64.95
+27.09
+32.00
+54.05
+13.25
+53.82
+Evolution
+strategies
+w/o Scenario Shift
+87.76
+5.56
+87.07
+43.35
+33.00
+63.14
+17.47
+66.04
+w/o Parameter Perturbation
+88.98
+22.22
+89.41
+38.42
+32.00
+61.65
+13.25
+65.74
+w/o Variable Transformation
+86.53
+11.11
+87.07
+47.29
+33.00
+61.16
+16.27
+65.64
+w/o Objective Reformulation
+88.16
+22.22
+87.07
+43.35
+36.00
+63.47
+17.47
+66.50
+w/o Constraint Mutation
+88.98
+33.33
+86.45
+27.59
+39.00
+61.16
+18.67
+64.43
+w/o Model & Impl. Refinement
+89.39
+5.56
+87.23
+34.98
+36.00
+63.47
+18.67
+65.79
+Training (full corpus)
+Components
+SFT only
+85.31
+50.00
+88.32
+72.91
+42.00
+66.61
+19.88
+71.30
++ GRPO
+93.06
+66.67
+94.86
+73.40
+49.00
+75.87
+40.36
+79.48
++ IL-GRPO
+93.06
+61.11
+93.77
+71.43
+54.00
+74.55
+40.36
+78.73
++ SI-GRPO, full regeneration
+91.84
+66.67
+93.93
+71.92
+55.00
+76.36
+44.58
+79.69
++ SI-GRPO, execution-guided (Ours)
+93.88
+72.22
+94.39
+87.68
+52.00
+76.86
+44.58
+81.76
+0
+20
+40
+60
+80
+Pass@1 accuracy (%)
+MAMO ComplexLP
+ComplexOR
+IndustryOR
+OptiBench
+OptMATH
+AVG
++29.56
++16.67
++13.00
++10.74
++9.04
++8.99
+Δ (pp)
+Seed
+Linear-only
+Full (SFT)
+Fig. 3.
+Ablation of the SFT corpus composition on the five complex
+benchmarks and on the micro-average over all benchmarks. Models are fine-
+tuned on the seed pool (Seed), the linear-only evolved corpus (Linear-only),
+and the full evolved corpus (Full). The right column reports ∆= Full−Seed
+in percentage points (pp).
+have the longest and most data-heavy descriptions.
+C. Ablation Studies
+Table III ablates the data synthesis pipeline and the training
+procedure. To isolate the effect of the data, each synthesis
+variant removes one component from the pipeline, generates
+a corpus of 2k instances, and fine-tunes the backbone on it
+with Stage I only. The training variants all start from the SFT
+model trained on the full corpus and differ only in Stage II.
+1) Data Synthesis Framework:
+Removing the Solution
+Reflector causes the largest drop, from 68.32% to 53.82%.
+Without this check, realizations that execute but deviate from
+their descriptions enter the corpus, and the model learns these
+errors even on problems that the full model handles reliably:
+accuracy falls by 22.28 points on MAMO EasyLP and by
+27.10 points on MAMO ComplexLP. Removing the Planner
+lowers AVG by 3.44 points, with the largest loss on MAMO
+ComplexLP (10.35 points), which shows that directing evolu-
+tion toward underrepresented structural features improves the
+corpus beyond what the same number of instances provides.
+Removing the Description Reflector lowers AVG by 1.77
+points, most visibly on NL4Opt (3.27 points) and OptiBench
+(1.82 points).
+2) Evolution Strategies: Removing any single strategy low-
+ers AVG by 1.82 to 3.89 points, so each strategy contributes
+to the final corpus. Constraint Mutation has the largest effect:
+without it, AVG drops by 3.89 points and accuracy on MAMO
+ComplexLP falls from 54.19% to 27.59%, consistent with
+its role of introducing the logical and nonlinear constraints
+that characterize complex problems. Model & Implementation
+Refinement, the only strategy that leaves the description un-
+changed, lowers AVG by 2.53 points and MAMO ComplexLP
+accuracy by 19.21 points when removed, which indicates that
+pairing a problem with alternative formulations is itself a
+useful training signal. Parameter Perturbation mainly affects
+the data-heavy benchmarks, with drops of 15.77 points on
+MAMO ComplexLP and 5.42 points on OptMATH.
+3) Corpus Composition: Fig. 3 shows what the evolved
+corpus adds to the seed pool. Replacing the seed pool with
+the full evolved corpus raises AVG by 8.99 points, with
+gains of 29.56 points on MAMO ComplexLP, 16.67 on
+ComplexOR, 13.00 on IndustryOR, 10.74 on OptiBench, and
+9.04 on OptMATH. The linear-only corpus accounts for most
+of these gains, and the full corpus, which additionally contains
+nonlinear instances, improves on it on all five benchmarks.
+4) Training Procedure:
+We compare four variants of
+Stage II. GRPO optimizes (5) alone, without local resampling
+or self-imitation. IL-GRPO adds to GRPO an imitation loss on
+the reference realizations (M, I) of the training instances, so
+that the extra supervised signal comes from fixed solutions in
+the corpus rather than from the policy’s own outputs. SI-GRPO
+with full regeneration keeps the self-imitation objective (11)
+but searches for repairs by resampling failed rollouts from
+scratch, i.e., with the truncation point fixed at the first line,
+
+
+--- Page 11 ---
+11
+TABLE IV
+INFERENCE-TIME SCALING OF THE SFT AND SI-GRPO MODELS (ACCURACY, %). “GREEDY” DENOTES GREEDY DECODING; PASS@k COUNTS A
+PROBLEM AS SOLVED IF AT LEAST ONE OF k SAMPLED SOLUTIONS IS CORRECT
+Decoding
+Model
+NL4Opt
+ComplexOR
+MAMO
+EasyLP
+MAMO
+ComplexLP
+IndustryOR
+OptiBench
+OptMATH
+AVG
+Greedy
+SFT
+85.31
+50.00
+88.32
+72.91
+42.00
+66.61
+19.88
+71.30
+SI-GRPO
+93.88
+72.22
+94.39
+87.68
+52.00
+76.86
+44.58
+81.76
+Pass@2
+SFT
+87.76
+66.67
+91.59
+74.88
+45.00
+71.40
+27.11
+75.24
+SI-GRPO
+94.29
+77.78
+95.33
+89.66
+51.00
+77.36
+47.59
+82.72
+Pass@4
+SFT
+92.24
+66.67
+92.21
+79.80
+55.00
+73.72
+37.35
+78.58
+SI-GRPO
+95.92
+77.78
+96.42
+92.12
+57.00
+79.34
+56.63
+85.19
+Pass@8
+SFT
+93.06
+66.67
+94.86
+81.77
+56.00
+75.54
+45.78
+81.05
+SI-GRPO
+96.73
+77.78
+96.11
+93.10
+62.00
+80.00
+63.25
+86.31
+Pass@16
+SFT
+95.92
+83.33
+95.79
+82.27
+64.00
+78.18
+57.83
+84.13
+SI-GRPO
+96.73
+83.33
+96.57
+93.60
+64.00
+80.83
+64.46
+87.01
+0.6B
+1.7B
+4B
+8B
+14B
+Model size (parameters)
+55
+60
+65
+70
+75
+80
+85
+90
+Pass@1 accuracy (%)
++4.80 pp
++6.92 pp
++9.15 pp
++10.46 pp
++9.30 pp
+SFT
+SI-GRPO
+Fig. 4.
+Micro-averaged accuracy of the SFT and SI-GRPO models across
+Qwen3 model sizes from 0.6B to 14B. Annotations give the gain of SI-GRPO
+over SFT.
+instead of from the execution-guided region K(o) in (9). SI-
+GRPO with execution-guided resampling is the full method.
+Plain GRPO raises AVG from 71.30% to 79.48%. IL-GRPO
+reaches 78.73% and thus does not improve on plain GRPO.
+SI-GRPO with full regeneration gains only 0.21 points over
+GRPO. With execution-guided local resampling, SI-GRPO
+reaches 81.76%, 2.28 points above GRPO and 2.07 points
+above full regeneration; on MAMO ComplexLP, it attains
+87.68% compared with 71.92% for full regeneration. The ben-
+efit of SI-GRPO therefore stems from how repairs are found
+rather than from imitating additional correct outputs: retaining
+the sound prefix and resampling only the region indicated by
+execution feedback produces repairs that regeneration from
+scratch does not.
+D. Analysis
+1) Model Size: Fig. 4 compares SFT and SI-GRPO on
+Qwen3 backbones from 0.6B to 14B, all trained with the
+same pipeline. Accuracy increases monotonically with model
+size for both methods, and SI-GRPO outperforms SFT at
+every size. The gain grows from 4.80 points at 0.6B to 10.46
+points at 8B and remains at 9.30 points at 14B. This trend is
+consistent with the design of local resampling, which depends
+on failed rollouts that contain a sound prefix; such near-misses
+are more frequent for stronger warm-up policies.
+2) Inference-Time Scaling: Table IV compares the two
+models under repeated sampling. With greedy decoding, SI-
+GRPO (81.76%) already exceeds SFT at pass@8 (81.05%),
+so a single generation of the SI-GRPO model is worth about
+eight samples from the SFT model. As k increases, SFT
+benefits more from additional samples and the gap in AVG
+narrows from 10.46 to 2.88 points at pass@16. Nevertheless,
+SI-GRPO matches or exceeds SFT on every benchmark at
+every k, and at pass@16 it still leads by 11.33 points on
+MAMO ComplexLP and 6.63 points on OptMATH. On these
+benchmarks, SI-GRPO therefore solves problems that the SFT
+model does not solve even with 16 samples, rather than only
+concentrating probability mass on solutions the SFT model
+can already reach.
+TABLE V
+STATISTICS OF LOCAL RESAMPLING DURING SI-GRPO TRAINING
+Rollout outcomes
+Failed rollouts
+17.6%
+FMT / EXEC / SEM
+0.8% / 17.4% / 81.8%
+Search cost
+Chains used (of bound)
+25.8%
+Proposals used (of bound)
+22.6%
+Retained prefix
+50.5%
+Suffix cost (of G rollouts)
+22.4%
+Repair
+Chains repaired
+36.6%
+in Round 1 / 2
+66.4% / 33.6%
+Repairs from FMT / EXEC / SEM
+0.9% / 18.8% / 80.3%
+Tie transitions
+76.4%
+Zero-correct groups rescued
+11.5%
+
+
+--- Page 12 ---
+12
+Problem Description q = (S, P, V, O, C)
+(MAMO ComplexLP #189)
+The Chinese University of Hong Kong, Shenzhen decides to build a circular fountain on the campus. The
+school wants the fountain to be round and as large as possible, but it must be restricted in a polygonal
+construction field, which is given by the following points: (0, 1), (0, 6), (4, 10), (8, 10), (11, 7), (11, 4),
+(7, 0), and (1, 0); the unit is m. Give an optimization formulation and find the maximal area. Keep
+your answer in four significant digits.
+Ground truth: y∗= 66.37 (r∗= 4.596).
+r∗
+SFT
+GRPO
+SI-GRPO (ours)
+Mathematical Model M
+max z
+s.t. z ≥πr2,
+(x −xk)2 + (y −yk)2 ≥r2, ∀vertex k
+Keeps the center away from the vertices rather than
+from the edges, so the circle is not confined to the
+field.
+Mathematical Model M
+max πr2
+s.t. ∀edge k:
+−r∥nk∥≤akxc + bkyc −ck ≤r∥nk∥
+Splitting |dk| ≥r yields |dk| ≤r (direction
+reversed), and the line offset ck has the wrong sign.
+Mathematical Model M
+max πr2
+s.t. ∀edge k:
+|akcx + bkcy + ck|
+√︂
+a2
+k + b2
+k
+≥r
+Distance from the center to every edge line is at
+least r.
+Solver Code I
+for (xi, yi) in polygon_points:
+model.addConstr(
+(x-xi)**2 + (y-yi)**2 >= r**2)
+model.addConstr(area >= math.pi*r**2)
+model.setObjective(area,
+sense=COPT.MAXIMIZE)
+Solver Code I
+a = y2 - y1;
+b = x1 - x2
+c = y2*x1 - y1*x2
+model.addCons(a*x_c + b*y_c + c
+>= -r * (a**2 + b**2)**0.5)
+model.addCons(a*x_c + b*y_c + c
+<=
+r * (a**2 + b**2)**0.5)
+Solver Code I
+def point_to_line_distance(px, py,
+p1, p2):
+return abs((p2[1]-p1[1])*px
+- (p2[0]-p1[0])*py
++ p2[0]*p1[1] - p2[1]*p1[0])
+/ ((p2[0]-p1[0])**2
++ (p2[1]-p1[1])**2)**0.5
+model.addCons(point_to_line_distance(
+cx, cy, (x1,y1), (x2,y2)) >= r)
+Output ˆy
+× Execution error
+TypeError: nonconvex quadratic constraint
+rejected
+Output ˆy
+× Infeasible
+solver returns no solution
+Output ˆy
+✓ˆy = 66.37
+r = 4.596, matches y∗
+Erroneous formulation / code
+Correct formulation / code
+Model & Code
+Fig. 5. Case study on MAMO ComplexLP instance #189, which asks for the largest circular fountain inside an octagonal field (ground truth y∗= 66.37).
+All three models identify the same decision variables, the center and the radius, and differ only in how they express the containment constraint. SFT bounds
+the distance from the center to the polygon vertices, which does not confine the circle and yields a nonconvex quadratic constraint that the solver rejects.
+GRPO correctly reasons about the distances to the edges, but when splitting the absolute value it reverses the inequality to |dk| ≤r and flips the sign of the
+line offset, so the model is infeasible. SI-GRPO implements the point-to-edge distance directly and recovers the optimal area.
+3) Behavior of Local Resampling: Table V summarizes
+local resampling over the course of SI-GRPO training, which
+samples 52,480 original rollouts in total. The table is organized
+into three groups.
+Rollout outcomes. Of the original rollouts, 17.6% fail. The
+second row splits these failures by feedback state: 81.8% are
+semantic (SEM), i.e., the program executes but returns a wrong
+value, 17.4% are execution errors (EXEC), and only 0.8%
+are format failures (FMT). The prevalence of semantic errors
+justifies admitting truncation points in the formulation for SEM
+states in (9).
+Search cost. The search uses only a fraction of its budget.
+“Chains used” and “Proposals used” relate the observed counts
+to their upper bounds: 6,757 chains are launched, 1.03 per
+query or 25.8% of the bound Nc = 4, and 23,742 propos-
+als are generated, 3.62 per query or 22.6% of the bound
+NcNrNp = 16. “Retained prefix” is the average share of each
+proposal occupied by the retained prefix, which is 50.5%, so
+only about half of each proposal is newly generated. “Suffix
+cost” converts the regenerated suffixes into equivalent full
+generations: they amount to 1.79 full outputs per query, i.e.,
+22.4% of the G = 8 rollouts already sampled per group.
+Repair. Of all chains, 36.6% end in a verified repair, 2,473
+in total, and two thirds of these succeed within the first round,
+with a mean of 1.34 rounds. “Repairs from” gives the feedback
+state immediately preceding each successful repair: 80.3%
+transition to a correct solution from SEM, so most repairs
+correct a semantic error in the formulation or its implementa-
+tion rather than a runtime error. “Tie transitions” are accepted
+proposals that leave the feedback state unchanged, which (8)
+admits only because it accepts ties. They account for 76.4% of
+the 11,728 accepted transitions and keep chains moving across
+reward plateaus; a further 2.4% move from EXEC to SEM, after
+which the truncation region extends to the formulation. Finally,
+“zero-correct groups rescued” counts the groups in which no
+original rollout is correct but at least one chain finds a repair:
+local resampling rescues 47 of these 408 groups (11.5%).
+4) Problem Length: Table VI stratifies all 1,979 problems
+into tertiles of description length. Accuracy decreases with
+length for all three models, most sharply from medium to
+long problems. The gain of SI-GRPO over SFT increases with
+length, from 7.39 points on short problems to 15.20 points on
+long ones. Relative to plain GRPO, SI-GRPO performs on par
+on short problems and gains 2.28 and 4.71 points on medium
+
+
+--- Page 13 ---
+13
+TABLE VI
+ACCURACY (%) AND GAINS (PP) STRATIFIED BY PROBLEM DESCRIPTION
+LENGTH TERTILES ACROSS ALL BENCHMARKS
+Length (words)
+#Inst.
+SFT
+GRPO
+SI-GRPO
+∆SFT
+∆GRPO
+Short (≤119)
+663
+79.94
+87.48
+87.33
++7.39
+−0.15
+Medium (120–191)
+658
+79.33
+85.87
+88.15
++8.81
++2.28
+Long (≥192)
+658
+54.56
+65.05
+69.76
++15.20
++4.71
+Overall
+1,979
+71.30
+79.48
+81.76
++10.46
++2.27
+and long problems, respectively. Long descriptions involve
+more parameters and constraints, so a rollout is more likely to
+contain an isolated error within an otherwise sound solution,
+which is precisely the type of failure that local resampling
+repairs by retaining the correct prefix.
+E. Case Study
+Fig. 5 compares the outputs of the SFT, GRPO, and SI-
+GRPO models on instance #189 of MAMO ComplexLP,
+which asks for the largest circular fountain that fits inside an
+octagonal construction field. The optimal circle is the largest
+circle inscribed in the octagon, with radius r∗= 4.596 and
+area y∗= 66.37. All three models choose the same decision
+variables, namely the center and the radius of the circle, and
+the same objective. They differ only in how they express the
+requirement that the circle lie within the field, which is the
+step that decides whether the formulation is correct.
+The SFT model requires the center to be at least r away
+from each vertex of the polygon. This condition does not
+confine the circle to the field, and the resulting nonconvex
+quadratic constraints are rejected by the solver, so the program
+terminates with an execution error. The GRPO model identifies
+the correct condition, namely that the distance from the center
+to every edge is at least r, but implements it incorrectly. When
+splitting the absolute value |dk| ≥r into linear inequalities,
+it writes −r ≤dk ≤r, which reverses the direction of the
+constraint, and it also negates the offset of each edge line.
+The program runs, but the model is infeasible. This is the
+kind of near-miss that local resampling targets: the modeling
+idea is sound, and the error is confined to a few lines of
+the implementation. SI-GRPO expresses the edge distance
+through an explicit point-to-line distance function and obtains
+ˆy = 66.37, which matches the ground truth. Under GRPO,
+an instance on which no sampled rollout implements such a
+constraint correctly yields no positive example. SI-GRPO can
+still obtain one by retaining the sound prefix of a failed rollout
+and regenerating only the faulty suffix, and by imitating the
+verified repair it learns to produce the correct implementation
+in a single greedy generation.
+VI. CONCLUSION
+This paper presented Step-Opt++, a framework for LLM-
+based optimization modeling that learns only from verified
+experience, both when training data are generated and when
+the policy is trained. Evolutionary Data Synthesis, steered by
+a complexity-aware Planner, evolves a small seed pool into
+a structurally diverse corpus, and a Dual-Reflector removes
+silent failures, that is, instances that execute without error
+but deviate from the intended specification. After a supervised
+warm-up, SI-GRPO addresses the scarcity of positive signal
+on hard problems: failed rollouts are repaired by execution-
+guided local resampling, and solver-verified repairs are im-
+itated with difficulty-aware weights, so that solutions found
+by search are distilled into single-pass generation. With a
+single greedy generation, Step-Opt++ built on Qwen3-8B
+reaches 81.76% on seven benchmarks, 11.52 points above the
+strongest specialized model. Its largest gains over GRPO arise
+on the longest problems, and imitating reference solutions or
+repairing failures by full regeneration yields no comparable
+improvement, which indicates that the benefit lies in how
+repairs are found.
+REFERENCES
+[1] Z. Xiao, J. Xie, L. Xu, S. Guan, J. Zhu, X. Han, X. Fu, W. Yu, H. Wu,
+W. Shi, Q. Kang, J. Duan, T. Zhong, M. Yuan, J. Zeng, Y. Wang,
+G. Chen, and D. Zhang, “A survey of optimization modeling meets
+LLMs: Progress and future directions,” in Proceedings of the Thirty-
+Fourth International Joint Conference on Artificial Intelligence, 2025,
+pp. 10 742–10 750.
+[2] D. Bertsimas, J. Dunn, and N. Mundru, “Optimal prescriptive trees,”
+INFORMS Journal on Optimization, vol. 1, no. 2, pp. 164–183, 2019.
+[3] J. L. J. Pereira, G. A. Oliver, M. B. Francisco, S. S. Cunha Jr, and G. F.
+Gomes, “A review of multi-objective optimization: Methods and algo-
+rithms in mechanical engineering problems,” Archives of Computational
+Methods in Engineering, vol. 29, no. 4, pp. 2285–2308, 2022.
+[4] A. Belgacem, K. Beghdad-Bey, H. Nacer, and S. Bouznad, “Efficient
+dynamic resource allocation method for cloud computing environment,”
+Cluster Computing, vol. 23, no. 4, pp. 2871–2889, 2020.
+[5] D. Ge, Q. Huangfu, Z. Wang, J. Wu, and Y. Ye, “Cardinal optimizer
+(COPT) user guide,” arXiv preprint arXiv:2208.14314, 2022.
+[6] S. Bolusani, M. Besanc¸on, K. Bestuzheva, A. Chmiela, J. Dion´ısio,
+T. Donkiewicz et al., “The SCIP optimization suite 9.0,” arXiv preprint
+arXiv:2402.17702, 2024.
+[7] Z. Xiao, D. Zhang, Y. Wu, L. Xu, Y. J. Wang, X. Han, X. Fu, T. Zhong,
+J. Zeng, M. Song, and G. Chen, “Chain-of-experts: When LLMs meet
+complex operations research problems,” in The Twelfth International
+Conference on Learning Representations, 2024.
+[8] OpenAI, “GPT-4 technical report,” arXiv preprint arXiv:2303.08774,
+2023.
+[9] A. AhmadiTeshnizi, W. Gao, and M. Udell, “OptiMUS: Scalable opti-
+mization modeling with (MI)LP solvers and large language models,” in
+Proceedings of the 41st International Conference on Machine Learning,
+ser. Proceedings of Machine Learning Research, vol. 235. PMLR, 2024,
+pp. 577–596.
+[10] Z. Yang, Y. Wang, Y. Huang, Z. Guo, W. Shi, X. Han, L. Feng,
+L. Song, X. Liang, and J. Tang, “OptiBench meets ReSocratic: Measure
+and improve LLMs for optimization modeling,” in The Thirteenth
+International Conference on Learning Representations, 2025.
+[11] R. Ramamonjison, T. Yu, R. Li, H. Li, G. Carenini, B. Ghaddar, S. He,
+M. Mostajabdaveh, A. Banitalebi-Dehkordi, Z. Zhou, and Y. Zhang,
+“NL4Opt competition: Formulating optimization problems based on
+their natural language descriptions,” in Proceedings of the NeurIPS 2022
+Competitions Track, ser. Proceedings of Machine Learning Research,
+vol. 220.
+PMLR, 2022, pp. 189–203.
+[12] X. Huang, Q. Shen, Y. Hu, A. Gao, and B. Wang, “LLMs for mathe-
+matical modeling: Towards bridging the gap between natural and math-
+ematical languages,” in Findings of the Association for Computational
+Linguistics: NAACL 2025, 2025, pp. 2678–2710.
+[13] C. Huang, Z. Tang, S. Hu, R. Jiang, X. Zheng, D. Ge, B. Wang, and
+Z. Wang, “ORLM: A customizable framework in training large models
+for automated optimization modeling,” Operations Research, vol. 73,
+no. 6, pp. 2986–3009, 2025.
+[14] C. Jiang, X. Shu, H. Qian, X. Lu, J. Zhou, A. Zhou, and Y. Yu,
+“LLMOPT: Learning to define and solve general optimization problems
+from scratch,” in The Thirteenth International Conference on Learning
+Representations, 2025.
+
+
+--- Page 14 ---
+14
+[15] H. Lu, Z. Xie, Y. Wu, C. Ren, Y. Chen, and Z. Wen, “OptMATH:
+A scalable bidirectional data synthesis framework for optimization
+modeling,” in Proceedings of the 42nd International Conference on
+Machine Learning, ser. Proceedings of Machine Learning Research, vol.
+267.
+PMLR, 2025, pp. 40 769–40 802.
+[16] Y. Wu, Y. Zhang, Y. Wu, Y. Wang, J. Zhang, and J. Cheng, “Train-
+ing LLMs for optimization modeling via iterative data synthesis and
+structured validation,” in Findings of the Association for Computational
+Linguistics: EMNLP 2025, 2025, pp. 12 880–12 896.
+[17] Y. Chen, J. Xia, S. Shao, D. Ge, and Y. Ye, “Solver-informed RL:
+Grounding large language models for authentic optimization modeling,”
+in Advances in Neural Information Processing Systems, vol. 38, 2025,
+pp. 106 027–106 069.
+[18] C. Zhou, T. Xu, J. Lin, and D. Ge, “StepORLM: A self-evolving
+framework with generative process supervision for operations research
+language models,” in The Fourteenth International Conference on Learn-
+ing Representations, 2026.
+[19] Z. Shao, P. Wang, Q. Zhu, R. Xu, J. Song, X. Bi, H. Zhang, M. Zhang,
+Y. K. Li, Y. Wu, and D. Guo, “DeepSeekMath: Pushing the limits
+of mathematical reasoning in open language models,” arXiv preprint
+arXiv:2402.03300, 2024.
+[20] Q. Yu, Z. Zhang, R. Zhu, Y. Yuan, X. Zuo, Y. Yue, W. Dai, T. Fan, G. Liu
+et al., “DAPO: An open-source LLM reinforcement learning system at
+scale,” in Advances in Neural Information Processing Systems, vol. 38,
+2025, pp. 113 222–113 244.
+[21] J. Yan, Y. Li, Z. Hu, Z. Wang, G. Cui, X. Qu, Y. Cheng, and Y. Zhang,
+“Learning to reason under off-policy guidance,” in Advances in Neural
+Information Processing Systems, vol. 38, 2025, pp. 117 157–117 186.
+[22] X. Zhang, S. Wu, Y. Zhu, H. Tan, S. Yu, Z. He, and J. Jia, “Scaf-
+GRPO: Scaffolded group relative policy optimization for enhancing
+LLM reasoning,” in The Fourteenth International Conference on Learn-
+ing Representations, 2026.
+[23] C. Xu, Q. Sun, K. Zheng, X. Geng, P. Zhao, J. Feng, C. Tao, Q. Lin, and
+D. Jiang, “WizardLM: Empowering large pre-trained language models
+to follow complex instructions,” in The Twelfth International Conference
+on Learning Representations, 2024.
+[24] S. Li, J. Kulkarni, I. Menache, C. Wu, and B. Li, “Towards foundation
+models for mixed integer linear programming,” in The Thirteenth
+International Conference on Learning Representations, 2025.
+[25] J. Gu, X. Jiang, Z. Shi, H. Tan, X. Zhai, C. Xu, W. Li, Y. Shen, S. Ma,
+H. Liu, S. Wang, K. Zhang, Z. Lin, B. Zhang, L. Ni, W. Gao, Y. Wang,
+and J. Guo, “A survey on LLM-as-a-judge,” The Innovation, vol. 7,
+no. 6, p. 101253, 2026.
+[26] J. Oh, Y. Guo, S. Singh, and H. Lee, “Self-imitation learning,” in
+Proceedings of the 35th International Conference on Machine Learning,
+ser. Proceedings of Machine Learning Research, vol. 80.
+PMLR, 2018,
+pp. 3878–3887.
+[27] G. R. A. Faria, S. Agrawal, A. Farinhas, R. Rei, J. G. C. de Souza, and
+A. F. T. Martins, “QUEST: Quality-aware Metropolis-Hastings sampling
+for machine translation,” in Advances in Neural Information Processing
+Systems, vol. 37, 2024, pp. 89 042–89 068.
+[28] G. Faria and N. A. Smith, “Sample, don’t search: Rethinking test-time
+alignment for language models,” arXiv preprint arXiv:2504.03790, 2025.
+[29] T. Anthony, Z. Tian, and D. Barber, “Thinking fast and slow with deep
+learning and tree search,” in Advances in Neural Information Processing
+Systems, vol. 30, 2017.
+[30] D. Silver, T. Hubert, J. Schrittwieser, I. Antonoglou, M. Lai, A. Guez,
+M. Lanctot, L. Sifre, D. Kumaran, T. Graepel, T. Lillicrap, K. Simonyan,
+and D. Hassabis, “A general reinforcement learning algorithm that
+masters chess, shogi, and Go through self-play,” Science, vol. 362, no.
+6419, pp. 1140–1144, 2018.
+[31] J. Wei, X. Wang, D. Schuurmans, M. Bosma, B. Ichter, F. Xia, E. Chi,
+Q. V. Le, and D. Zhou, “Chain-of-thought prompting elicits reasoning in
+large language models,” in Advances in Neural Information Processing
+Systems, vol. 35, 2022, pp. 24 824–24 837.
+[32] N. Astorga, T. Liu, Y. Xiao, and M. van der Schaar, “Autoformulation of
+mathematical optimization models using LLMs,” in Proceedings of the
+42nd International Conference on Machine Learning, ser. Proceedings
+of Machine Learning Research, vol. 267. PMLR, 2025, pp. 1864–1886.
+[33] H. Liu, J. Wang, Y. Cai, X. Han, Y. Kuang, and J. Hao, “OptiTree:
+Hierarchical thoughts generation with tree search for LLM optimization
+modeling,” in Advances in Neural Information Processing Systems,
+vol. 38, 2025, pp. 120 713–120 781.
+[34] Z. Ding, Z. Tan, J. Zhang, and T. Chen, “OR-R1: Automating modeling
+and solving of operations research optimization problem via test-time
+reinforcement learning,” in Proceedings of the AAAI Conference on
+Artificial Intelligence, vol. 40, 2026, pp. 228–236.
+[35] Z. Xiao, Y. J. Wang, X. Han, S. Guan, J. Zhu, J. Xie, L. Xu, H. Wu,
+W. Y. Yu, Z. Liu, X. Fu, G. Chen, and D. Zhang, “DeepOR: A deep
+reasoning foundation model for optimization modeling,” in Proceedings
+of the AAAI Conference on Artificial Intelligence, vol. 40, 2026, pp.
+34 052–34 060.
+[36] Y. Wang, Y. Kordi, S. Mishra, A. Liu, N. A. Smith, D. Khashabi,
+and H. Hajishirzi, “Self-instruct: Aligning language models with self-
+generated instructions,” in Proceedings of the 61st Annual Meeting of
+the Association for Computational Linguistics (Volume 1: Long Papers),
+2023, pp. 13 484–13 508.
+[37] Y. Wei, Z. Wang, J. Liu, Y. Ding, and L. Zhang, “Magicoder: Em-
+powering code generation with OSS-Instruct,” in Proceedings of the
+41st International Conference on Machine Learning, ser. Proceedings
+of Machine Learning Research, vol. 235.
+PMLR, 2024, pp. 52 632–
+52 657.
+[38] K. Zhou, B. Zhang, J. Wang, Z. Chen, W. X. Zhao, J. Sha, Z. Sheng,
+S. Wang, and J.-R. Wen, “JiuZhang3.0: Efficiently improving mathemat-
+ical reasoning by training small data synthesis models,” in Advances in
+Neural Information Processing Systems, vol. 37, 2024, pp. 1854–1889.
+[39] N. Shinn, F. Cassano, A. Gopinath, K. Narasimhan, and S. Yao,
+“Reflexion: Language agents with verbal reinforcement learning,” in
+Advances in Neural Information Processing Systems, vol. 36, 2023, pp.
+8634–8652.
+[40] X. Wu, S.-H. Wu, J. Wu, L. Feng, and K. C. Tan, “Evolutionary
+computation in the era of large language model: Survey and roadmap,”
+IEEE Transactions on Evolutionary Computation, vol. 29, no. 2, pp.
+534–554, 2025.
+[41] Y. Wu, W. Song, Z. Cao, J. Zhang, and A. Lim, “Learning improvement
+heuristics for solving routing problems,” IEEE Transactions on Neural
+Networks and Learning Systems, vol. 33, no. 9, pp. 5057–5069, 2022.
+[42] K. Li, T. Zhang, and R. Wang, “Deep reinforcement learning for
+multiobjective optimization,” IEEE Transactions on Cybernetics, vol. 51,
+no. 6, pp. 3103–3114, 2021.
+[43] D. Guo, D. Yang, H. Zhang et al., “DeepSeek-R1 incentivizes reasoning
+in LLMs through reinforcement learning,” Nature, vol. 645, no. 8081,
+pp. 633–638, 2025.
+[44] D. Zhang, Z.-Z. Li, M.-L. Zhang, J. Zhang, Z. Liu, Y. Yao, H. Xu,
+J. Zheng, X. Chen, Y. Zhang, F. Yin, J. Dong, Z. Guo, L. Song, and
+C.-L. Liu, “From system 1 to system 2: A survey of reasoning large
+language models,” IEEE Transactions on Pattern Analysis and Machine
+Intelligence, vol. 48, no. 3, pp. 3335–3354, 2026.
+[45] J. Schulman, F. Wolski, P. Dhariwal, A. Radford, and O. Klimov, “Prox-
+imal policy optimization algorithms,” arXiv preprint arXiv:1707.06347,
+2017.
+[46] H. Le, Y. Wang, A. D. Gotmare, S. Savarese, and S. C. H. Hoi, “CodeRL:
+Mastering code generation through pretrained models and deep rein-
+forcement learning,” in Advances in Neural Information Processing
+Systems, vol. 35, 2022.
+[47] J. Gehring, K. Zheng, J. Copet, V. Mella, T. Cohen, and G. Synnaeve,
+“RLEF: Grounding code LLMs in execution feedback with reinforce-
+ment learning,” in Proceedings of the 42nd International Conference on
+Machine Learning, ser. Proceedings of Machine Learning Research, vol.
+267.
+PMLR, 2025, pp. 19 034–19 055.
+[48] J. Hao, T. Yang, H. Tang, C. Bai, J. Liu, Z. Meng, P. Liu, and
+Z. Wang, “Exploration in deep reinforcement learning: From single-
+agent to multiagent domain,” IEEE Transactions on Neural Networks
+and Learning Systems, vol. 35, no. 7, pp. 8762–8782, 2024.
+[49] M. Zare, P. M. Kebria, A. Khosravi, and S. Nahavandi, “A survey of
+imitation learning: Algorithms, recent developments, and challenges,”
+IEEE Transactions on Cybernetics, vol. 54, no. 12, pp. 7173–7186, 2024.
+[50] J. Peters and S. Schaal, “Reinforcement learning by reward-weighted
+regression for operational space control,” in Proceedings of the 24th
+International Conference on Machine Learning, 2007, pp. 745–750.
+[51] S. Polu, J. M. Han, K. Zheng, M. Baksys, I. Babuschkin, and
+I. Sutskever, “Formal mathematics statement curriculum learning,” in
+The Eleventh International Conference on Learning Representations,
+2023.
+[52] D. Zhang, S. Zhoubian, Z. Hu, Y. Yue, Y. Dong, and J. Tang, “ReST-
+MCTS*: LLM self-training via process reward guided tree search,” in
+Advances in Neural Information Processing Systems, vol. 37, 2024.
+[53] A. Yang, A. Li, B. Yang, B. Zhang, B. Hui, B. Zheng, B. Yu, C. Gao,
+C. Huang, C. Lv et al., “Qwen3 technical report,” arXiv preprint
+arXiv:2505.09388, 2025.
+[54] A. Grattafiori, A. Dubey, A. Jauhri, A. Pandey, A. Kadian et al., “The
+Llama 3 herd of models,” arXiv preprint arXiv:2407.21783, 2024.
+
+
+--- Page 15 ---
+15
+[55] Qwen, A. Yang, B. Yang, B. Zhang, B. Hui, B. Zheng, B. Yu, C. Li,
+D. Liu, F. Huang, H. Wei et al., “Qwen2.5 technical report,” arXiv
+preprint arXiv:2412.15115, 2024.
