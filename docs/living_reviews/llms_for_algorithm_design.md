@@ -1,10 +1,29 @@
 # Living Review: LLMs for Algorithm Design
 
-**Last Updated:** 2026-12-29
+**Last Updated:** 2026-12-31
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-31 (2 papers)
+
+### [MOSAIC: Memory-Organized Search with Anti-Imitation Crossover for Training-Free Microarchitecture Optimization](https://arxiv.org/abs/2611.31733)
+
+**2026-12-28** |  | M=7 P=7 I=7 *discuss*
+
+*Method:* Closed-loop LLM program search over C++ cache replacement policies with summary memory, novelty assessment, stagnation-triggered crossover, and embedding-distance parent selection; V2 screens ideas via LLM novelty/overlap scoring before code generation | *LLM role:* evolutionary_search
+
+> MOSAIC studies memory, parent selection, and novelty assessment in frozen-LLM program search for cache replacement policies, comparing summary memory and anti-imitation crossover with AlphaEvolve-style, GoT, and FunSearch-style Top-k controllers. Its main quantitative claim is that pre-implementation LLM novelty/overlap screening reduces model-assessed overlap with published mechanisms by roughly 44-55% relative to the three controls, but matched experiments show a supplied online reuse-aware eviction rule, not novelty or crossover, accounts for most held-out hit-rate and IPC gains. The key transferable insight is to separate search-discovered mechanisms from supplied runtime rules and to screen candidate ideas against prior algorithms before generating code; the instruction and selection rule, not prompt history, largely decide which families a frozen LLM explores. For LLM evolutionary search broadly, this provides a reusable framework and cautionary evidence that lower imitation does not automatically yield better downstream performance.
+
+### [Large Language Model-Empowered Co-Evolutionary Model Merging for Neural Vehicle Routing Solvers](https://arxiv.org/abs/2612.43551)
+
+**2026-12-27** | Sun Yat-sen University, National University of Singapore | M=7 P=7 I=6 *discuss*
+
+*Method:* Co-evolutionary model merging: LLM-generated executable merging programs evolved via LLM crossover/mutation (E1,E2,M1,M2) with complementarity-driven selection, co-evolved with a dual-role model population (task-aligned expert pool + global generalist) updated by task-wise NCO objectives | *LLM role:* code_writer
+
+> Yu et al. propose CEMM, which co-evolves LLM-generated parameter-merging programs with a dual-role population of task-specific experts and a global generalist for multi-task neural vehicle routing solvers, selecting algorithms by task-wise marginal contributions. On five VRP variants across two NCO backbones, CEMM consistently outperforms multi-task learning and static/dynamic model merging baselines, with statistical validation and ablations; ensemble inference further reduces optimality gaps to 1.7-2.5%. The most transferable idea is the co-evolution loop in which merging algorithms adapt to evolving source models, combined with complementarity-driven selection to maintain diversity across tasks. This is relevant to LLM evolutionary search for multi-task optimization, though the core evolutionary operators are derivative of EoH/Genome.
+
 
 #### 2026-12-29 (4 papers)
 

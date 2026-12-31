@@ -1,10 +1,21 @@
 # Living Review: Generative AI for OR
 
-**Last Updated:** 2026-12-29
+**Last Updated:** 2026-12-31
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-31 (1 papers)
+
+### [Step-Opt++: Evolutionary Data Synthesis and Solver-Verified Learning for LLM-Based Optimization Modeling](https://arxiv.org/abs/2612.46786)
+
+**2026-12-29** | Chinese Academy of Sciences (Institute of Automation), University of Chinese Academy of Sciences | M=6 P=7 I=7 *discuss*
+
+*Method:* Evolutionary Data Synthesis (Planner meta-controller + 6 atomic evolution strategies + Dual-Reflector LLM-judge/solver verification) followed by SFT warm-up and Self-Imitation GRPO with execution-guided local resampling of failed rollouts | *LLM role:* evolutionary_search
+
+> Step-Opt++ trains LLMs for optimization modeling using an evolutionary data synthesis pipeline with a complexity-aware Planner and Dual-Reflector verification, followed by SFT and Self-Imitation GRPO (SI-GRPO). The reported gains are substantial: Qwen3-8B reaches 81.76% average across seven benchmarks, 11.52 points above the best specialized baseline and 7.99 points above GPT-5. The key transferable insight is SI-GRPO's execution-guided local resampling: failed rollouts are repaired by retaining the sound prefix and resampling only the region indicated by solver feedback, then solver-verified repairs are imitated with difficulty-aware weights, providing positive signal on hard prompts where no original rollout is correct. This is a concrete, low-cost repair mechanism that could be adopted in LLM evolutionary code generation and other verifiable program synthesis settings. The paper matters mainly for LLM optimization modeling, but the repair-and-imitate loop is the most useful takeaway for broader LLM search applications.
+
 
 #### 2026-12-29 (3 papers)
 

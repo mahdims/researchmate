@@ -1,10 +1,21 @@
 # Living Review: OR for Generative AI
 
-**Last Updated:** 2026-12-17
+**Last Updated:** 2026-12-31
 
 ---
 
 ## Recent Papers
+
+#### 2026-12-31 (1 papers)
+
+### [ReTempo: Deadline-Aware RAG Serving with Shared Retrieval over Evolving Knowledge Bases](https://arxiv.org/abs/2612.47942)
+
+**2026-12-30** | Shanghai Jiao Tong University, Hunan University | M=6 P=7 I=6 *discuss*
+
+*Method:* Cooperative CPU-DPU IVF retrieval partitioned by index partition with a fitted cost model (nonnegative least squares) for shared-read vs per-query compute, plus deadline-aware document update scheduling and rolling-horizon generation admission with upper-bound pruning | *LLM role:* none
+
+> ReTempo is a deadline-aware RAG serving system that combines cooperative CPU-DPU retrieval with shared index reads, deadline-aware document update ordering, and rolling-horizon generation admission with capacity-based upper-bound pruning. On a 10M-vector IVF index and replayed LLM traces, it achieves up to 16.66x end-to-end speedup over LangChain and raises the on-time answer rate from 39.9% to 56.1% over an equal-retrieval baseline; ablation and hardware sensitivity analyses support the gains. The key insight is to separately model shared memory-read costs and per-query computation, then schedule updates and admission based on predicted per-request completion times while using upper bounds to keep online decision overhead low. This is relevant to LLM serving scheduling research, though the use of replayed model computation and a single index limits generalizability.
+
 
 #### 2026-12-17 (4 papers)
 
