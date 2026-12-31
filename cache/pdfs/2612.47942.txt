@@ -1,0 +1,2207 @@
+--- Page 1 ---
+ReTempo: Deadline-Aware RAG Serving with Shared
+Retrieval over Evolving Knowledge Bases
+Xijiang Shen1
+Aoli Zhu1
+Yanbo Tan2
+Xiyuan Hu1
+Huailiang Tan1,*
+1Hunan University
+2Shanghai Jiao Tong University
+xjshen@hnu.edu.cn
+zhuaoli@hnu.edu.cn
+bayernmunich520@sjtu.edu.cn
+huxiyuan556@gmail.com
+*tanhuailiang@hnu.edu.cn (corresponding author)
+Abstract
+Retrieval-augmented generation (RAG) lets large language
+models answer questions using a continuously updated
+knowledge base. Frequent updates and concurrent retrieval
+strain the system. Requests can share the work of updating
+and searching the knowledge base, but they still compete
+for limited inference resources. Sharing this work may
+therefore have little effect on end-to-end answer latency.
+We present ReTempo, a deadline-aware RAG serving system
+that exploits sharing to deliver more complete answers
+on time. ReTempo divides scans between a CPU and a
+data processing unit (DPU) by index partition to avoid
+redundant reads. To schedule updates, it predicts how each
+document’s publication time affects the completion times of
+the requests that depend on it. For generation admission, it
+uses rolling-horizon optimization to account for interference
+among requests and upper-bound pruning to reduce decision
+overhead. In experiments with a 10-million-vector index,
+retrieval on physical hardware, and trace replay of model
+computation, ReTempo achieves end-to-end speedups of up
+to 16.66× over LangChain and 17.62× over RoutIR. Even
+when LangChain has the same heterogeneous shared re-
+trieval capabilities, ReTempo achieves an average end-to-end
+speedup of 1.76× across three generation models and raises
+the on-time answer rate from 39.9% to 56.1%.
+1
+Introduction
+Retrieval-augmented generation (RAG) connects large lan-
+guage models (LLMs) to external knowledge bases [30]. News
+question answering (QA), financial analysis, and enterprise
+knowledge services require continuous document ingestion
+alongside concurrent search and QA [16, 53]. Users may
+query existing knowledge directly or subscribe to receive an-
+swers when new material arrives. As Figure 1 shows, search
+and QA requests share limited retrieval resources. A single
+QA request may also initiate several rounds of retrieval dur-
+ing generation, increasing the load on the retriever. When
+both workloads peak together, queueing for retrieval alone
+can consume over 80% of answer time (§5.2). The system
+must process updates promptly [40, 44] and deliver as many
+complete answers on time as limited resources allow [1].
+Comparing a query against every entry in a large knowl-
+edge base is costly, and most entries are irrelevant. An in-
+verted file (IVF) index [15, 21] clusters document vectors so
+Search requests
+Document updates
+Retrieval bottleneck
+?
+Query backlog
+Index scan
+Evidence
+①4.25% from June 12.
+②4.50% on June 11.
+At its June meeting, the central 
+bank voted to lower its policy 
+rate. The new rate of 4.25%
+takes effect on June 12.
+QA requests
+Result
+Find the central bank’s latest 
+statement on interest rates.
+Query
+①How many basis points 
+did the policy rate drop?
+GPU generation
+②What was the policy rate on June 11?
+The central bank cut its policy rate by 
+25 basis points, from 4.50% to 4.25%.
+Answer
+Follow-up query
+Figure 1. The retrieval bottleneck in RAG serving over an
+evolving knowledge base. ①and ②denote the initial and
+follow-up retrievals for the same QA request, respectively.
+that only the most relevant clusters need scanning. Even
+requests seeking different answers may access overlapping
+index partitions. Batching these queries lets the system read
+a partition’s vectors once and compute similarities to each
+query separately [25, 39]. In §3.2, index read overlap exceeds
+40% in batches of eight requests even with just one retrieval
+per request.
+Translating sharing into end-to-end gains poses three chal-
+lenges. First, shared reads reduce redundant accesses, but
+CPU memory bandwidth still limits large scans [17, 18]. In-
+coming documents compete for that same bandwidth and
+add to the host I/O load. Second, neither document arrival
+order [37] nor update cost [34] captures how much inference
+work remains for dependent requests. These criteria alone
+cannot tell us how many answers will meet their deadlines
+under a given update order. Third, requests still compete for
+inference resources after retrieval. Admitting new inputs af-
+fects the decoding speed of existing requests [3, 60], so each
+admission decision must account for its impact on multiple
+completion times.
+Our key observation is that requests can share the cost of
+a task, but how the system handles each request’s remaining
+work determines whether those savings translate into more
+timely answers. Inserting one document can allow several
+requests to start retrieval at once. Reading a partition once
+1
+arXiv:2612.47942v1  [cs.DC]  30 Dec 2026
+
+
+--- Page 2 ---
+supplies the vectors needed to compute similarities for sev-
+eral queries. To exploit sharing, the system must schedule
+work and allocate resources according to their impact on
+request completion times.
+We designed ReTempo, a deadline-aware RAG system for
+evolving knowledge bases. A data processing unit (DPU)
+at the network ingress preprocesses documents to reduce
+PCIe traffic to the host. The DPU also uses its own memory
+bandwidth to scan part of the index in parallel with the CPU,
+reducing demand for host memory bandwidth. To preserve
+shared reads while managing contention between document
+processing and scans on the DPU, ReTempo organizes re-
+trieval by partition and adjusts batch composition and device
+assignments based on the partitions accessed by the queries
+and the current load on each device.
+ReTempo also considers how shared work affects request
+completion times when scheduling updates and admitting
+inputs for generation. A document’s publication time de-
+termines when dependent requests can start retrieval and
+how much time they have left to produce an answer by
+their deadlines. ReTempo models the dependencies between
+documents and LLM inference. It chooses an update order
+based on the cost of each update and the remaining work of
+each dependent request. Once evidence is ready, ReTempo
+uses rolling-horizon optimization [5] to assess how alterna-
+tive admission plans affect the completion times of existing
+requests. It prunes plans using an upper bound on timely
+completions to reduce decision overhead.
+We evaluate ReTempo on a 10-million-vector index across
+three RAG workflows, three generation models, and three
+arrival patterns. We run document ingestion, index updates,
+and retrieval on physical hardware and replay measured
+traces of model computation. ReTempo achieves the lowest
+mean answer latency and highest on-time answer rate in
+every setting of our main experiment, with end-to-end
+speedups of up to 16.66× over LangChain and 17.62× over
+RoutIR. Even when LangChain uses the same cooperative
+CPU–DPU retrieval and cross-request read sharing, Re-
+Tempo achieves a mean speedup of 1.76× across models and
+raises the on-time rate from 39.9% to 56.1%.
+We make three main contributions.
+(1) A heterogeneous retrieval architecture for shar-
+ing across requests. We design a cooperative CPU–DPU
+retrieval architecture that assigns work by index partition
+and develop a cost model that distinguishes the cost of shared
+memory accesses from that of per-query computation.
+(2) Knowledge update scheduling guided by answer
+deadlines. We model how updating one document affects
+the completion times of multiple requests and optimize the
+update order based on how many requests are expected to
+finish on time under each ordering.
+(3) Generation admission for complete answers. We
+develop a rolling-horizon algorithm that accounts for inter-
+ference among requests and derive an upper bound on the
+number of timely completions from the processing capacity
+of the inference resources, using it to prune candidate plans
+and reduce online decision overhead.
+2
+Background
+2.1
+RAG Serving over Evolving Knowledge Bases
+RAG retrieves evidence from an external knowledge base to
+give the LLM context for answering a question [14, 23, 30].
+Serving involves knowledge updates, vector retrieval, and
+model inference.
+The system decompresses new documents, extracts the
+text, encodes text chunks into vectors, and indexes them [43].
+A document’s publication time is when all its vectors become
+searchable.
+Search requests return retrieval results directly. QA re-
+quests also require generation. An active QA request origi-
+nates with a user query. A subscription QA request is trig-
+gered by an update to information the user follows. When
+the request depends on several documents, the one with
+the latest original publication time is the trigger document.
+Retrieval can begin only after all required documents are
+searchable in the local index.
+A QA request may require one or more vector retrievals.
+HyDE [9] first uses an LLM to generate a hypothetical docu-
+ment and retrieves evidence using its embedding. SubQ [35]
+splits a question into subquestions, retrieves evidence for
+each in parallel, and generates a single answer from the com-
+bined evidence. Iterative RAG [47, 50] constructs each new
+query from existing evidence and intermediate outputs. It
+alternates between retrieval and generation until it produces
+a complete answer. We use query to refer to the input to a
+single vector retrieval.
+Our service level objective (SLO) limits the end-to-end
+latency of a complete answer. For active QA, timing starts
+when the first retrieval request arrives. For subscription QA,
+it starts when the trigger document arrives, so the time spent
+waiting for publication counts toward the same deadline. In
+both cases, timing ends when the final generation round
+finishes. The on-time answer rate is the fraction of all QA
+requests that meet this deadline.
+2.2
+Vector Retrieval with Inverted File Indexes
+An inverted file (IVF) index [15, 21] is widely used for approx-
+imate nearest neighbor search. It partitions the vector space
+by clustering. Each cluster has a centroid and an inverted
+list (index partition) of document vectors and identifiers. For
+each query, the system finds the nearest centroids, scans the
+corresponding partitions, and computes vector similarities.
+It merges candidates across partitions to return the 𝐾most
+similar results (Top-𝐾). Because partitions can contain very
+different numbers of vectors, two queries that probe the same
+number of partitions can require very different amounts of
+data and computation.
+2
+
+
+--- Page 3 ---
+Document updates
+Policy rate cut
+QA requests
+Latest rate?
+NIC
+Host memory
+Compressed
+page
+Decompressed page
+Menu
+4.25%
+Ads
+Index
+Queries
+PCIe bandwidth
+Decompression
+Index scan
+CPU cores
+DRAM bandwidth
+GPU generation
+Model weights
+KV cache
+Inputs
+PCIe
+Text extraction & index updates
+Answers: 4.25%
+①
+①
+②
+②
+③
+④
+⑤
+⑥
+⑦
+⑦
+⑧
+⑨
+Figure 2. Contention between knowledge updates and re-
+trieval in a conventional RAG system.
+2.3
+Continuous Batching in LLM Serving
+The question and evidence form the model input. Prefill
+processes input tokens and produces the first output token.
+Decoding generates the rest autoregressively [60]. An infer-
+ence step is one forward pass over a batch of tokens.
+Continuous batching [58] lets the inference system reor-
+ganize the batch at each step, removing completed requests
+and using the resources they free to admit new inputs. Chun-
+ked prefill [3] lets an inference step combine prefill for new
+requests with decoding for existing ones. Each step has limits
+on both the number of concurrent requests and the number
+of tokens it can process. Generation admission determines
+which queued inputs join the next batch within these limits.
+3
+Motivation
+3.1
+Hardware Opportunities for Retrieval
+Acceleration
+In news QA, breaking events can trigger concurrent bursts
+of queries and document updates, intensifying resource con-
+tention. Reading large volumes of index data for vector re-
+trieval can saturate memory bandwidth [17, 18].
+GPU acceleration is a common approach to vector re-
+trieval [21]. However, large indexes are difficult to keep
+entirely in GPU memory [13, 31], and even caching part
+of the index leaves less room for the LLM’s key-value (KV)
+cache. An alternative is to transfer only the partitions needed
+for each query from the CPU to the GPU. TeleRAG [31] finds
+that the cost of these PCIe transfers can outweigh the sav-
+ings from parallel computation on the GPU. It predicts and
+prefetches partitions during the generation phase preceding
+retrieval. The benefit depends on prediction accuracy and
+on how much of the transfer can overlap with generation.
+Search requests typically have no such preceding generation
+phase.
+In Figure 2, the NIC receives documents and QA re-
+quests ①and transfers them to host memory ②, consuming
+substantial PCIe bandwidth during bursts. During document
+1
+2
+3
+4
+5
+6
+7
+8
+9
+1 0
+1 1
+1 2
+5
+1 0
+1 5
+2 0
+2 5
+ C P U + D P U  
+ C P U o n l y
+C P U C o r e s U s e d f o r S c a n n i n g
+T h r o u g h p u t ( r e q / s )
+M
+e m
+o r y B a n d w i d t h S a t u r a t i o n
+( 4 0 . 0 3 G B / s )
+Figure 3. Scan throughput versus CPU scan cores. Six cores
+reach the measured sequential read bandwidth.
+processing (③–⑥), the host writes and reads parts of the
+decompressed pages that it eventually discards. This traffic
+competes with index scans ⑦for host memory bandwidth
+and can even slow the transfer of model inputs to the
+GPU ⑧. Decompression and extraction also consume CPU
+cycles [10].
+A DPU at the network ingress can relieve this con-
+tention [10, 24]. Its dedicated decompression engine and
+programmable processors decompress pages and extract the
+main text. Forwarding only that text and essential control
+information to the host reduces PCIe traffic and redundant
+host memory accesses, freeing CPU cycles. With its own
+memory and processors [33], the DPU can also store a subset
+of the index partitions locally and scan them in parallel with
+the CPU. As Figure 3 shows, once more than four CPU cores
+participate in scanning, the bottleneck shifts from CPU
+compute capacity to host memory bandwidth. Using the
+DPU’s additional memory bandwidth raises scan throughput
+by about 20% with the same number of CPU scan cores.
+Document processing and scans also compete for DPU
+compute resources. Under identical read and write peaks,
+gradually increasing the BlueField-2 (BF2) DPU’s share of
+IVF accesses from 0 to 15.66% increases mean text extraction
+time per batch by 35.1%. As the document processing load
+changes, a fixed split based on each device’s scan throughput
+in isolation can leave one device waiting for the other. The
+slower device then determines when retrieval finishes. The
+system must therefore account for both the current load on
+each device and the cost of the queries in each batch.
+3.2
+Data Reuse Opportunities for Index Scans
+IVF queries with different results can access the same parti-
+tion. Batching lets the system read its vectors once to com-
+pute similarities for multiple queries [11, 25, 39].
+To measure opportunities for sharing, we use public re-
+trieval traces for six TeleRAG workflows [29, 31] on Natural
+Questions (NQ), TriviaQA, and HotpotQA [22, 26, 56]. Each
+batch contains eight random questions. Each query scans 128
+of 2,048 partitions. Under independent execution, we count
+each accessed partition once per request, even if multiple
+branches access it. With sharing, we count it once per batch.
+The read overlap ratio is the volume of vector data saved
+3
+
+
+--- Page 4 ---
+Table 1. Cross-request index read overlap (%) by RAG work-
+flow and dataset.
+Workflow
+NQ
+TriviaQA
+HotpotQA
+HyDE [9]
+44.2
+45.2
+50.6
+SubQ [35]
+53.5
+54.4
+58.0
+Iterative [29]
+38.5
+41.3
+47.2
+IterRetGen [47]
+46.5
+51.7
+57.3
+FLARE [19]
+36.7
+28.8
+43.7
+Self-RAG [4]
+45.1
+51.0
+57.1
+by sharing divided by the volume read under independent
+execution.
+In Table 1, read overlap ranges from 44.2% to 50.6% for the
+single-retrieval HyDE [9] and from 53.5% to 58.0% for parallel
+SubQ. To measure how much of this overlap translates into
+lower memory traffic and higher throughput, we run SubQ
+on 2,688 questions drawn equally from the three datasets,
+using four CPU cores and batches of eight. Extending read
+sharing from within to across requests cuts main memory
+reads by 42.7% (103.3 GB to 59.2 GB) and raises throughput
+by 40.0%, with identical Top-10 result sets.
+In a cooperative CPU–DPU retrieval architecture, how-
+ever, assigning work by query can cause different devices to
+read the same index partition repeatedly. Although queries
+can share index reads, each query still requires its own sim-
+ilarity computations. Organizing scans by index partition
+preserves opportunities for cross-request read sharing and
+lets the system balance work between devices by account-
+ing separately for shared memory accesses and per-query
+computation.
+3.3
+Scheduling Opportunities for Timely Answer
+Delivery
+Heterogeneous scans and shared reads improve retrieval
+throughput, but requests differ in deadlines and remaining
+work. The savings from sharing do not directly determine
+how many answers arrive on time.
+Impact of knowledge updates. A single publication
+can enable retrieval for several requests at once. Its timing
+determines how much time each has left for retrieval and
+generation. Suppose two documents are waiting for publica-
+tion. Publishing the one with more dependent requests first
+allows more requests to start retrieval early. Those requests
+may still have ample time to finish, whereas the requests
+waiting for the other document may need longer to gener-
+ate their answers. Publishing the second document first can
+then yield more on-time answers. The choice depends on
+the cost of updating each document and on the deadlines
+and remaining work of its dependent requests.
+Impact of generation admission. Even after obtaining
+evidence, requests compete for limited inference resources.
+Prefilling newly admitted inputs can lengthen an inference
+step and slow decoding for existing requests [3, 60]. If those
+requests are close to finishing and their deadlines are near,
+admitting new inputs immediately may cause them to miss
+their deadlines. If new requests have time to spare, defer-
+ring them briefly may allow both groups to finish on time.
+Because admission changes subsequent batches and their
+durations, the scheduler must look ahead several steps to
+compare plans by predicted request completion times.
+4
+Design and Implementation
+4.1
+System Architecture
+As Figure 4 shows, ReTempo’s update and retrieval modules
+share the compute and memory resources of the CPU and the
+DPU. The inference module uses vLLM [27] to run the model
+on the GPU. The modules exchange progress information
+through shared host memory to coordinate their scheduling
+decisions.
+Knowledge updates. The DPU decompresses incoming
+documents and forwards extracted text and essential control
+data to the host ①. The update module splits the text into
+chunks and tracks both the documents awaiting encoding
+and the subscription requests that depend on them. After
+each batch of chunks finishes encoding, the scheduler selects
+the next document to process (§4.3). In Figure 4, the scheduler
+gives 𝐷2 priority. Once all its chunks have been encoded,
+the module inserts its vectors into the incremental index Δ
+together ②and triggers retrieval for 𝑄1 and 𝑄2 ③.
+Shared retrieval. Search, active QA, and subscription QA
+queries can share a batch. The host stores the initial and
+incremental indexes in full. The DPU replicates selected ini-
+tial partitions. When the scanner becomes idle, the retrieval
+module sets its scan budget using the inference module’s
+estimate of when it will select the next batch. Access overlap
+and the DPU’s document processing load guide batching and
+work assignment (§4.2). In Figure 4, the DPU reads B once
+to compute similarities for both 𝑄1 and 𝑄2 while the CPU
+scans A, C, and Δ ④. For each query, the DPU returns its
+local Top-𝐾results to the host, where the CPU merges them
+with its own ⑤. Search requests return results directly. Once
+evidence is ready, the system builds model inputs for QA
+and submits them for inference.
+Model inference. The scheduler decides which inputs to
+admit by estimating how each choice affects other requests’
+completion times (§4.4). In Figure 4, 𝑄1 and 𝑄2 receive evi-
+dence together. The scheduler admits only 𝑄1, batching its
+prefill with decoding for 𝑄0 ⑥and deferring 𝑄2. Multiround
+requests retrieve again after each intermediate generation
+round ⑦.
+Progress sharing. To anticipate upcoming generation de-
+mand, the inference module needs to know when evidence
+will arrive. When a document enters its last encoding batch,
+the update module sends the estimated evidence arrival time
+for dependent requests ⑧. The retriever refines that estimate
+once it has selected a batch and assigned the scans ⑨. The
+4
+
+
+--- Page 5 ---
+DPU
+Decompress & extract
+Replica of B
+Q₁
+Q₂
+GPU
+Q₀
+Q₁
+Decode
+Prefill
+Answer
+Host
+1
+Update scheduling
+D₂
+D₁
+Δ
+Publish
+Q₁
+Q₂
+2
+Shared retrieval
+Q₁
+A
+B
+Q₂
+C
+B
+CPU scan
+A
+C
+Δ
+Merge
+3
+Generation admission
+Ready
+Q₁
+Q₂
+Q₁
+Admit
+Q₂
+Defer
+Shared
+memory
+Evidence ETA
+Revised ETA
+GPU progress
+Next batch time
+Text
+Search QA
+Scan 
+Top-K
+Next query
+Next batch
+B
+①
+②
+③
+④
+⑤
+⑤
+④
+⑥
+⑦
+⑧
+⑨
+⑩
+Figure 4. ReTempo architecture. Solid arrows show data flows. Dashed arrows show progress information exchanged through
+shared memory.
+inference module reports when it expects to select the next
+batch and finish the work already scheduled ⑩. The update
+scheduler uses these estimates to predict how long depen-
+dent requests will wait for generation after publication. The
+retriever uses them to adjust its next batch.
+4.2
+Heterogeneous Shared Retrieval
+Once the required partitions are known, an uneven split be-
+tween devices can offset the gains from parallel scanning. If
+the CPU alone can finish in time for the next inference batch,
+scanning faster may not let QA requests start generation any
+earlier. Leaving the DPU free to process new documents can
+give later requests earlier access to the knowledge they need.
+ReTempo splits work by predicted batch cost and available
+scan time.
+Choosing a device independently for each partition would
+yield exponentially many assignments. To reduce the deci-
+sion cost, ReTempo randomly permutes the index partitions
+at initialization and replicates a prefix of that permutation
+on the DPU. Both devices use the same order, so a single
+cutoff specifies the assignment for a batch. Of the partitions
+accessed by that batch, the DPU scans those before the cut-
+off and the CPU scans the rest. Three preset cutoffs and
+CPU-only execution give ReTempo four choices per batch.
+Switching between them requires no index migration.
+Each device groups queries by partition [25, 39]. A scan
+thread loads a block of vectors into registers once and com-
+putes inner products with each query in the group. It main-
+tains a separate Top-𝐾result set for each query. The CPU
+uses AVX2 and the DPU uses Arm NEON, processing up to
+four queries at once per group. The DPU returns only local
+Top-𝐾results and scores for the CPU to merge.
+Under this execution model, the volume of index reads
+and the amount of similarity computation grow at different
+rates. When a new query accesses a partition already in
+the batch, the amount of similarity computation for that
+partition increases, but the number of vector clusters to read
+stays the same. ReTempo therefore models these two costs
+separately. For assignment 𝑝and device 𝑑, let 𝑃𝑝
+𝑑denote the
+set of index partitions the device must scan. If partition 𝑖
+contains 𝑛𝑖vectors and 𝑞𝑖queries in the batch access it, the
+predicted scan time on that device is
+𝑇𝑝
+𝑑= 𝛼𝑑+ 𝛽𝑑
+∑︁
+𝑖∈𝑃𝑝
+𝑑
+𝑛𝑖+ 𝛾𝑑
+∑︁
+𝑖∈𝑃𝑝
+𝑑
+𝑛𝑖𝑞𝑖.
+(1)
+The first term captures the fixed cost per scan batch, and the
+other two terms capture the costs of shared memory accesses
+and similarity computation, respectively. ReTempo measures
+scan times offline across batch sizes and work splits and fits
+the parameters for each device separately using nonnegative
+least squares.
+The DPU prioritizes newly arrived documents, so a scan
+assigned to it may have to wait for current document pro-
+cessing to finish. Let 𝑏be the predicted wait, and let 𝑐and
+𝑚denote the costs of interdevice communication and result
+merging, respectively. Since the CPU and DPU scan in par-
+allel, the predicted execution time for cooperative retrieval
+is
+𝑇𝑝= max{𝑇𝑝
+CPU, 𝑏+ 𝑐+𝑇𝑝
+DPU} + 𝑚.
+(2)
+For a CPU-only scan, only the CPU scan time is needed.
+The best assignment for a given query batch can change as
+the document processing load on the DPU varies.
+Before scanning, ReTempo uses the cost model to decide
+whether a batch can accommodate more queries. When the
+scanner becomes idle, the retrieval module gives priority to
+ready QA requests and groups all parallel retrieval branches
+of a request’s current round in the initial batch. Search re-
+quests wait in arrival order.
+With asynchronous scheduling, vLLM may select the next
+batch before the current inference step ends. For evidence
+to reach the scheduler in time, ReTempo subtracts the result
+delivery cost from the time until the predicted selection.
+This gives the retrieval batch its time budget 𝑊. If even
+the fastest assignment cannot get the initial batch ready
+5
+
+
+--- Page 6 ---
+Algorithm 1 Deadline-Aware Document Scheduling
+Input: Pending documents 𝐷, scan completion time 𝑠, GPU
+availability 𝑣0, retrieval and delivery cost 𝜏
+Output: Next batch of text chunks
+1: 𝐽←SelectCandidates(𝐷)
+2: for each 𝑑∈𝐽do
+3:
+𝜋←[𝑑] + SortByLatestStart(𝐽\ {𝑑})
+4:
+𝑢←CumulativeEncodingTimes(𝜋)
+5:
+𝑣←𝑣0
+6:
+for each 𝑗∈𝜋do
+7:
+𝑟←max(𝑢[𝑗],𝑠) + 𝜏
+8:
+for each 𝑖∈𝑅[𝑗] do
+9:
+𝑣←max(𝑟, 𝑣) + 𝑓[𝑖]
+10:
+𝐶[𝑖] ←𝑣+ 𝑔[𝑖]
+11:
+(𝑁[𝑑], 𝐿[𝑑]) ←Evaluate(𝐶,𝑢)
+12: 𝐹←FeasibleFirstBatches(𝐷, 𝐽)
+13: if 𝐹= ∅then return EarliestReservedBatch(𝐷)
+14: return NextBatch(arg max𝑑∈𝐹(𝑁[𝑑], −𝐿[𝑑]))
+in time, ReTempo recomputes 𝑊using the predicted finish
+time of the work already scheduled on the GPU. To prevent a
+larger batch from delaying document publication or leaving
+searches in the queue too long, ReTempo further caps 𝑊by
+the time until the next expected document publication and
+the remaining budget of the first search request in the queue.
+Once all ready QA requests are in the batch, ReTempo
+tries to add waiting search requests in arrival order as time
+permits. For each new query, it visits only the partitions
+that query probes. Each visit adds similarity computations,
+but a partition contributes to the vector read count only on
+its first visit in the batch. ReTempo tracks both quantities
+separately for the segments defined by the preset cutoffs. A
+single pass thus updates the predicted execution times of all
+four assignments. Because the coefficients in Equation (1)
+are nonnegative, adding a query cannot reduce the predicted
+time of any assignment. ReTempo can stop expanding the
+batch once all assignments exceed𝑊. When the first queued
+search request reaches its waiting limit, ReTempo resumes
+batching in arrival order.
+Once the batch is set, if the predicted CPU-only scan time
+is within 𝑊, ReTempo assigns the entire scan to the CPU
+so the DPU can continue processing new documents. Other-
+wise, the scheduler chooses the assignment with the shortest
+predicted execution time to minimize the impact of retrieval
+on subsequent inference.
+4.3
+Deadline-Aware Knowledge Update Scheduling
+ReTempo encodes documents in batches of text chunks. Once
+all chunks of a document have been encoded, it inserts their
+vectors into the index together. After each batch, ReTempo
+can reconsider which document to process next. It compares
+the choices by predicting how each update order affects the
+completion times of dependent requests.
+ReTempo estimates each document’s remaining encoding
+time from its number of unencoded chunks and the measured
+cost of encoding a chunk. It then sums these times in the pro-
+posed update order. Document encoding and index scanning
+can overlap. A dependent request can start retrieval only
+when its document has been encoded and the scanner is free.
+Let 𝑢𝑗be the predicted time when encoding of document
+𝑗finishes, 𝑠the time the scanner becomes available, and 𝜏
+the estimated time for retrieval and result delivery. ReTempo
+therefore predicts that requests depending on document 𝑗
+will receive evidence at 𝑟𝑗= max{𝑢𝑗,𝑠} + 𝜏. If the scanner is
+still processing the previous batch, finishing encoding earlier
+may not make evidence available any sooner.
+Because requests that depend on the same document still
+require separate model inference, ReTempo adds their prefill
+costs in sequence but allows their decoding phases to overlap.
+Let 𝑣be the time at which the inference module is expected
+to finish prefilling earlier inputs, and for request 𝑖, let 𝑓𝑖and
+𝑔𝑖denote its predicted prefill and decode times, respectively.
+The predicted answer completion time of the 𝑘th request
+associated with the document is
+𝐶𝑘= max{𝑟𝑗, 𝑣} +
+𝑘
+∑︁
+𝑖=1
+𝑓𝑖+ 𝑔𝑘.
+(3)
+For predictions involving the next document, ReTempo
+sets 𝑣to the time at which prefill for the current group of
+requests is expected to finish. This accounts for the cost of
+encoding each document only once while reflecting the extra
+inference load from publishing that document first in the
+predicted completion times of subsequent requests.
+Using this model, ReTempo selects the document for the
+next encoding batch as shown in Algorithm 1. To reduce
+online decision overhead, ReTempo subtracts the estimated
+time for retrieval, result delivery, and generation from each
+dependent request’s answer deadline and takes the earliest re-
+sulting time as the trigger document’s estimated publication
+deadline. Subtracting the document’s remaining encoding
+time yields its latest encoding start time. The candidate set 𝐽
+retains the document currently given priority and the earli-
+est arriving background update. ReTempo fills the remaining
+slots with other trigger documents in increasing order of
+latest start time.
+ReTempo considers encoding each candidate first in turn
+and orders the remaining documents by latest start time
+(lines 2–3). For each ordering, ReTempo predicts the comple-
+tion time of every request in the set 𝑅𝑗associated with each
+document (lines 4–10). Thus, even if publishing a document
+first lets more requests start retrieval early, the evaluation
+also accounts for the delays imposed on other requests.
+ReTempo favors the plan with the largest predicted num-
+ber 𝑁of requests that finish on time. Among plans with the
+same 𝑁, it chooses the one with the lowest tardiness cost 𝐿,
+6
+
+
+--- Page 7 ---
+D₁
+Background update
+D₂
+Trigger for Q₁ and Q₂
+t₀
+Time
+FCFS
+1/3 on time
+Q₀ decode
+Step k
+Step k+1
+D₂
+Scan B
+Q₁ prefill
+Decode
+Q₂ prefill
+Decode
+ReTempo
+3/3 on time
+Q₀ decode
+Step k
+Step k+1
+D₁
+Scan B
+Defer Q₂
+Q₂ prefill
+Decode
+Q₁ prefill
+Decode
+Q₀, Q₁ deadline
+Q₂ deadline
+D₂
+D₁
+①
+③
+②
+④
+Figure 5. FCFS and ReTempo timelines. Steps 𝑘and 𝑘+ 1 are 𝑄0’s last two decoding steps. ✓indicates an on-time answer and
+× a missed deadline.
+Algorithm 2 Admission with Upper-Bound Pruning
+Input: Inference state Ω, simulation budget 𝐾
+Output: Newly admitted requests
+1: (𝐴,𝑎0) ←CandidatePlans(Ω)
+2: if |𝐴| = 1 then return CheckProgress(𝑎0, Ω)
+3: 𝑎∗←𝑎0
+4: 𝑠∗←Rollout(𝑎0, Ω)
+5: (𝑈0, 𝐵0) ←Bound(Ω)
+6: if (𝑈0, −𝐵0) ≤𝑠∗then return CheckProgress(𝑎∗, Ω)
+7: 𝑄←∅, 𝑘←1
+8: for each 𝑎∈𝐴\ {𝑎0} do
+9:
+Ω′ ←SimulateStep(𝑎, Ω)
+10:
+(𝑈, 𝐵) ←Bound(Ω′)
+11:
+𝑏←(min(𝑈0,𝑈), −max(𝐵0, 𝐵))
+12:
+if 𝑏> 𝑠∗then 𝑄.insert(𝑎,𝑏)
+13: while 𝑄≠∅and 𝑘< 𝐾do
+14:
+(𝑎,𝑏) ←𝑄.popMax()
+15:
+if 𝑏≤𝑠∗then break
+16:
+𝑠←Rollout(𝑎, Ω), 𝑘←𝑘+ 1
+17:
+if 𝑠> 𝑠∗then (𝑎∗,𝑠∗) ←(𝑎,𝑠)
+18: return CheckProgress(𝑎∗, Ω)
+where 𝐿is the sum of the squared predicted publication tardi-
+ness of each candidate document and the squared predicted
+answer tardiness of each dependent request. To keep later
+arrivals from repeatedly delaying trigger documents that
+have already missed their estimated publication deadlines,
+ReTempo uses the encoding backlog and time remaining to
+reserve enough capacity to finish encoding those documents
+and rules out choices that violate this constraint (lines 12–
+13). ReTempo executes only the next encoding batch of the
+selected document, then makes a new decision using the lat-
+est retrieval and inference progress. In Figure 5, first-come,
+first-served (FCFS) processes the earlier arrival 𝐷1 first ①. Re-
+Tempo publishes the trigger document 𝐷2 first ②and shares
+a scan of partition B between 𝑄1 and 𝑄2 while processing
+𝐷1, making both requests eligible for batch selection one
+inference step earlier.
+4.4
+Generation Admission
+For a request in the decode phase, the remaining output
+length determines how many more inference steps it needs,
+whereas the duration of each step depends on the computa-
+tion required by the entire batch. In Figure 5, FCFS admits 𝑄1
+and 𝑄2 together at step 𝑘+ 1 ③. Prefilling both new inputs
+prolongs the last decode step of 𝑄0, and both 𝑄0 and 𝑄1 miss
+their deadlines. ReTempo admits only 𝑄1 at step 𝑘and defers
+𝑄2, which has a later answer deadline ④, allowing all three
+requests to finish on time. ReTempo uses rolling-horizon op-
+timization [5] to simulate how subsequent inference batches
+evolve under different admission plans and select a plan that
+lets more requests finish on time.
+For multiround QA, ReTempo obtains the current round’s
+deadline 𝑑𝑖by subtracting the estimated retrieval and gener-
+ation times of all subsequent rounds from the final answer
+deadline. At each batch selection, ReTempo uses the time
+remaining until each running request’s deadline and its pre-
+dicted generation cost to estimate how much additional pre-
+fill the batch can accommodate. Within this budget, plan 𝑎0
+favors short inputs likely to finish on time. To explore other
+admission orders, ReTempo retains these inputs as candi-
+dates and adds other ready inputs based on their latest start
+times. It then tests combinations that satisfy the limits on
+concurrency and tokens per step. With requests running, it
+can also defer all new inputs.
+In simulation, every plan retains all running requests and
+varies only the new inputs admitted in the first inference
+step. From the second step onward, ReTempo uses the same
+batching rule that produced the initial plan, looks up the
+previously measured execution time for the number of to-
+kens processed at each step, and updates the remaining work
+of each request. For requests still awaiting retrieval results,
+ReTempo adds them to the simulated waiting queue at the
+evidence availability times predicted by the update and re-
+trieval modules. This lets the evaluation account for how
+the current decision affects requests that will soon receive
+evidence.
+ReTempo continues the simulation until every request
+under evaluation finishes generation for the current round,
+yielding a predicted completion time 𝐶𝑖for each request. As
+in update scheduling, ReTempo first compares the predicted
+number 𝑁of on-time completions and breaks ties in favor
+of the plan with the lower tardiness cost 𝐿. The score of plan
+7
+
+
+--- Page 8 ---
+Table 2. Datasets used for each workload.
+Workload
+Dataset
+Search
+2WikiMultihopQA [12], TriviaQA [22],
+MultiHop-RAG [48]
+Active QA
+NQ [26], TriviaQA [22], HotpotQA [56]
+Subscription QA
+MultiHop-RAG [48]
+Knowledge Update
+MultiHop-RAG [48], CC-News [8]
+𝑎is
+𝑆(𝑎) = (𝑁𝑎, −𝐿𝑎),
+(4)
+where
+𝑁𝑎=
+∑︁
+𝑖
+I(𝐶𝑖≤𝑑𝑖),
+𝐿𝑎=
+√︄∑︁
+𝑖
+max(0,𝐶𝑖−𝑑𝑖)2.
+(5)
+The cost of full simulation grows with the number of can-
+didate plans and the remaining output lengths. After one
+step, some plans cannot yield more on-time completions
+than the best known plan even with full use of the remain-
+ing inference capacity. A plan that ties on this count can still
+improve the score by reducing tardiness. ReTempo there-
+fore uses inference capacity to bound each plan’s score and
+prunes only plans that cannot improve on the best score so
+far (Algorithm 2).
+To bound the number of on-time completions, suppose
+that the first simulated inference step ends at time 𝑡, request
+𝑖still needs to generate 𝑛𝑖tokens, and the minimum dura-
+tion of a decode step is 𝑔. Because successive output tokens
+depend on one another autoregressively, for the request to
+finish on time, its next token must be generated no later than
+𝛿𝑖= 𝑑𝑖−(𝑛𝑖−1)𝑔.
+(6)
+For request 𝑖, let 𝑝𝑖be the number of input tokens it must
+still process before producing its next token, with 𝑝𝑖= 1 for
+requests already decoding. ReTempo first uses each request’s
+predicted ready time and minimum execution time with
+exclusive use of the GPU to rule out requests that cannot
+finish on time even in isolation. It uses their unavoidable
+tardiness to compute a lower bound 𝐵on total tardiness.
+Even if each remaining request can finish on time in isola-
+tion, their aggregate demand may still exceed what the GPU
+can process in the available time. Let 𝑞be the maximum
+number of concurrent sequences. Using measured execution
+times for different batches, ReTempo precomputes the min-
+imum time 𝐹𝑞(𝑥) required to process 𝑥tokens, assuming
+that the capacity of each step can be divided freely among
+requests. If all requests in a set 𝐼can finish on time, then for
+any deadline 𝑧we must have
+𝐹𝑞
+(︄∑︁
+𝑖∈𝐼:𝛿𝑖≤𝑧
+𝑝𝑖
+)︄
+≤𝑧−𝑡.
+(7)
+ReTempo adds requests to 𝐼in increasing order of 𝛿𝑖.
+Whenever the constraint is violated, ReTempo removes the
+0
+2 0
+4 0
+6 0
+8 0
+1 0 0
+1 2 0
+1 4 0
+1 6 0
+1 8 0
+0
+2
+4
+6
+ T r a c e 1 
+ T r a c e 2 
+ T r a c e 3 
+ T r a c e 4 
+ T r a c e 5
+T i m
+e ( s )
+A r r i v a l R a t e ( r e q / s )
+Figure 6. Request arrivals in five RAGPulse trace segments
+at the reference load.
+request with the most input tokens remaining, preserving
+as much capacity as possible for subsequent requests [42].
+Adding the number of retained requests to the number that
+already finished on time in the first step gives an upper bound
+𝑈on the number of on-time completions.
+Thus, (𝑈, −𝐵) is an upper bound on the score of an admis-
+sion plan. ReTempo first simulates the initial plan in full and
+uses the current inference state to compute a score bound
+common to all plans (lines 3–6). For each alternative, it simu-
+lates only the first step and tightens the bound based on the
+remaining work (lines 8–12). ReTempo then runs full sim-
+ulations in descending order of the plans’ upper bounds. It
+stops when no remaining plan can beat the best score so far
+or when it reaches the limit on full simulations (lines 13–17).
+We cap full simulations at four (§5.5).
+To prevent repeated deferral of an overdue request, Re-
+Tempo also limits the total number of input tokens from
+requests with later deadlines that can be admitted ahead of
+it. A multiround request shares this limit across rounds. If
+the chosen plan violates the limit, ReTempo gives priority to
+overdue requests in deadline order. The inference module ex-
+ecutes only the final admission decision for the current step
+and revisits the decision at the next batch selection using
+the latest execution progress.
+5
+Evaluation
+5.1
+Experimental Setup
+Testbed. Our server has a Xeon Platinum 8171M proces-
+sor, an eight-core BlueField-2 (BF2) DPU, and an RTX 3090
+GPU with 24 GB of memory. A separate host emulates exter-
+nal data sources by streaming compressed documents over
+25 Gb/s Ethernet. The server issues search and active QA
+requests locally according to their arrival traces. We give
+all systems the same hardware budget and dedicate four
+physical CPU cores to index scans by default.
+We augment the corpus with Wikipedia [23], encode it
+with E5-small-v2 [52], and build a Faiss IVF-Flat index [21] of
+10 million 384-dimensional vectors. Each query probes 640 of
+4,096 partitions and returns the Top-10 results. Recall@10 ex-
+ceeds 99% against exact search on held-out queries. The host
+stores the full initial index (15.45 GB) and an incremental
+8
+
+
+--- Page 9 ---
+R e l a t i v e A r r i v a l R a t e ( 1 × = 1 4 . 6 2 r e q / s )
+R e T e m
+p o 
+L a n g C h a i n 
+R o u t I R 
+L a n g C h a i n + 
+R o u t I R + 
+ P 9 5  
+ P 9 9
+0
+2 0
+4 0
+6 0
+8 0
+1 0 0
+S L O 
+A t t a i n m
+e n t ( %
+)
+( a ) M
+i x e d
+( b ) S t e a d y
+( c ) M
+u l t i - P e a k
+1
+2
+4
+8
+1 6
+3 2
+6 4
+M
+e a n A n s w e r
+T i m
+e ( s )
+0 . 6 ×
+0 . 8 ×
+1 . 0 ×
+1 . 2 ×
+1 . 4 ×
+1 . 6 ×
+0
+2 0
+4 0
+6 0
+8 0
+1 0 0
+T a i l L a t e n c y
+R e d u c t i o n ( %
+)
+0 . 6 ×
+0 . 8 ×
+1 . 0 ×
+1 . 2 ×
+1 . 4 ×
+1 . 6 ×
+0 . 6 ×
+0 . 8 ×
+1 . 0 ×
+1 . 2 ×
+1 . 4 ×
+1 . 6 ×
+Figure 7. End-to-end performance by arrival pattern. Mean answer latency uses a logarithmic scale. P95 and P99 reductions
+are relative to the lowest value of each metric among the four baselines in the same setting.
+Table 3. Retrieval and scheduling mechanisms.
+System
+Query
+Batching
+CPU-DPU
+Backend
+Joint
+Scheduling
+LangChain [28]
+Ready
+–
+–
+RoutIR [55]
+Timed
+–
+–
+LangChain+
+Ready
+✓
+–
+RoutIR+
+Timed
+✓
+–
+ReTempo
+Adaptive
+✓
+✓
+index for new documents. Systems with heterogeneous re-
+trieval also replicate a subset of the initial partitions (2.67 GB)
+on the DPU.
+Serving workload. Table 2 lists our datasets. To study
+how contention for retrieval resources affects QA, we hold
+the QA and update workloads fixed and use measured index
+scan costs to choose the number of search requests. This lets
+us cover conditions ranging from ample retrieval capacity
+to overload. Search and QA account for about 76% and 24%
+of requests, respectively.
+For active requests, we select 128 questions from each of
+the three datasets and replay the public workflow traces from
+TeleRAG [29, 31] starting at the first retrieval. By default,
+75% of active requests use HyDE [9]. We split the rest equally
+between SubQ [35] and three-round iterative RAG [47]. We
+further examine how the workflow mix affects performance
+in §5.3. For subscription requests, we identify trigger docu-
+ments from the evidence annotations and document publica-
+tion times in the dataset.
+Arrival patterns. We select the five segments of RAG-
+Pulse [53] arrival traces shown in Figure 6 and construct
+three workload patterns based on the arrivals of search and
+active QA requests.
+Mixed. Active QA requests retain the original arrival pat-
+tern, and search requests follow a Poisson process.
+Steady. The two request types follow independent Poisson
+processes.
+Multi-Peak. Active QA requests retain the original arrival
+pattern. We adjust search request arrival times so the two
+types of traffic peak together.
+All three patterns use the same document update trace.
+We set the arrival times of trigger documents by uniformly
+scaling the intervals between their original publication times.
+At the reference load (1×), a full segment spans 180 s and
+averages 14.62 req/s. We scale request and update interarrival
+times by the same factor to vary load from 0.6× to 1.6×.
+Models and execution. Our default generation model is
+Qwen2.5-7B-Instruct [45]. In §5.4.1, we also evaluate Llama
+3-8B-Instruct [38] and Llama 2-7B-Chat [49]. We enable con-
+tinuous batching, chunked prefill, and asynchronous sched-
+uling in vLLM [27, 51]. With the default model’s tokenizer,
+99.7% of the reference answers for active QA contain at most
+16 tokens. We therefore set the generation budget for active
+QA to 16 tokens per round. Subscription requests receive
+a budget of 16 or 48 tokens depending on evidence depth.
+Following Vidur [2], we replay measured traces only for the
+computation involved in document encoding and LLM gener-
+ation. All other operations, including retrieval and inference
+scheduling, run on physical hardware.
+Baselines. We use LangChain [6] and RoutIR [55] and
+build enhanced versions of both to isolate scheduling gains
+with equal retrieval capabilities (Table 3).
+9
+
+
+--- Page 10 ---
+( a ) A r r i v a l R a t e 1 . 2 ×
+ w / o S h a r i n g 
+ w / o U p d a t e O p t . 
+ w / o A d m
+i s s i o n O p t . 
+ R e T e m
+p o
+0
+2 0
+4 0
+6 0
+8 0
+S L O
+A t t a i n m
+e n t ( %
+)
+A r r i v a l P a t t e r n
+W
+o r k f l o w M
+i x
+A r r i v a l P a t t e r n
+W
+o r k f l o w M
+i x
+1
+2
+4
+8
+1 6
+3 2
+M
+e a n A n s w e r
+T i m
+e ( s )
+( b ) A r r i v a l R a t e 1 . 4 ×
+Figure 8. Ablation results for six configurations (§5.3). Mean latency uses a log scale.
+LangChain and RoutIR use LangChain to orchestrate RAG
+workflows, preprocess documents on the CPU, and run vec-
+tor retrieval with Faiss. LangChain submits ready queries
+immediately (Ready). RoutIR uses its native batcher to collect
+ready queries within its default time window [55] (Timed).
+LangChain+ and RoutIR+ use the same heterogeneous CPU–
+DPU retrieval backend as ReTempo while retaining their
+respective query batching policies. All four baselines process
+updates in arrival order and use the default vLLM admission
+policy. ReTempo adapts query batches and the scan split to
+the current load on each device (Adaptive) and coordinates
+updates and generation admission based on each request’s
+remaining work.
+Metrics. We report mean, P95, and P99 end-to-end latency
+for complete answers, along with the on-time answer rate.
+Single-round and three-round iterative QA have time limits
+of 2 s and 3 s, respectively (§2.1). We run every system on the
+same five trace segments. We compute each metric separately
+for each segment and report the arithmetic mean of the five
+values.
+5.2
+Overall Performance
+Figure 7 compares the end-to-end performance of the five
+systems across request arrival patterns and rates. ReTempo
+achieves the highest on-time answer rate and the lowest
+answer latency in every setting. Its advantage grows as the
+request arrival rate increases. Under Steady at 1.6× load,
+ReTempo achieves end-to-end speedups of 16.66× over Lang-
+Chain and 17.62× over RoutIR. At this load, ReTempo reduces
+both P95 and P99 latency by more than 58% in all three arrival
+patterns, even relative to the best baseline for each metric.
+Impact of coincident traffic peaks. At the same mean
+arrival rate (1.0× load in Figure 7), switching active QA from
+Poisson arrivals (Steady) to trace arrivals (Mixed) raises Lang-
+Chain’s mean answer latency from 3.24 s to 7.24 s. Align-
+ing search peaks with active QA peaks (Multi-Peak) further
+raises it to 21.37 s. ReTempo stays below 2 s throughout.
+I
+I I
+I I I
+I V
+V
+V I
+0
+2 5
+5 0
+7 5
+1 0 0
+O n - T i m
+e R a t e ( %
+)
+I
+I I
+I I I
+I V
+V
+V I
+( a ) A r r i v a l R a t e 1 . 2 ×
+ w / o S h a r i n g  
+ R e T e m
+p o
+( b ) A r r i v a l R a t e 1 . 4 ×
+Figure 9. On-time delivery of first-round evidence. We in-
+clude only requests for which both variants start the first
+retrieval by the answer deadline.
+Bursts quickly build a retrieval backlog as requests compete
+for index scans. Under Multi-Peak, retrieval queueing con-
+sumes 88.6% and 81.1% of answer time in LangChain and
+RoutIR, respectively. Shared reads and cooperative CPU–
+DPU scans reduce this to 3.1% in ReTempo.
+Scheduling gains with equal retrieval capabilities.
+Heterogeneous shared retrieval substantially improves Lang-
+Chain+ and RoutIR+, yet ReTempo’s advantage in tail latency
+grows with load. At 1.4× load in Figure 7(a), retrieval queue-
+ing accounts for less than 3% of total answer time in all
+three systems. Yet relative to the next-best system, ReTempo
+reduces P95 and P99 answer latency by 53.5% and 49.7%,
+respectively, and increases the on-time answer rate by 62.8%.
+In both baselines, the slowest 5% of requests in each trace
+segment are subscription requests. They spend 79% of their
+answer time waiting for the first retrieval to start. By re-
+ordering document updates, ReTempo cuts the mean wait
+before the first retrieval for these requests from 14.40 s to
+about 2.5 s.
+5.3
+Ablation Study
+We disable cross-request read sharing (w/o Sharing), update
+scheduling (w/o Update Opt.), or admission optimization
+(w/o Admission Opt.) one at a time, keeping all other settings
+10
+
+
+--- Page 11 ---
+ w / o U p d a t e O p t .  
+ R e T e m
+p o 
+1 . 2 ×
+1 . 4 ×
+M
+e a n
+0
+4
+8
+1 2
+1 6
+T o t a l
+M
+e a n T i m
+e ( s )
+W
+a i t
+1 . 2 ×
+1 . 4 ×
+M
+e a n
+0
+2 0
+4 0
+6 0
+8 0
+R e q u e s t s ( %
+)
+S t a r t
+F i n i s h
+1 . 2
+( b ) O n - T i m e R a t e
+( a ) A n s w e r T i m e
+Figure 10. Update scheduling for subscription QA. (a) Mean
+answer latency (Total) includes the wait before retrieval
+(Wait). (b) Fractions that start retrieval (Start) or finish an-
+swering (Finish) by the answer deadline.
+fixed. We test six configurations at 1.2× and 1.4×. Config-
+urations I–III vary the arrival pattern (Mixed, Steady, and
+Multi-Peak, respectively). Configurations IV–VI use Mixed
+and vary the active QA workflow mix. All active requests use
+HyDE in IV. In V, 37.5% use SubQ, and in VI, 37.5% use three-
+round iterative RAG. In the ablation figures, Mean denotes
+the arithmetic mean across the two loads.
+ReTempo achieves the highest on-time rate in every con-
+figuration (Figure 8). Removing cross-request read sharing
+has the largest impact. The other two optimizations differ
+in their effects on mean answer latency and the on-time an-
+swer rate. In Figure 8(b), disabling update scheduling nearly
+doubles mean answer latency across the six configurations.
+Disabling admission optimization changes mean latency by
+less than 1% but causes a larger drop in the on-time rate.
+Impact of cross-request read sharing. Figure 9 explains
+why w/o Sharing performs well in two configurations at 1.2×
+load in Figure 8. Steady arrivals (II) and less retrieval work
+(IV) help more requests obtain first-round evidence on time.
+When peaks coincide (III) or load rises to 1.4×, repeated par-
+tition reads intensify memory bandwidth contention, rapidly
+building up the retrieval queue. Even in II, as load rises from
+1.2× to 1.4×, the increase in retrieval queueing time accounts
+for 92% of the increase in mean answer latency for w/o Shar-
+ing. ReTempo’s on-time rate for first-round evidence stays
+near 99% in every configuration.
+Impact of update scheduling. Most of the reduction in
+mean answer latency comes from shortening the wait before
+subscription requests start retrieval (Figure 10(a)). Processing
+updates in arrival order leaves trigger documents waiting
+behind documents that arrived earlier. ReTempo prioritizes
+documents that allow more requests to finish on time. At 1.4×
+load, the mean wait before the first retrieval for subscription
+requests falls from 11.16 s to 1.87 s. This reduction largely
+explains why the gap in mean answer latency in Figure 8
+widens with load. Earlier publication also leaves more time
+for retrieval and generation. At 1.4× in Figure 10(b), only
+1.2% of subscriptions in w/o Update Opt. start retrieval on
+time and none finish on time. With ReTempo, 62.68% start
+retrieval on time and 20.71% receive a complete answer on
+time.
+ G r o s s G a i n  
+ L o s s  
+ N e t G a i n
+0 . 4 8
+0 . 7 2
+0 . 6 0
+1 . 2 ×
+1 . 4 ×
+M
+e a n
+0
+4
+8
+1 2
+1 6
+R e l a t i v e C h a n g e ( %
+)
+2 1 . 1 1
+3 1 . 4 3
+2 6 . 2 7
+1 . 2 ×
+1 . 4 ×
+M
+e a n
+0
+1 0
+2 0
+3 0
+4 0
+( a ) A n s w e r T i m
+e
+( b ) O n - T i m
+e R a t e
+Figure 11. Gains relative to default admission measure (a)
+time saved and (b) the share of answers that change from
+late to on time. Losses measure the reverse changes. Net gain
+is the difference between gross gain and loss.
+Impact of generation admission optimization. Even
+when evidence arrives simultaneously, admission order can
+affect completion times. Admitting new inputs immediately
+in arrival order adds prefill work that can slow ongoing
+decoding and cause deadline misses. ReTempo adjusts ad-
+mission timing based on how each choice affects completion
+times, so more requests can finish on time. As Figure 11(a)
+shows, the time saved on some requests roughly offsets the
+extra time spent on others. Most of the added delay falls
+on requests that would already miss their deadlines under
+default admission. Delaying these requests further has no
+effect on the on-time rate. Among requests whose on-time
+status changes, far more go from late to on time than in
+the opposite direction (Figure 11(b)). At 1.4× load, ReTempo
+raises the on-time rate by 31.43% with less than a 1% change
+in mean answer latency.
+Comparison with EDF and LSF. To isolate the differ-
+ences between ReTempo’s algorithms and simpler policies,
+we retain ReTempo’s heterogeneous shared retrieval architec-
+ture and schedule updates and generation admission using
+earliest deadline first (EDF) [32] or least slack first (LSF) [41].
+We call these variants ReTempo-EDF and ReTempo-LSF. As
+Figure 12 shows, both policies deliver first-round retrieval
+results on time to more requests, but ReTempo overtakes
+both in the on-time rate by the first token. EDF prioritizes
+trigger documents with earlier deadlines without accounting
+for the remaining generation needs of dependent requests.
+For requests that receive first-round results on time only
+under EDF, 4.4% of answers finish on time under EDF. For
+those that receive these results on time only under ReTempo,
+the corresponding rate is 40.1%.
+LSF also considers remaining execution cost but tends to
+give higher priority to requests with long answers. Compar-
+ing the admission decisions of LSF and EDF, we find that
+every long answer that LSF admitted ahead of a deferred
+short answer missed its deadline. By accounting for both
+the remaining work of each request and interference among
+requests, ReTempo improves the final on-time answer rate
+by 42.6% over EDF and 49.7% over LSF.
+11
+
+
+--- Page 12 ---
+E v i d e n c e
+F i r s t T o k e n
+C o m
+p l e t e
+4 0
+6 0
+8 0
+1 0 0
+ R e T e m
+p o  
+ R e T e m
+p o - E D F 
+ R e T e m
+p o - L S F
+O n - T i m
+e R a t e ( %
+)
+9 1 . 0 9
+8 4 . 2 0
+5 3 . 4 6
+3 7 . 4 9
+3 5 . 7 1
+8 9 . 4 4
+Figure 12. On-time rates at 1.4× load. All three stages use
+the final answer deadline. Evidence denotes the results of
+the first retrieval round.
+Table 4. End-to-end gains of ReTempo over LangChain+
+across front-end hardware configurations.
+Scan
+Cores
+DPU
+Answer Time
+Reduction (%)
+On-Time Rate
+Improvement (%)
+4
+–
+41.25
+39.26
+6
+–
+42.24
+41.20
+8
+–
+42.80
+41.35
+4
+✓
+42.62
+41.96
+6
+✓
+43.42
+42.27
+5.4
+Sensitivity Analysis
+5.4.1
+Scheduling Across Models. A model’s tokenizer,
+chat template, and inference speed all affect request exe-
+cution cost. We replace the default generation model with
+Llama 3-8B-Instruct and Llama 2-7B-Chat in turn, keeping
+other parameters fixed and collecting measured inference
+traces for each model for replay. As Figure 13 shows, Re-
+Tempo achieves an average end-to-end speedup of 1.76×
+over LangChain+ across all configurations and raises the on-
+time answer rate from 39.9% to 56.1%. Its advantage grows
+with load for all three models.
+The choice of generation model also affects contention
+for inference resources. In Figure 13(b) and (c), for example,
+Llama 2 processes 16.8% more input tokens than Llama 3
+given identical retrieval results. At 1.4× load, ReTempo’s
+mean answer latency is 0.65 s higher with Llama 2 than with
+Llama 3, with 81.4% of the increase attributable to additional
+inference queueing. Even so, for all three models, ReTempo
+at the higher load of 1.4× achieves a higher on-time answer
+rate than the baselines at 1.2×.
+5.4.2
+Impact of Front-End Hardware. To study the im-
+pact of front-end hardware, we run index scans on four, six,
+or eight CPU cores and also test the four- and six-core con-
+figurations with a DPU.
+Benefits of heterogeneous retrieval. As Figure 14(a)
+shows, increasing the number of CPU scan cores from six
+to eight reduces mean search latency by only 2.5%, whereas
+adding a DPU to six scan cores reduces it by 27.7%. This
+agrees with our observation in §3.1 that adding CPU cores
+ L a n g C h a i n +  
+ w / o A d m
+i s s i o n O p t .  
+ R e T e m
+p o
+ A r r i v a l R a t e 1 . 2 ×    
+ A r r i v a l R a t e 1 . 4 ×
+M
+e a n A n s w e r T i m
+e ( s )
+2
+4
+6
+8
+3 0
+4 0
+5 0
+6 0
++ 5 3 . 8 %
+( a ) Q w e n 2 . 5 - 7 B
+O n - T i m
+e R a t e ( %
+)
+2
+4
+6
+8
+( b ) L l a m
+a 3 - 8 B
++ 4 9 . 8 %
+2
+4
+6
+8
+( c ) L l a m
+a 2 - 7 B
++ 5 2 . 3 %
+Figure 13. Model comparison. Symbols show means across
+six settings at 1.2× (open) and 1.4× (filled). Arrows compare
+ReTempo with LangChain+ at 1.4×.
+yields little benefit once scans saturate host memory band-
+width. With the DPU’s independent memory bandwidth, Re-
+Tempo with just four CPU scan cores achieves lower mean
+and P95 search latency than the eight-core CPU-only config-
+uration in every setting.
+When search and QA traffic peak together, the additional
+retrieval capacity further reduces the backlog. As Figure 14(b)
+shows, under Multi-Peak at 1.4× load, adding a DPU while
+holding the number of CPU scan cores at four cuts the mean
+queueing time of search requests by 62.4%. This reduces P95
+search latency by 56.7% and increases the on-time answer
+rate by 16.1% in relative terms.
+Benefits of dynamic work assignment. As document
+preprocessing and index scans compete for DPU compute
+resources, a fixed work split cannot readily adapt to changes
+in device load. As Figure 14(c) shows, when the DPU can start
+scanning immediately, both fixed and dynamic assignments
+reduce scan and merge time by about 14%. When scans must
+wait for the DPU to finish processing documents, however,
+a fixed split increases execution time by more than 18% over
+CPU-only retrieval. ReTempo reduces or eliminates the scan
+work assigned to the DPU for about 78% of these requests,
+avoiding the performance loss from waiting for the device.
+Scheduling gains across hardware configurations. We
+further compare ReTempo and LangChain+ on identical hard-
+ware. Table 4 shows consistent gains for ReTempo across all
+five hardware configurations. Even with CPU-only retrieval,
+ReTempo reduces mean answer latency by more than 41%
+and increases the on-time answer rate by more than 39%
+in relative terms, showing that its scheduling gains extend
+beyond the heterogeneous CPU–DPU retrieval architecture.
+5.5
+Scheduling Overhead and Decision Quality
+Online scheduling overhead. Across the 12 configurations
+in §5.3, ReTempo’s scheduling decisions take 411 𝜇s on av-
+erage for knowledge updates, 93 𝜇s for retrieval, and 238 𝜇s
+for generation. Together, these decisions account for 0.58%
+of system runtime on average and at most 0.85%.
+12
+
+
+--- Page 13 ---
+ 
+ S l o w e r
+2 4 3
+1 9 6
+1 9 1
+1 6 3
+1 4 1
+5 4 1
+4 0 8
+3 9 4
+3 5 3
+2 9 9
+4
+6
+8
+4
+6
+0
+1 5 0
+3 0 0
+4 5 0
+6 0 0
+7 5 0
+ P 9 5     
+ M
+e a n
+C P U S c a n C o r e s
+S e a r c h L a t e n c y ( m
+s )
+C P U O n l y
+C P U + D P U
+( a ) A v e r a g e o v e r 1 2 S e t t i n g s
+4 0 0
+6 0 0
+8 0 0
+1 0 0 0
+1 2 0 0
+1 4 0 0
+1 6 0 0
+4 4
+4 6
+4 8
+5 0
+5 2
+5 4
+5 6
+5 8
+ C P U O n l y     
+ C P U + D P U
+P 9 5 S e a r c h L a t e n c y ( m
+s )
+O n - T i m
+e R a t e ( %
+)
+( b ) M
+u l t i - P e a k ( 1 . 4 × )
+6 c o r e s
+4 c o r e s
+8 c o r e s
+6 c o r e s
+4 c o r e s
++ 1 6 . 1 %
+D P U W
+a i t
+C o r e s
+F i x e d
+D y n a m
+i c
+N o
+4
+6
+Y e s
+4
++ 1 8 . 0 8
+6
++ 2 2 . 3 2
+( c ) S c a n a n d M
+e r g e T i m
+e ( %
+)
+Figure 14. Front-end hardware. Panel (c) compares scan and merge times for fixed and dynamic splits against CPU-only
+retrieval with the same scan core count. DPU Wait denotes predicted waiting for document processing.
+2
+4
+6
+8
+1 2
+1 6
+0
+2
+4
+6
+8
+ w / o P r u n i n g  
+ w / P r u n i n g
+R o l l o u t L i m
+i t
+A v g . R o l l o u t s
+( a ) E f f e c t o f P r u n i n g
+0
+5
+1 0
+1 5
+7 0
+8 0
+9 0
+1 0 0
+ C o u n t  
+ C o u n t &
+ T a r d i n e s s
+R o l l o u t L i m
+i t
+M
+a t c h R a t e ( %
+)
+( b ) D e c i s i o n Q u a l i t y
+Figure 15. Search cost and decision quality. (a) Mean number
+of full simulations per decision. (b) Fraction of decisions
+matching exhaustive search on the predicted number of on-
+time completions (Count) or on both count and tardiness
+(Count & Tardiness). Shading marks the default.
+Search overhead and decision quality. We conduct an
+offline replay of the generation admission decisions recorded
+during the experiments and compare the results with those
+of exhaustive search. As Figure 15(a) shows, upper-bound
+pruning alone reduces the number of full simulations by up
+to 47% while preserving the optimal score. To further re-
+duce search overhead, we cap the number of full simulations
+per decision. As Figure 15(b) shows, even with at most four
+plans fully simulated per decision, 98.6% of decisions attain
+the optimal predicted number of on-time completions. Addi-
+tional simulations yield little improvement in this primary
+objective, so ReTempo sets the default limit to four.
+6
+Related Work
+RAG serving optimizations. Prior work improves RAG
+serving through resource allocation [17], retrieval scale, and
+generation strategies [46]. To reduce waiting between re-
+trieval and generation, TeleRAG [31] uses idle time during
+generation to prefetch index partitions for subsequent re-
+trieval, while HedraRAG [13] improves resource utilization
+across stages through fine-grained pipelining. Harmonia [1]
+further adjusts request priorities and resource allocations
+based on system load and request progress to reduce SLO
+violations.
+In an evolving knowledge base, requests can also share the
+work of updating documents and reading the index. ReTempo
+focuses on exploiting these opportunities to deliver complete
+answers to more requests by their individual deadlines.
+Cross-request sharing and heterogeneous retrieval.
+RAGCache [20] and CacheBlend [57] reduce redundant com-
+putation by reusing KV caches for identical passages re-
+trieved by different requests. Retrieval itself also offers op-
+portunities for sharing across requests. RoutIR [55] improves
+concurrent retrieval through asynchronous batching, and
+Faiss [39] and CABANA [25] further group queries that ac-
+cess the same index partitions. Prior work also accelerates
+vector retrieval using dedicated accelerators [18], storage
+devices [7, 36], and DPUs [24]. ReTempo assigns scan work
+to the CPU and DPU by index partition to preserve shared
+reads across requests while exploiting the independent mem-
+ory bandwidth of the two devices. It dynamically adjusts the
+split based on the document processing load.
+Updates to evolving knowledge bases. SPFresh [54]
+reduces vector index update costs through local rebalancing,
+while Quake [40] dynamically adjusts index partitions based
+on data updates and query access patterns. StreamRAG [16]
+schedules retrieval requests based on lock states during index
+updates and on query traffic to reduce contention between
+concurrent reads and writes. In subscription QA, the publica-
+tion time of a new document also determines when multiple
+dependent requests can begin retrieval. ReTempo considers
+the update cost of each document and the deadlines and
+remaining work of its dependent requests, optimizing the
+publication order for the predicted number of on-time an-
+swers.
+SLO-aware inference scheduling. Sarathi-Serve [3] and
+DistServe [60] reduce interference between prefill and decod-
+ing through chunked prefill and disaggregated deployment
+of the two phases, respectively. JITServe [59] improves infer-
+ence goodput by revising estimates of the work remaining
+for each request as generation progresses. In RAG serving,
+admitting new inputs may both slow requests that are de-
+coding and increase the wait for requests about to receive
+retrieval results. ReTempo incorporates predicted retrieval
+result arrival times into generation admission decisions and
+chooses when to admit inputs based on how each plan affects
+request completion times.
+13
+
+
+--- Page 14 ---
+7
+Conclusion
+We presented ReTempo, a deadline-aware RAG serving sys-
+tem for evolving knowledge bases. By organizing coopera-
+tive CPU–DPU retrieval by index partition, ReTempo pre-
+serves opportunities to share reads across requests while
+exploiting the DPU’s independent memory bandwidth to
+overcome the host’s retrieval bandwidth bottleneck. We fur-
+ther showed that delivering retrieval results on time to more
+requests does not necessarily yield more complete answers
+on time. ReTempo therefore coordinates knowledge updates
+and model inference based on how document publication
+order and admission timing affect each request’s comple-
+tion time, translating the efficiency of shared execution into
+lower end-to-end latency and a higher on-time answer rate.
+References
+[1] Saurabh Agarwal, Bodun Hu, Luis Pabon, Myungjin Lee, Jayanth
+Srinivasa, and Aditya Akella. 2026. Harmonia: End-to-End RAG
+Serving Optimization. arXiv:2505.07833v2.
+https://arxiv.org/abs/2505.07833v2
+[2] Amey Agrawal, Nitin Kedia, Jayashree Mohan, Ashish Panwar, Nipun
+Kwatra, Bhargav S. Gulavani, Ramachandran Ramjee, and Alexey
+Tumanov. 2024. Vidur: A Large-Scale Simulation Framework for LLM
+Inference. In Proceedings of Machine Learning and Systems, Vol. 6,
+351–366. https://proceedings.mlsys.org/paper_files/paper/2024/hash/
+b74a8de47d2b3c928360e0a011f48351-Abstract-Conference.html
+[3] Amey Agrawal, Nitin Kedia, Ashish Panwar, Jayashree Mohan, Nipun
+Kwatra, Bhargav Gulavani, Alexey Tumanov, and Ramachandran
+Ramjee. 2024. Taming Throughput-Latency Tradeoff in LLM
+Inference with Sarathi-Serve. In 18th USENIX Symposium on
+Operating Systems Design and Implementation (OSDI 24). USENIX
+Association, 117–134.
+https://www.usenix.org/conference/osdi24/presentation/agrawal
+[4] Akari Asai, Zeqiu Wu, Yizhong Wang, Avirup Sil, and Hannaneh
+Hajishirzi. 2024. Self-RAG: Learning to Retrieve, Generate, and
+Critique through Self-Reflection. In The Twelfth International
+Conference on Learning Representations (ICLR 2024).
+https://openreview.net/forum?id=hSyW5go0v8
+[5] Dimitri P. Bertsekas, John N. Tsitsiklis, and Cynara Wu. 1997. Rollout
+Algorithms for Combinatorial Optimization. J. Heuristics 3, 3 (1997),
+245–262. doi:10.1023/A:1009635226865
+[6] Harrison Chase. 2022. LangChain. GitHub repository. Retrieved
+December 30, 2026 from https://github.com/langchain-ai/langchain
+[7] Kangqi Chen, Rakesh Nadig, Manos Frouzakis, Nika Mansouri Ghiasi,
+Yu Liang, Haiyu Mao, Jisung Park, Mohammad Sadrosadati, and Onur
+Mutlu. 2025. REIS: A High-Performance and Energy-Efficient
+Retrieval System with In-Storage Processing. In Proceedings of the
+52nd Annual International Symposium on Computer Architecture (ISCA
+’25). Association for Computing Machinery, New York, NY, USA,
+1171–1192. doi:10.1145/3695053.3731116
+[8] Common Crawl. 2016. News Dataset Available. CC-NEWS archive.
+Retrieved December 14, 2026 from
+https://commoncrawl.org/blog/news-dataset-available
+[9] Luyu Gao, Xueguang Ma, Jimmy Lin, and Jamie Callan. 2023. Precise
+Zero-Shot Dense Retrieval without Relevance Labels. In Proceedings
+of the 61st Annual Meeting of the Association for Computational
+Linguistics (Volume 1: Long Papers). Association for Computational
+Linguistics, Toronto, Canada, 1762–1777.
+doi:10.18653/v1/2023.acl-long.99
+[10] Dimitrios Giouroukis, Dwi P. A. Nugroho, Varun Pandey, Steffen
+Zeuch, and Volker Markl. 2025. Analyzing Near-Network Hardware
+Acceleration with Co-Processing on DPUs. Proc. VLDB Endow. 18, 13
+(2025), 5689–5702. doi:10.14778/3773731.3773743
+[11] Kishen N Gowda, Laxman Dhulipala, Lars Gottesbüren, and Rajesh
+Jayaram. 2026. MV-IVF: Multi-Vector Retrieval via Multi-Vector
+Clustering. arXiv:2611.09040. https://arxiv.org/abs/2611.09040
+[12] Xanh Ho, Anh-Khoa Duong Nguyen, Saku Sugawara, and Akiko
+Aizawa. 2020. Constructing A Multi-hop QA Dataset for
+Comprehensive Evaluation of Reasoning Steps. In Proceedings of the
+28th International Conference on Computational Linguistics.
+International Committee on Computational Linguistics, Barcelona,
+Spain (Online), 6609–6625. doi:10.18653/v1/2020.coling-main.580
+[13] Zhengding Hu, Vibha Murthy, Zaifeng Pan, Wanlu Li, Xiaoyi Fang,
+Yufei Ding, and Yuke Wang. 2025. HedraRAG: Co-Optimizing
+Generation and Retrieval for Heterogeneous RAG Workflows. In
+Proceedings of the ACM SIGOPS 31st Symposium on Operating Systems
+Principles (SOSP ’25). Association for Computing Machinery, New
+York, NY, USA, 623–638. doi:10.1145/3731569.3764806
+[14] Gautier Izacard and Edouard Grave. 2021. Leveraging Passage
+Retrieval with Generative Models for Open Domain Question
+Answering. In Proceedings of the 16th Conference of the European
+Chapter of the Association for Computational Linguistics: Main Volume.
+Association for Computational Linguistics, Online, 874–880.
+doi:10.18653/v1/2021.eacl-main.74
+[15] Hervé Jégou, Matthijs Douze, and Cordelia Schmid. 2011. Product
+Quantization for Nearest Neighbor Search. IEEE Trans. Pattern Anal.
+Mach. Intell. 33, 1 (2011), 117–128. doi:10.1109/TPAMI.2010.57
+[16] Yeonwoo Jeong, Kyuli Park, and Sungyong Park. 2025. StreamRAG: A
+Lock-Aware and Traffic-Aware Query Coordinator in Stream-Based
+RAG Systems. In 2025 IEEE 25th International Symposium on Cluster,
+Cloud and Internet Computing (CCGrid). IEEE, Piscataway, NJ, USA,
+1–10. doi:10.1109/CCGRID64434.2025.00065
+[17] Wenqi Jiang, Suvinay Subramanian, Cat Graves, Gustavo Alonso,
+Amir Yazdanbakhsh, and Vidushi Dadu. 2025. RAGO: Systematic
+Performance Optimization for Retrieval-Augmented Generation
+Serving. In Proceedings of the 52nd Annual International Symposium
+on Computer Architecture (ISCA ’25). Association for Computing
+Machinery, New York, NY, USA, 974–989.
+doi:10.1145/3695053.3731093
+[18] Wenqi Jiang, Marco Zeller, Roger Waleffe, Torsten Hoefler, and
+Gustavo Alonso. 2024. Chameleon: A Heterogeneous and
+Disaggregated Accelerator System for Retrieval-Augmented
+Language Models. Proc. VLDB Endow. 18, 1 (2024), 42–52.
+doi:10.14778/3696435.3696439
+[19] Zhengbao Jiang, Frank Xu, Luyu Gao, Zhiqing Sun, Qian Liu, Jane
+Dwivedi-Yu, Yiming Yang, Jamie Callan, and Graham Neubig. 2023.
+Active Retrieval Augmented Generation. In Proceedings of the 2023
+Conference on Empirical Methods in Natural Language Processing.
+Association for Computational Linguistics, Singapore, 7969–7992.
+doi:10.18653/v1/2023.emnlp-main.495
+[20] Chao Jin, Zili Zhang, Xuanlin Jiang, Fangyue Liu, Shufan Liu,
+Xuanzhe Liu, and Xin Jin. 2025. RAGCache: Efficient Knowledge
+Caching for Retrieval-Augmented Generation. ACM Trans. Comput.
+Syst. 44, 1, Article 2 (November 2025), 27 pages. doi:10.1145/3768628
+[21] Jeff Johnson, Matthijs Douze, and Hervé Jégou. 2021. Billion-Scale
+Similarity Search with GPUs. IEEE Trans. Big Data 7, 3 (2021),
+535–547. doi:10.1109/TBDATA.2019.2921572
+[22] Mandar Joshi, Eunsol Choi, Daniel Weld, and Luke Zettlemoyer. 2017.
+TriviaQA: A Large Scale Distantly Supervised Challenge Dataset for
+Reading Comprehension. In Proceedings of the 55th Annual Meeting of
+the Association for Computational Linguistics (Volume 1: Long Papers).
+Association for Computational Linguistics, Vancouver, Canada,
+1601–1611. doi:10.18653/v1/P17-1147
+[23] Vladimir Karpukhin, Barlas Oguz, Sewon Min, Patrick Lewis, Ledell
+Wu, Sergey Edunov, Danqi Chen, and Wen-tau Yih. 2020. Dense
+14
+
+
+--- Page 15 ---
+Passage Retrieval for Open-Domain Question Answering. In
+Proceedings of the 2020 Conference on Empirical Methods in Natural
+Language Processing (EMNLP). Association for Computational
+Linguistics, Online, 6769–6781. doi:10.18653/v1/2020.emnlp-main.550
+[24] Kihwan Kim, Hyungsun Yoo, Woojung Kim, Donghyun Min,
+Myungcheol Lee, Jihoon Yang, Weikuan Yu, and Youngjae Kim. 2026.
+VEX: Scaling HNSW-Based Vector Search with DPU Memory and
+Parallelism. In 2026 IEEE 26th International Symposium on Cluster,
+Cloud and Internet Computing (CCGrid). IEEE, Piscataway, NJ, USA,
+243–253. doi:10.1109/CCGrid68966.2026.00033
+[25] Minho Kim, Houxiang Ji, Jaeyoung Kang, Hwanjun Lee, Daehoon
+Kim, and Nam Sung Kim. 2025. CABANA: Cluster-Aware Query
+Batching for Accelerating Billion-Scale ANNS With Intel AMX. IEEE
+Comput. Archit. Lett. 24, 2 (2025), 289–292.
+doi:10.1109/LCA.2025.3596970
+[26] Tom Kwiatkowski, Jennimaria Palomaki, Olivia Redfield, Michael
+Collins, Ankur Parikh, Chris Alberti, Danielle Epstein, Illia
+Polosukhin, Jacob Devlin, Kenton Lee, Kristina Toutanova, Llion
+Jones, Matthew Kelcey, Ming-Wei Chang, Andrew M. Dai, Jakob
+Uszkoreit, Quoc Le, and Slav Petrov. 2019. Natural Questions: A
+Benchmark for Question Answering Research. Trans. Assoc. Comput.
+Linguist. 7 (2019), 453–466. doi:10.1162/tacl_a_00276
+[27] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin
+Zheng, Cody Hao Yu, Joseph Gonzalez, Hao Zhang, and Ion Stoica.
+2023. Efficient Memory Management for Large Language Model
+Serving with PagedAttention. In Proceedings of the 29th Symposium
+on Operating Systems Principles (SOSP ’23). Association for
+Computing Machinery, New York, NY, USA, 611–626.
+doi:10.1145/3600006.3613165
+[28] LangChain. 2026. RunnableParallel. LangChain Core Python API.
+Retrieved December 14, 2026 from
+https://reference.langchain.com/python/langchain-
+core/runnables/base/RunnableParallel
+[29] lauyeeyu. 2026. TeleRAG-Dataset. Hugging Face Datasets. Retrieved
+December 14, 2026 from
+https://huggingface.co/datasets/lauyeeyu/TeleRAG-Dataset
+[30] Patrick Lewis, Ethan Perez, Aleksandra Piktus, Fabio Petroni,
+Vladimir Karpukhin, Naman Goyal, Heinrich Küttler, Mike Lewis,
+Wen-tau Yih, Tim Rocktäschel, Sebastian Riedel, and Douwe Kiela.
+2020. Retrieval-Augmented Generation for Knowledge-Intensive NLP
+Tasks. In Advances in Neural Information Processing Systems, Vol. 33.
+Curran Associates, Inc., Red Hook, NY, USA, 9459–9474.
+https://proceedings.neurips.cc/paper/2020/hash/
+6b493230205f780e1bc26945df7481e5-Abstract.html
+[31] Chien-Yu Lin, Keisuke Kamahori, Yiyu Liu, Xiaoxiang Shi, Madhav
+Kashyap, Yile Gu, Rulin Shao, Zihao Ye, Kan Zhu, Rohan Kadekodi,
+Stephanie Wang, Arvind Krishnamurthy, Luis Ceze, and Baris Kasikci.
+2026. TeleRAG: Efficient Retrieval-Augmented Generation Inference
+with Lookahead Retrieval. In Proceedings of Machine Learning and
+Systems, Vol. 8, 673–688. https://mlsys.org/2026/papers/16e2a5ed-
+6778-5a5e-a298-344549ed6d3b
+[32] C. L. Liu and James W. Layland. 1973. Scheduling Algorithms for
+Multiprogramming in a Hard-Real-Time Environment. J. ACM 20, 1
+(1973), 46–61. doi:10.1145/321738.321743
+[33] Ming Liu, Tianyi Cui, Henry Schuh, Arvind Krishnamurthy, Simon
+Peter, and Karan Gupta. 2019. Offloading Distributed Applications
+onto SmartNICs using iPipe. In Proceedings of the ACM Special Interest
+Group on Data Communication (SIGCOMM ’19). Association for
+Computing Machinery, New York, NY, USA, 318–333.
+doi:10.1145/3341302.3342079
+[34] Zhongdong Liu, Liang Huang, Bin Li, and Bo Ji. 2020. Anti-Aging
+Scheduling in Single-Server Queues: A Systematic and Comparative
+Study. In IEEE INFOCOM 2020 - IEEE Conference on Computer
+Communications Workshops (INFOCOM WKSHPS). IEEE, Piscataway,
+NJ, USA, 309–316.
+doi:10.1109/INFOCOMWKSHPS50562.2020.9162767
+[35] LlamaIndex. [n. d.]. Sub Question Query Engine. LlamaIndex
+Documentation. Retrieved December 14, 2026 from
+https://docs.llamaindex.ai/en/stable/examples/query_engine/sub_
+question_query_engine/
+[36] Rohan Mahapatra, Harsha Santhanam, Christopher Priebe, Hanyang
+Xu, and Hadi Esmaeilzadeh. 2025. In-Storage Acceleration of
+Retrieval Augmented Generation as a Service. In Proceedings of the
+52nd Annual International Symposium on Computer Architecture (ISCA
+’25). Association for Computing Machinery, New York, NY, USA,
+450–466. doi:10.1145/3695053.3731032
+[37] Meilisearch. 2026. Tasks and asynchronous operations. Meilisearch
+Documentation. Retrieved December 30, 2026 from
+https://www.meilisearch.com/docs/capabilities/indexing/tasks_and_
+batches/async_operations
+[38] Meta AI. 2024. Meta-Llama-3-8B-Instruct. Model card. Retrieved
+December 14, 2026 from
+https://huggingface.co/meta-llama/Meta-Llama-3-8B-Instruct
+[39] Meta Platforms. [n. d.]. Faiss: Big Batch Search. Faiss source code,
+contrib/big_batch_search.py. Retrieved December 14, 2026 from
+https://github.com/facebookresearch/faiss/blob/main/contrib/big_
+batch_search.py
+[40] Jason Mohoney, Devesh Sarda, Mengze Tang, Shihabur Rahman
+Chowdhury, Anil Pacaci, Ihab F. Ilyas, Theodoros Rekatsinas, and
+Shivaram Venkataraman. 2025. Quake: Adaptive Indexing for Vector
+Search. In 19th USENIX Symposium on Operating Systems Design and
+Implementation (OSDI 25). USENIX Association, 153–169.
+https://www.usenix.org/conference/osdi25/presentation/mohoney
+[41] Aloysius Ka-Lau Mok. 1983. Fundamental Design Problems of
+Distributed Systems for the Hard-Real-Time Environment. Technical
+Report MIT/LCS/TR-297. Massachusetts Institute of Technology,
+Laboratory for Computer Science, Cambridge, MA, USA.
+https://hdl.handle.net/1721.1/149573
+[42] J. Michael Moore. 1968. An n Job, One Machine Sequencing
+Algorithm for Minimizing the Number of Late Jobs. Management
+Science 15, 1 (1968), 102–109. doi:10.1287/mnsc.15.1.102
+[43] NVIDIA. 2026. RAG Ingestion Pipeline Workflow. NVIDIA Reference
+Architectures. Retrieved December 30, 2026 from
+https://docs.nvidia.com/reference-architectures/enterprise-rag-
+ingestion-scaling-guide/rag-ingestion-pipeline-workflow
+[44] Yuchen Peng, Dingyu Yang, Zhongle Xie, Ji Sun, Lidan Shou, Ke
+Chen, and Gang Chen. 2026. SVFusion: A CPU-GPU Co-Processing
+Architecture for Large-Scale Real-Time Vector Search. Proc. VLDB
+Endow. 19, 5 (2026), 1074–1087. doi:10.14778/3796195.3796216
+[45] Qwen Team. 2024. Qwen2.5-7B-Instruct. Model card. Retrieved
+December 14, 2026 from
+https://huggingface.co/Qwen/Qwen2.5-7B-Instruct
+[46] Siddhant Ray, Rui Pan, Zhuohan Gu, Kuntai Du, Shaoting Feng,
+Ganesh Ananthanarayanan, Ravi Netravali, and Junchen Jiang. 2025.
+METIS: Fast Quality-Aware RAG Systems with Configuration
+Adaptation. In Proceedings of the ACM SIGOPS 31st Symposium on
+Operating Systems Principles (SOSP ’25). Association for Computing
+Machinery, New York, NY, USA, 606–622.
+doi:10.1145/3731569.3764855
+[47] Zhihong Shao, Yeyun Gong, Yelong Shen, Minlie Huang, Nan Duan,
+and Weizhu Chen. 2023. Enhancing Retrieval-Augmented Large
+Language Models with Iterative Retrieval-Generation Synergy. In
+Findings of the Association for Computational Linguistics: EMNLP 2023.
+Association for Computational Linguistics, Singapore, 9248–9274.
+doi:10.18653/v1/2023.findings-emnlp.620
+[48] Yixuan Tang and Yi Yang. 2024. MultiHop-RAG: Benchmarking
+Retrieval-Augmented Generation for Multi-Hop Queries. In First
+Conference on Language Modeling (COLM 2024).
+15
+
+
+--- Page 16 ---
+https://openreview.net/forum?id=t4eB3zYWBK
+[49] Hugo Touvron, Louis Martin, Kevin Stone, Peter Albert, Amjad
+Almahairi, Yasmine Babaei, Nikolay Bashlykov, Soumya Batra,
+Prajjwal Bhargava, Shruti Bhosale, Dan Bikel, Lukas Blecher, Cristian
+Canton Ferrer, Moya Chen, Guillem Cucurull, David Esiobu, Jude
+Fernandes, Jeremy Fu, Wenyin Fu, Brian Fuller, Cynthia Gao, Vedanuj
+Goswami, Naman Goyal, Anthony Hartshorn, Saghar Hosseini, Rui
+Hou, Hakan Inan, Marcin Kardas, Viktor Kerkez, Madian Khabsa,
+Isabel Kloumann, Artem Korenev, Punit Singh Koura, Marie-Anne
+Lachaux, Thibaut Lavril, Jenya Lee, Diana Liskovich, Yinghai Lu,
+Yuning Mao, Xavier Martinet, Todor Mihaylov, Pushkar Mishra, Igor
+Molybog, Yixin Nie, Andrew Poulton, Jeremy Reizenstein, Rashi
+Rungta, Kalyan Saladi, Alan Schelten, Ruan Silva, Eric Michael Smith,
+Ranjan Subramanian, Xiaoqing Ellen Tan, Binh Tang, Ross Taylor,
+Adina Williams, Jian Xiang Kuan, Puxin Xu, Zheng Yan, Iliyan Zarov,
+Yuchen Zhang, Angela Fan, Melanie Kambadur, Sharan Narang,
+Aurelien Rodriguez, Robert Stojnic, Sergey Edunov, and Thomas
+Scialom. 2023. Llama 2: Open Foundation and Fine-Tuned Chat
+Models. arXiv:2307.09288. https://arxiv.org/abs/2307.09288
+[50] Harsh Trivedi, Niranjan Balasubramanian, Tushar Khot, and Ashish
+Sabharwal. 2023. Interleaving Retrieval with Chain-of-Thought
+Reasoning for Knowledge-Intensive Multi-Step Questions. In
+Proceedings of the 61st Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers). Association for
+Computational Linguistics, Toronto, Canada, 10014–10037.
+doi:10.18653/v1/2023.acl-long.557
+[51] vLLM Project. 2026. SchedulerConfig. vLLM v0.16.0 API Reference.
+Retrieved December 14, 2026 from
+https://docs.vllm.ai/en/v0.16.0/api/vllm/config/scheduler/
+[52] Liang Wang, Nan Yang, Xiaolong Huang, Binxing Jiao, Linjun Yang,
+Daxin Jiang, Rangan Majumder, and Furu Wei. 2022. Text
+Embeddings by Weakly-Supervised Contrastive Pre-training.
+arXiv:2212.03533. https://arxiv.org/abs/2212.03533
+[53] Zhengchao Wang, Yitao Hu, Zhuxuan Chang, Jianing Ye, Guotao
+Yang, Tianhao Lai, Jiazheng Yu, Zhixin Zhao, Liang Zheng, Deng
+Youpeng, Sheng Chen, and Keqiu Li. 2026. RAGPulse: A Real-World
+RAG Workload Capturing Authentic Temporal Reuse Patterns for
+Efficient Serving. In Findings of the Association for Computational
+Linguistics: EMNLP 2026. Association for Computational Linguistics,
+Budapest, Hungary, 7065–7076. doi:10.18653/2026.findings-emnlp.335
+[54] Yuming Xu, Hengyu Liang, Jin Li, Shuotao Xu, Qi Chen, Qianxi
+Zhang, Cheng Li, Ziyue Yang, Fan Yang, Yuqing Yang, Peng Cheng,
+and Mao Yang. 2023. SPFresh: Incremental In-Place Update for
+Billion-Scale Vector Search. In Proceedings of the 29th Symposium on
+Operating Systems Principles (SOSP ’23). Association for Computing
+Machinery, New York, NY, USA, 545–561.
+doi:10.1145/3600006.3613166
+[55] Eugene Yang, Andrew Yates, Dawn Lawrie, James Mayfield, and
+Trevor Adriaanse. 2026. RoutIR: Fast Serving of Retrieval Pipelines
+for Retrieval-Augmented Generation. In Advances in Information
+Retrieval (ECIR 2026, Part IV, Lecture Notes in Computer Science, Vol.
+16486). Springer, Cham, Switzerland, 578–593.
+doi:10.1007/978-3-032-21321-1_60
+[56] Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William
+Cohen, Ruslan Salakhutdinov, and Christopher D. Manning. 2018.
+HotpotQA: A Dataset for Diverse, Explainable Multi-hop Question
+Answering. In Proceedings of the 2018 Conference on Empirical
+Methods in Natural Language Processing. Association for
+Computational Linguistics, Brussels, Belgium, 2369–2380.
+doi:10.18653/v1/D18-1259
+[57] Jiayi Yao, Hanchen Li, Yuhan Liu, Siddhant Ray, Yihua Cheng,
+Qizheng Zhang, Kuntai Du, Shan Lu, and Junchen Jiang. 2025.
+CacheBlend: Fast Large Language Model Serving for RAG with
+Cached Knowledge Fusion. In Proceedings of the Twentieth European
+Conference on Computer Systems (EuroSys ’25). Association for
+Computing Machinery, New York, NY, USA, 94–109.
+doi:10.1145/3689031.3696098
+[58] Gyeong-In Yu, Joo Seong Jeong, Geon-Woo Kim, Soojeong Kim, and
+Byung-Gon Chun. 2022. Orca: A Distributed Serving System for
+Transformer-Based Generative Models. In 16th USENIX Symposium
+on Operating Systems Design and Implementation (OSDI 22). USENIX
+Association, 521–538.
+https://www.usenix.org/conference/osdi22/presentation/yu
+[59] Wei Zhang, Zhiyu Wu, Yi Mu, Rui Ning, Banruo Liu, Nikhil Sarda,
+Myungjin Lee, and Fan Lai. 2026. JITServe: SLO-aware LLM Serving
+with Imprecise Request Information. In 23rd USENIX Symposium on
+Networked Systems Design and Implementation (NSDI 26). USENIX
+Association, 825–848.
+https://www.usenix.org/conference/nsdi26/presentation/zhang-wei
+[60] Yinmin Zhong, Shengyu Liu, Junda Chen, Jianbo Hu, Yibo Zhu,
+Xuanzhe Liu, Xin Jin, and Hao Zhang. 2024. DistServe:
+Disaggregating Prefill and Decoding for Goodput-optimized Large
+Language Model Serving. In 18th USENIX Symposium on Operating
+Systems Design and Implementation (OSDI 24). USENIX Association,
+193–210. https:
+//www.usenix.org/conference/osdi24/presentation/zhong-yinmin
+16
